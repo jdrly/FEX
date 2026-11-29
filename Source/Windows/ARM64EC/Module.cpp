@@ -1011,7 +1011,7 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
 static void* ExitFunction = &ExitFunctionEC;
 static void* ExitFunctionCounted = &ExitFunctionECCounted;
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0xac0,
-              "Module.S: ExitFunctionECSkipFPCRFrameDoorbell reads the doorbell at [x28, #0xac0]");
+              "Module.S: ExitFunctionECSkipFPCRFrameDoorbell finds the doorbell at x28 + 0xac0");
 
 NTSTATUS ProcessInit() {
   if (!InitSyscalls()) {

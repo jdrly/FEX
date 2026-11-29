@@ -346,7 +346,9 @@ EXIT_FUNCTION_COUNTED ExitFunctionECCountedSkipFPCR, ExitFunctionECSkipFPCR
   // native code enters, keeps branching to ExitFunctionEC. Whenever JIT code runs, the CPU area's SuspendDoorbell points
   // to the frame's (ThreadInit), so both read the same word. As in ExitFunctionEC, InSimulation is cleared before the
   // doorbell is read: a suspend that comes before the store rings the doorbell, one after it stops the thread where it
-  // is. Module.cpp checks the offset. The single load is aurora-silicon/fex's, from its pull request 56 (MIT).
+  // is. The doorbell's address goes into x16 before the store, as a context that is set while the thread is stopped
+  // after it passes through the ARM64EC context, which keeps x16 and x17 and zeroes x28. Module.cpp checks the
+  // offset. The single load is aurora-silicon/fex's, from its pull request 56 (MIT).
 .global ExitFunctionECFrameDoorbell
 ExitFunctionECFrameDoorbell:
   mrs x17, fpcr
@@ -358,9 +360,10 @@ ExitFunctionECFrameDoorbell:
 
 .global ExitFunctionECSkipFPCRFrameDoorbell
 ExitFunctionECSkipFPCRFrameDoorbell:
+  add x16, x28, #0xac0 // &CpuStateFrame::SuspendDoorbell
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
-  ldr w17, [x28, #0xac0] // CpuStateFrame::SuspendDoorbell
+  ldr w17, [x16]
   cbz w17, ExitFunctionSuspendResumePoint
   b ExitFunctionSuspendPoint
 

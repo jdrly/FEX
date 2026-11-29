@@ -464,10 +464,14 @@ abi_range abiflags-both
 # doorbell from the frame". exitbell.exe (tests/gw2/exitbell.c) has a native function return to its
 # native caller through check_target_ec 1,000 times, then suspends a thread that loops over calls to
 # native code 1,000 times, and each suspend has to come within 10 s. Off under both FEXes, then on
-# with the full exit, and on with FEX_PROFILESTATS, whose threads take the counted exit. The dev set
-# below adds afp, and counters-dev the counted exit with it. The program prints how many suspends
-# stopped in FEX's DLL, and exitbell-in-fex says whether any did: a suspend the exit's doorbell check
-# takes resumes there. Then Mach9's smoke test with it.
+# with the full exit, and on with FEX_PROFILESTATS, whose threads take the counted exit. With
+# FEX_SKIPRETURNSITESUSPENDCHECK=1 the exit's check is the only poll in the loop: the block the call
+# returns to doesn't poll, and the loop closes with a je back, which doesn't either. A doorbell rung
+# while the thread runs JIT code is then answered there or not at all, so an exit that missed it
+# fails the suspend's 10 s, on and off. The dev set below has both switches and afp, and
+# counters-dev the counted exit with afp. The program prints how many suspends stopped in FEX's DLL,
+# and exitbell-in-fex says whether any did: a suspend the exit's doorbell check takes resumes there.
+# Then Mach9's smoke test with it.
 exitbell='gw2 test exitbell: passed'
 bell=FEX_EXITDOORBELLFROMFRAME=1
 belllog='Exits to native code read the suspend doorbell from the frame'
@@ -477,6 +481,8 @@ check exitbell-on mine 90 exitbell.exe "$exitbell" $bell $fpcrlog
 exit_thunk exitbell-on yes "$belllog"
 if [[ $which == mine ]]; then report exitbell-in-fex exitbell-on "*suspends in FEX's DLL: [1-9]*"; fi
 check exitbell-on-profilestats mine 90 exitbell.exe "$exitbell" $bell FEX_PROFILESTATS=1
+check exitbell-skipret mine 90 exitbell.exe "$exitbell" $skipret
+check exitbell-on-skipret mine 90 exitbell.exe "$exitbell" $bell $skipret
 check smoke-exitbell mine 40 fex.exe "$smoke" $bell
 
 # The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again

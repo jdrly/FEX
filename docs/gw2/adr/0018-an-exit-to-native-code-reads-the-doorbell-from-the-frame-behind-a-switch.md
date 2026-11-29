@@ -19,7 +19,10 @@ With `FEX_EXITDOORBELLFROMFRAME=1`, `ProcessInit` gives every thread one of four
 | `always`, or `afp` with AFP | `ExitFunctionECFrameDoorbell` | `ExitFunctionECCountedFrameDoorbell` |
 | `afp` without AFP | `ExitFunctionECSkipFPCRFrameDoorbell` | `ExitFunctionECCountedSkipFPCRFrameDoorbell` |
 
-Each clears `InSimulation` before it reads the doorbell, as the engine's exit does, then goes to
+Each takes the doorbell's address, `x28 + 0xac0`, into `x16` and clears `InSimulation` before it
+reads the doorbell, as the engine's exit does. A thread stopped between the store and the load is
+in native code, and a context set on it then passes through the ARM64EC context, which keeps `x16`
+and zeroes `x28` (Wine's `unwind.h`). Then the exit goes to
 `ExitFunctionSuspendResumePoint` or, rung, to `ExitFunctionSuspendPoint`, whose `brk` FEX handles
 by the address as before. `Module.cpp` checks `0xac0` with a `static_assert`. The counted exits and
 the hardware TSO wrappers keep reading through the CPU area's pointer: the wrappers run where `x28`
@@ -54,13 +57,16 @@ I left it out for two reasons:
   `Module.S`.
 - Code generation doesn't change: the JIT branches through `Pointers.ExitFunctionEC` as before, and
   the option has `AffectsCodeGen` false, so `FormatVersion` stays. No offset in `GW2Contract.h`
-  moves.
+  moves. The option's place in the generated list shifts `CONFIG_VERSION`'s ordinal, so a disk
+  cache's key changes, as with each option of mine. My arm64 builds don't enable the disk cache.
 - If `SuspendDoorbell` ever moves in `CpuStateFrame`, the `static_assert` stops the build, and
   `Module.S`'s `#0xac0` has to follow.
 - Tests: `tests/gw2/exitbell.c` suspends a thread that loops over calls to native code 1,000 times,
   each within 10 s, and has a native function return to its native caller through `check_target_ec`
-  1,000 times. Off under both FEXes, on with the full exit and with `FEX_PROFILESTATS`. The dev
-  rerun set has it on with `afp`, so `counters-dev` runs the fourth exit.
+  1,000 times. Off under both FEXes, on with the full exit and with `FEX_PROFILESTATS`, and off and
+  on with `FEX_SKIPRETURNSITESUSPENDCHECK=1`. With that switch the exit's check is the only poll in
+  the loop, so a doorbell the exit missed fails the suspend's 10 s. The dev rerun set has both
+  switches and `afp`, so `counters-dev` runs the fourth exit.
 - Dev builds turn it on for `Gw2-64.exe` once the app's `dev-switches.conf` has the line
   `FEX_EXITDOORBELLFROMFRAME=1`.
 
