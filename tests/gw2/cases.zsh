@@ -386,16 +386,17 @@ check ripaddr-on mine 60 ripaddr.exe "$ripaddr" $addrlit
 # test with it.
 fpcr='gw2 test fpcr: passed'
 fpcrlog=(FEX_SILENTLOG=0 WINEDEBUG=)
-# exit_thunk <label> <yes|no>: whether FEX logged that it chose the exits without the FPCR check
+# exit_thunk <label> <yes|no> [<line>]: whether FEX logged "FEX: <line>", by default that it chose the
+# exits without the FPCR check
 exit_thunk() {
   [[ $which == mine ]] && (( ${+ran[$1]} )) || return 0
-  local said=no log=()
+  local line=${3:-Exits to native code skip the FPCR check} said=no log=()
   [[ -f $prefix/$1.log ]] && log=(${(f)"$(tr -d '\r' <"$prefix/$1.log")"})
-  (( ${log[(I)*FEX: Exits to native code skip the FPCR check*]} )) && said=yes
+  (( ${log[(I)*FEX: $line*]} )) && said=yes
   if [[ $said == "$2" ]]; then
-    print "ok    $1-exit: skips the FPCR check: $said"
+    print "ok    $1-exit: $line: $said"
   else
-    print "FAIL  $1-exit: skips the FPCR check: $said, wanted $2"
+    print "FAIL  $1-exit: $line: $said, wanted $2"
     failed+=1
   fi
 }
@@ -458,13 +459,34 @@ check abiflags both 60 abiflags.exe "$abiflags"
 check abiflags-both mine 60 abiflags.exe "$abiflags" $abiout FEX_SILENTLOG=0 WINEDEBUG=
 abi_range abiflags-both
 
+# jdrly/gw2-on-mac#407: FEX_EXITDOORBELLFROMFRAME. An exit from JIT code into native code reads the
+# suspend doorbell from the frame in x28, and FEX logs "Exits to native code read the suspend
+# doorbell from the frame". exitbell.exe (tests/gw2/exitbell.c) has a native function return to its
+# native caller through check_target_ec 1,000 times, then suspends a thread that loops over calls to
+# native code 1,000 times, and each suspend has to come within 10 s. Off under both FEXes, then on
+# with the full exit, and on with FEX_PROFILESTATS, whose threads take the counted exit. The dev set
+# below adds afp, and counters-dev the counted exit with it. The program prints how many suspends
+# stopped in FEX's DLL, and exitbell-in-fex says whether any did: a suspend the exit's doorbell check
+# takes resumes there. Then Mach9's smoke test with it.
+exitbell='gw2 test exitbell: passed'
+bell=FEX_EXITDOORBELLFROMFRAME=1
+belllog='Exits to native code read the suspend doorbell from the frame'
+check exitbell both 90 exitbell.exe "$exitbell" $fpcrlog
+exit_thunk exitbell no "$belllog"
+check exitbell-on mine 90 exitbell.exe "$exitbell" $bell $fpcrlog
+exit_thunk exitbell-on yes "$belllog"
+if [[ $which == mine ]]; then report exitbell-in-fex exitbell-on "*suspends in FEX's DLL: [1-9]*"; fi
+check exitbell-on-profilestats mine 90 exitbell.exe "$exitbell" $bell FEX_PROFILESTATS=1
+check smoke-exitbell mine 40 fex.exe "$smoke" $bell
+
 # The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again
 # under a set of my switches runs once under each:
 #   dev          each of my on-or-off switches on: both lookups (#161, #162), the return
 #                lookup's (#343), the guest address literals' (#391), the exit's FPCR check
 #                at afp (#392), the branch fold's (#395), the return site's suspend check (#389),
-#                the flags at calls and returns at both (#390) and the lookup cache's unmark
-#                before its free (#406), which every thread's end runs.
+#                the flags at calls and returns at both (#390), the lookup cache's unmark
+#                before its free (#406), which every thread's end runs, and the exit's doorbell
+#                from the frame (#407).
 #                The values of the others that dev-switches.conf sets (128 MB, keep, a fixed L1,
 #                disableavx) have cases of their own above.
 #   engine-like  both lookups at 0, as the engine's FEX finds blocks. A release build of my app
@@ -475,7 +497,7 @@ abi_range abiflags-both
 # FEX_SMCCHECKS=full: FEX's default mode finds a write into code by the page's fault, full
 # checks each block, so each set has both.
 dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout
-  FEX_LOOKUPCACHEUNMARKFIRST=1)
+  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell)
 enginelike=($lookupsoff)
 check smoke-default-dev mine 40 fex.exe "$smoke" $dev
 check smoke-smcchecks-full-engine-like mine 160 fex.exe "$smoke" $enginelike FEX_SMCCHECKS=full
@@ -515,3 +537,5 @@ check callloop-dev mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=leaf $de
 check callloop-engine-like mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=both $enginelike
 check abiflags-dev mine 60 abiflags.exe "$abiflags" $dev
 check abiflags-engine-like mine 60 abiflags.exe "$abiflags" $enginelike
+check exitbell-dev mine 90 exitbell.exe "$exitbell" $dev
+check exitbell-engine-like mine 90 exitbell.exe "$exitbell" $enginelike
