@@ -6,8 +6,9 @@ Every exit from JIT code into native code checks the suspend doorbell after it c
 `InSimulation`. `ExitFunctionEC` and `ExitFunctionECSkipFPCR` (`Module.S`) reach it in three loads,
 each waiting for the one before: `TEB->ChpeV2CpuAreaInfo`, its `SuspendDoorbell` pointer, the
 doorbell. While JIT code runs, that pointer is the address of `CpuStateFrame::SuspendDoorbell`
-(`ThreadInit`), and JIT code holds the frame in `x28`, so the doorbell is one load away:
-`ldr w17, [x28, #0xac0]`, the same offset the JIT's own polls read. The game thread makes 36,800
+(`ThreadInit`), and JIT code holds the frame in `x28`, so the doorbell is one load away at
+`x28 + 0xac0`, the offset the JIT's own polls read: `add x16, x28, #0xac0` off the chain, then
+`ldr w17, [x16]`. The game thread makes 36,800
 exits a frame at #398's busy spot, and in #175's session 0.43% of its samples sit on the exit's
 instructions after the FPCR test.
 
@@ -41,7 +42,7 @@ that change. Mine doesn't need it: the frame load is only in the new exits, whic
 `check_target_ec` never reaches. It keeps branching to `ExitFunctionEC`, which still reads through
 the CPU area.
 
-I left it out for two reasons:
+I left it out for two reasons, and Jan agreed on 2026-11-30:
 
 - **It can't sit behind a switch with its bytes kept.** `DispatchJump` and `RetToEntryThunk` are DLL
   exports (`libarm64ecfex.def`) that Wine resolves when it loads FEX. A switch would need a load and
