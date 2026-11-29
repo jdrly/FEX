@@ -462,8 +462,9 @@ abi_range abiflags-both
 # under a set of my switches runs once under each:
 #   dev          each of my on-or-off switches on: both lookups (#161, #162), the return
 #                lookup's (#343), the guest address literals' (#391), the exit's FPCR check
-#                at afp (#392), the branch fold's (#395), the return site's suspend check (#389)
-#                and the flags at calls and returns at both (#390).
+#                at afp (#392), the branch fold's (#395), the return site's suspend check (#389),
+#                the flags at calls and returns at both (#390) and the lookup cache's unmark
+#                before its free (#406), which every thread's end runs.
 #                The values of the others that dev-switches.conf sets (128 MB, keep, a fixed L1,
 #                disableavx) have cases of their own above.
 #   engine-like  both lookups at 0, as the engine's FEX finds blocks. A release build of my app
@@ -473,7 +474,8 @@ abi_range abiflags-both
 # both. Each set runs Mach9's smoke test and entryfault once, one of them with
 # FEX_SMCCHECKS=full: FEX's default mode finds a write into code by the page's fault, full
 # checks each block, so each set has both.
-dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout)
+dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout
+  FEX_LOOKUPCACHEUNMARKFIRST=1)
 enginelike=($lookupsoff)
 check smoke-default-dev mine 40 fex.exe "$smoke" $dev
 check smoke-smcchecks-full-engine-like mine 160 fex.exe "$smoke" $enginelike FEX_SMCCHECKS=full
