@@ -67,6 +67,9 @@
 #   two switches, which it ran too until I dropped them on 2026-11-27 (docs/gw2/adr/0013).
 #   TestHarnessRunner gives FEX_ABIFLAGS the test's code as its range, and no test reads an
 #   arithmetic flag across a call or a return (docs/gw2/adr/0017).
+#   FEXCore's API test of the lookup cache (FEXCore/unittests/APITests/LookupCache.cpp) checks that its
+#   overcommit range is already free at the unmark unset and still reserved with
+#   FEX_LOOKUPCACHEUNMARKFIRST (jdrly/gw2-on-mac#406).
 #   FEX_SKIPRETURNSITESUSPENDCHECK (jdrly/gw2-on-mac#389) changes only what the JIT emits on Windows:
 #   on Linux the code is the same with it on and off, so the core job doesn't run with it.
 #   The pass with FEX_DISPATCHERL1LOOKUP=0 and asm-cuts run on a push and on a
@@ -698,7 +701,8 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DENABLE_ASSERTIONS=True \
             -DENABLE_VIXL_DISASSEMBLER=True -DBUILD_TESTING=True -DBUILD_THUNKS=False -DBUILD_FEXCONFIG=False
-          cmake --build build --target TestHarnessRunner CodeSizeValidation asm_files 32bit_asm_files instcountci_test_files
+          cmake --build build --target TestHarnessRunner CodeSizeValidation asm_files 32bit_asm_files instcountci_test_files \
+            FEXCore_Tests_LookupCache
           ccache --show-stats
       - name: Save ccache
         if: ${{ !cancelled() }}
@@ -768,6 +772,9 @@ jobs:
           git diff --name-only -- unittests/InstructionCountCI | sed 's/^/instcountci-numbers /' >"$out/instcountci-numbers.failed"
           # after the diff: this run writes the new numbers files too
           suite instcountci-lookup-off 'InstCountCI/.*\.instcountci$' FEX_ENTRYHEADERLOOKUP=0
+          # a lookup cache's overcommit range, unset freed before the unmark and with
+          # FEX_LOOKUPCACHEUNMARKFIRST still reserved at it (jdrly/gw2-on-mac#406)
+          suite apitests '\.LookupCache\.FEXCore_Tests$'
           LC_ALL=C sort "$out"/*.failed >"$out/failures"
           # a block's entry, from CodeSizeValidation's NOP block, with FEX_ENTRYHEADERLOOKUP off, on
           # and unset, which has to be on

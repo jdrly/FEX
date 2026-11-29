@@ -59,6 +59,7 @@ How to read the columns:
 | `branch-fold` | 1 | `FoldBranch` looks past the guest-opcode marker before a `Jcc` and past `test`'s flag invalidation, so a compare with zero and its `jz` or `jnz` become one `cbz` or `cbnz`, and a float compare's `axflag` goes into its branch, when the flags are dead on both exits (ADR 0015, jdrly/gw2-on-mac#395, from aurora-silicon/fex `edd71e9`). It came after the head this table was written against | `FEX_FOLDBRANCHPASTMARKERS` (off) | not in 0.2.1 | None yet. Its dev list row is for me to file | On the 3,109 units of #175's busy span, 5,927 compares and 2,053 `axflag`s go: 1,088,837 words to 1,080,840 (the hot-code study's harness). 3.07% of the game thread's samples sat on a compare with zero before a flag branch, 0.82% of it on `subs` forms that keep PF and stay. A fault after a folded branch doesn't report x86's flags (ADR 0015). No number from play | **decide.** Never a default. The open case is a sampler session and fps on and off |
 | `return-site-suspend` | 1 | The block a call in the same unit returns to doesn't poll the suspend doorbell, since the callee's entry did (ADR 0016, jdrly/gw2-on-mac#389, the idea of Squark's `0035` and MetalSharp's `0011`). The JIT emits the poll on Windows only. It came after the head this table was written against | `FEX_SKIPRETURNSITESUSPENDCHECK` (off) | not in 0.2.1 | None yet. Its dev list row is for me to file | On the 3,109 units of #175's busy span the 24,095 checks at return sites go, and the 3,109 at units' first entries and 704 before backward jumps stay: two instructions less a call that returns. 0.74% of the game thread's samples sat on those checks (the hot-code study of 2026-11-27, lever 1). Squark measured 1.1% fewer instructions and no change in time. No number from play | **decide.** Never a default. The open case is a session on and off |
 | `abi-flags` | 1 | In the main executable's `.text` a `ret`, a `call` or both mark the six arithmetic flags written before their exit, so the dead-flag pass drops what only the exit would have read, as the Windows x64 ABI allows (ADR 0017, jdrly/gw2-on-mac#390). The ARM64EC frontend registers the range. My search of `Gw2-64.exe` found no function that passes a flag across either. It came after the head this table was written against | `FEX_ABIFLAGS` (`off`) | not in 0.2.1 | None yet. Its dev list row is `=both` | On the 3,109 units of #175's busy span, 1,088,837 host instructions become 1,079,931 at `ret`, 1,070,579 at `call` and 1,061,487 at `both`. 1.43% of the game thread's samples sat on the lines that go, 606 of them on `cfinv` (the hot-code study of 2026-11-27, lever 2). No number from play | **decide.** Never a default. The open case is fps and the precision checks on and off |
+| `lookup-cache-unmark` | 1 | When a thread ends, its lookup cache takes its range out of the Windows frontends' emulated overcommit before it frees the range, not after. On ARM64EC, which tears a thread down outside `ThreadCreationMutex`, a thread that starts meanwhile can otherwise get the same range and lose its mark, fault on its first lazily committed page and deadlock on that mutex against a file read that invalidates code. WOW64 holds the mutex through the teardown (jdrly/gw2-on-mac#406, from aurora-silicon/fex pull request 58). It came after the head this table was written against | `FEX_LOOKUPCACHEUNMARKFIRST` (off) | not in 0.2.1 | None yet. Its dev list row is `=1` | Hearthstone hung on it while loading its data files (aurora's report). My tree has the same order, and nothing of mine has shown the hang. It runs once at each thread's end, on no hot path | **decide.** Not a default yet. By #406 it becomes one after a release with it on in dev builds and no new hang |
 | `kept-0.3.1-history` | 31 | athei's 10 commits of the 0.3.1 base and my 21 on them, reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 30 |
 | `engine-move-merges` | 2 | `4af914c59`, with `597e7ccbedd`'s tree, and `35f3f2d0c` (#21), with `8a969bc74`'s | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
 
@@ -72,7 +73,8 @@ Numbers like #25 are this fork's pull requests. The triage is my workspace's
 - **Does `fex` default to mine in a release?** Until it does, the whole series is carried for dev
   builds and for `set fex mine`. `block-lookups` is the one topic with a result from play.
 - **Open:** `code-buffer`, `tso-syscalls`, `avx-hide`, `return-lookup`, `guest-address-literal`,
-  `exit-fpcr`, `branch-fold`, `return-site-suspend` and `abi-flags`. None has a number from play.
+  `exit-fpcr`, `branch-fold`, `return-site-suspend`, `abi-flags` and `lookup-cache-unmark`. None has a
+  number from play.
 
 ### Dropped
 
@@ -261,6 +263,7 @@ exit-fpcr
 branch-fold
 return-site-suspend
 abi-flags
+lookup-cache-unmark
 engine-pins
 ```
 
@@ -289,6 +292,7 @@ exit-fpcr Exits: An exit into native code skips its FPCR read while AFP is off, 
 branch-fold Branches: A compare with zero folds into its jz or jnz past the guest-opcode marker, behind a switch
 return-site-suspend Suspend: The block a call returns to doesn't poll the suspend doorbell, behind a switch
 abi-flags Flags: Arithmetic flags are dead across a call and a return in the main executable, behind a switch
+lookup-cache-unmark Lookup cache: A thread's lookup cache leaves the emulated overcommit before it frees its range, behind a switch
 upstream-shufps SHUFPS: Upstream's one-source SHUFPS takes PSHUFD's path (FEX-Emu 604f018 and b5a4954)
 engine-pins Engine pins: The check against Mach9 0.4.0's engine, my disk cache version and the regenerated listings
 ```
