@@ -360,7 +360,7 @@ ExitFunctionECFrameDoorbell:
 
 .global ExitFunctionECSkipFPCRFrameDoorbell
 ExitFunctionECSkipFPCRFrameDoorbell:
-  add x16, x28, #0xac0 // &CpuStateFrame::SuspendDoorbell
+  add x16, x28, #0x530 // &CpuStateFrame::SuspendDoorbell
   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr w17, [x16]

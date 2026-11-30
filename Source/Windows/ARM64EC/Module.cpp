@@ -1010,8 +1010,8 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
 // ExitDoorbellFromFrame takes the ones that read the suspend doorbell from the frame in x28.
 static void* ExitFunction = &ExitFunctionEC;
 static void* ExitFunctionCounted = &ExitFunctionECCounted;
-static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0xac0,
-              "Module.S: ExitFunctionECSkipFPCRFrameDoorbell finds the doorbell at x28 + 0xac0");
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530,
+              "Module.S: ExitFunctionECSkipFPCRFrameDoorbell finds the doorbell at x28 + 0x530");
 
 NTSTATUS ProcessInit() {
   if (!InitSyscalls()) {

@@ -7,8 +7,8 @@ Every exit from JIT code into native code checks the suspend doorbell after it c
 each waiting for the one before: `TEB->ChpeV2CpuAreaInfo`, its `SuspendDoorbell` pointer, the
 doorbell. While JIT code runs, that pointer is the address of `CpuStateFrame::SuspendDoorbell`
 (`ThreadInit`), and JIT code holds the frame in `x28`, so the doorbell is one load away at
-`x28 + 0xac0`, the offset the JIT's own polls read: `add x16, x28, #0xac0` off the chain, then
-`ldr w17, [x16]`. The game thread makes 36,800
+`x28 + 0x530`, the offset the JIT's own polls read in the ARM64EC build: `add x16, x28, #0x530`
+off the chain, then `ldr w17, [x16]`. The game thread makes 36,800
 exits a frame at #398's busy spot, and in #175's session 0.43% of its samples sit on the exit's
 instructions after the FPCR test.
 
@@ -20,17 +20,20 @@ With `FEX_EXITDOORBELLFROMFRAME=1`, `ProcessInit` gives every thread one of four
 | `always`, or `afp` with AFP | `ExitFunctionECFrameDoorbell` | `ExitFunctionECCountedFrameDoorbell` |
 | `afp` without AFP | `ExitFunctionECSkipFPCRFrameDoorbell` | `ExitFunctionECCountedSkipFPCRFrameDoorbell` |
 
-Each takes the doorbell's address, `x28 + 0xac0`, into `x16` and clears `InSimulation` before it
+Each takes the doorbell's address, `x28 + 0x530`, into `x16` and clears `InSimulation` before it
 reads the doorbell, as the engine's exit does. A thread stopped between the store and the load is
 in native code, and a context set on it then passes through the ARM64EC context, which keeps `x16`
 and zeroes `x28` (Wine's `unwind.h`). Then the exit goes to
 `ExitFunctionSuspendResumePoint` or, rung, to `ExitFunctionSuspendPoint`, whose `brk` FEX handles
-by the address as before. `Module.cpp` checks `0xac0` with a `static_assert`. The counted exits and
+by the address as before. `Module.cpp` checks `0x530` with a `static_assert`. The counted exits and
 the hardware TSO wrappers keep reading through the CPU area's pointer: the wrappers run where `x28`
 isn't known, and the counted exits need the stats pointer next to the doorbell anyway.
 
 The single load is aurora-silicon/fex's, from its pull request 56 (open, MIT, head `b44de886`). I
-wrote mine on my tree. Its `#0x530` is aurora's frame layout, not mine.
+wrote mine on my tree. #407 expected my offset to differ from aurora's `#0x530`, from the
+`[x28, #2752]` (0xac0) of the hot-code study's listing. That listing comes from a Linux build with
+the Windows suspend check forced in, whose frame is laid out differently. In the ARM64EC build the
+doorbell is at 0x530, as in aurora's, which the build's `static_assert` showed on the first run.
 
 ## Why `check_target_ec` keeps its path
 
@@ -61,7 +64,7 @@ I left it out for two reasons, and Jan agreed on 2026-11-30:
   moves. The option's place in the generated list shifts `CONFIG_VERSION`'s ordinal, so a disk
   cache's key changes, as with each option of mine. My arm64 builds don't enable the disk cache.
 - If `SuspendDoorbell` ever moves in `CpuStateFrame`, the `static_assert` stops the build, and
-  `Module.S`'s `#0xac0` has to follow.
+  `Module.S`'s `#0x530` has to follow.
 - Tests: `tests/gw2/exitbell.c` suspends a thread that loops over calls to native code 1,000 times,
   each within 10 s, and has a native function return to its native caller through `check_target_ec`
   1,000 times. Off under both FEXes, on with the full exit and with `FEX_PROFILESTATS`, and off and
