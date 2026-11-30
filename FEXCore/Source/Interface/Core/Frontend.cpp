@@ -1434,7 +1434,7 @@ void Decoder::CheckInlinedCallees() {
       Instructions[Origin] += Block.NumInstructions;
     }
     // An edge to Address. Without a block there it leaves the unit, unless MayEnd: the return site of an ordinary call
-    // to a function that doesn't return, which the decoder dropped for an invalid instruction, or the code after an
+    // to a function that doesn't return, whose first instruction the decoder found invalid, or the code after an
     // instruction that doesn't go on. A return site the decoder didn't reach, or dropped for its zero bytes, is a way
     // out. A block there has to be of the same origin either way.
     auto Edge = [&](uint64_t Address, bool MayEnd = false) {
@@ -1503,9 +1503,16 @@ void Decoder::CheckInlinedCallees() {
       break;
     case 0xE9:
     case 0xEB: Edge(End + Last.Src[0].Literal()); break;
+    case 0xE0 ... 0xE3:
+      // loop and jrcxz leave the unit unless their target is a block of it, which then has to be of the same origin,
+      // as the block after them
+      RejectInline(Origin);
+      Edge(End + Last.Src[0].Literal(), true);
+      Edge(End, true);
+      break;
     default:
-      // An indirect jump, a loop or jrcxz, any other int, popf: a way out other than the ret. What can go on after it
-      // in the unit, from the unit's own code too, has to be of the same origin.
+      // An indirect jump, any other int, popf: a way out other than the ret. What can go on after it in the unit, from
+      // the unit's own code too, has to be of the same origin.
       RejectInline(Origin);
       Edge(End, true);
       break;
@@ -2034,7 +2041,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
             DecodedMaxAddress -= PCOffset;
           }
           EraseBlock = true;
-          if (InlineEnabled) {
+          if (InlineEnabled && BlockIt->NumInstructions == 1 &&
+              (BlockIt->BlockStatus == DecodedBlockStatus::INVALID_INST || BlockIt->BlockStatus == DecodedBlockStatus::UNIMPLEMENTED_INST)) {
             InvalidBlocks.insert(BlockIt->Entry);
           }
         } else {

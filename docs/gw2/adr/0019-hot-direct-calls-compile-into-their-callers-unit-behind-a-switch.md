@@ -53,10 +53,11 @@ as before. Once the unit is decoded, `Decoder::CheckInlinedCallees` keeps a call
   system call, `int 0x81`, the cycle counter, and `int 0x2d`, the debug services) reject it. An
   `int3` or `__fastfail`'s `int 0x29` ends a path with an exception that doesn't come back, as any
   instruction can. The return site of an ordinary call to a function that doesn't return may be
-  missing where the decoder dropped it for an invalid instruction, but not where it dropped it for
-  its zero bytes or ran out of instructions before it got there;
-- no other code branches or falls into it, after any instruction that can go on in the unit, and
-  its entry is its own: shared code rejects both sides;
+  missing where its first instruction is invalid, but not where the decoder dropped it for a
+  later one or for its zero bytes, or ran out of instructions before it got there;
+- no other code branches or falls into it, after any instruction that can go on in the unit (a
+  `loop` or `jrcxz` of the caller's that reaches one of its blocks among them), and its entry is
+  its own: shared code rejects both sides;
 - it has at most N instructions, all within 2 GB of the unit's entry, where the IR's `i32` guest
   offsets reach;
 - if it lies below the unit's entry, none of its instructions is in memory the guest can write (see
@@ -171,8 +172,8 @@ Nobody has measured this in play.
   below the loop's function, each suspended 1,000 times; and two callees, above and below their
   caller, that fault 1,000 times each, caught in the caller by a vectored handler that moves the
   thread to a landing pad, and 1,000 times each resumed after the load. Inlined at 8, every suspend
-  is at the loop's top, every fault names the callee's load, and every call returns what it
-  should. Off, under both FEXes; on; with a list of three of the four sites, where the fourth stays
+  is at the loop's top with the flags the loop's compare left, every fault names the callee's
+  load, and every call returns what it should. Off, under both FEXes; on; with a list of three of the four sites, where the fourth stays
   an ordinary call; with a list that can't be read.
 - The inline set reruns Mach9's smoke test, `entryfault`, `retlookup`, `ripaddr`, `foldbranch`,
   `abiflags`, `singlestep`, `exitbell` and `inlinecall` with the dev switches and `FEX_INLINECALLS=64`, no list,
@@ -185,7 +186,8 @@ On the rented M1, with a build of this branch and the engine's Wine, every case 
 checks there needed a local build I didn't commit:
 
 - Without the header polls, the first suspend of `inlinecall.exe`'s loop isn't answered within
-  10 s. The suspend test catches a missing poll.
+  10 s. Without the header's flags, with the dev set's branch fold and `FEX_ABIFLAGS=both`, the
+  first suspend shows stale flags (`0x283`). The suspend test catches both.
 - With a count of the out-of-line lookup's misses, over `inlinecall.exe`'s 4,000 faulting calls
   and 4,000 others: 10,002 misses off, 8,002 inlined at 8, and 10,002 inlined without the push-back,
   the same in three runs each. Inlining leaves the call-return stack's hit rate better than off,

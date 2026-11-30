@@ -9,8 +9,9 @@
  *             polls nothing. One leaf lies above the loop's function, one below it, where the
  *             unit's guest offsets are negative. Each loop is suspended 1,000 times, within 10 s
  *             each time. Inlined, the header of the loop polls: every suspend has to be at the
- *             loop's top, with rax equal to the counter in memory. Not inlined, at the leaf's
- *             entry or after the call, as in tests/gw2/callloop.c.
+ *             loop's top, with rax equal to the counter in memory and the flags the loop's
+ *             compare left, though the leaf writes them before it reads any. Not inlined, at the
+ *             leaf's entry or after the call, as in tests/gw2/callloop.c.
  *   catch     a function calls a 2-instruction callee that loads through its argument, 1,000 times
  *             with a valid pointer and 1,000 times with NULL. A vectored handler takes the access
  *             violation, which has to name the callee's load, and sends the thread to a landing
@@ -180,6 +181,9 @@ static const struct loop loops[] = {
 
 #define SUSPENDS 1000
 #define LIMIT_MS 10000
+/* CF, PF, AF, ZF, SF and OF, and what cmpl $0, (%rdx) leaves them at while stop is 0: PF and ZF set */
+#define ARITH_FLAGS 0x8d5
+#define CMP_EQUAL_FLAGS 0x44
 
 static volatile long long counter;
 static volatile LONG stop;
@@ -260,12 +264,12 @@ static void suspend_loop(const struct loop *l, int inlined)
         at_leaf += leaf;
         at_ret += ret;
         if (!(inlined ? top : leaf || ret) || (long long)seen.Rax != memory || seen.Rcx != (DWORD64)&counter ||
-            seen.Rdx != (DWORD64)&stop)
+            seen.Rdx != (DWORD64)&stop || (inlined && (seen.EFlags & ARITH_FLAGS) != CMP_EQUAL_FLAGS))
         {
             printf("gw2 test inlinecall: suspend %s FAILED at %d: rip %p (top %p, leaf %p, after the call %p), rax %lld, counter %lld, "
-                   "rcx %p, rdx %p\n",
+                   "rcx %p, rdx %p, eflags %#lx\n",
                    l->name, i, (void *)seen.Rip, (const void *)l->top, (const void *)l->leaf, (const void *)l->ret,
-                   (long long)seen.Rax, memory, (void *)seen.Rcx, (void *)seen.Rdx);
+                   (long long)seen.Rax, memory, (void *)seen.Rcx, (void *)seen.Rdx, (unsigned long)seen.EFlags);
             failed = 1;
             ResumeThread(t);
             return;
