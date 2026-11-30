@@ -128,6 +128,15 @@ public:
     return it->second.BlockEntry;
   }
 
+  // GW2 on Mac (jdrly/gw2-on-mac#408): the unit's inlined calls, and the callee whose code the block being dispatched
+  // is, 0 for the unit's own code
+  void SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedBlockInformation* Info) {
+    InlineInfo = Info;
+  }
+  void SetInlineOrigin(uint64_t Origin) {
+    InlineOrigin = Origin;
+  }
+
   void SetNewBlockIfChanged(uint64_t RIP) {
     auto it = JumpTargets.find(RIP);
     if (it == JumpTargets.end()) {
@@ -2674,6 +2683,10 @@ private:
   bool BlockSetRIP {false};
 
   bool Multiblock {};
+  const FEXCore::Frontend::Decoder::DecodedBlockInformation* InlineInfo {};
+  uint64_t InlineOrigin {};
+  bool InlinedCall(const X86Tables::DecodedOp& Op, uint64_t Target);
+  bool InlinedRet(const X86Tables::DecodedOp& Op);
   bool Is64BitMode {};
   uint64_t Entry {};
 

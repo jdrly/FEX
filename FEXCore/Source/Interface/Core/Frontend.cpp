@@ -1234,6 +1234,13 @@ void Decoder::BranchTargetInMultiblockRange() {
       return;
     }
 
+    // GW2 on Mac (jdrly/gw2-on-mac#408): a direct call to a callee that compiles into this unit. Its ret jumps back to
+    // the return site, which is no entry point then: a return that comes back another way finds it through the lookup.
+    if (InlineEnabled && !CurrentOrigin && DecodeInst->OP == 0xE8 && TryInlineCall(InstEnd + DecodeInst->Src[0].Literal(), InstEnd)) {
+      AddBranchTarget(InstEnd);
+      return;
+    }
+
     AddBranchTarget(InstEnd);
     BlockInfo.EntryPoints.emplace(InstEnd);
     return;
@@ -1274,7 +1281,9 @@ void Decoder::BranchTargetInMultiblockRange() {
   // Forbid distant branches to have the cost code better match the guest code layout, avoiding massive (range-wise) code
   // blocks in highly fragmented guest code. Such branches are often not-taken branches to garbage in obfuscated code.
   constexpr uint64_t MAX_FORWARD_BRANCH_DIST = FEXCore::Utils::FEX_PAGE_SIZE * 4;
-  bool ValidMultiblockMember = TargetRIP >= EntryPoint && TargetRIP < std::min(InstEnd + MAX_FORWARD_BRANCH_DIST, SectionMaxAddress);
+  // An inlined callee can lie below the unit's entry, and its branches within it are members too
+  const uint64_t RangeStart = CurrentOrigin ? std::min(EntryPoint, CurrentOrigin) : EntryPoint;
+  bool ValidMultiblockMember = TargetRIP >= RangeStart && TargetRIP < std::min(InstEnd + MAX_FORWARD_BRANCH_DIST, SectionMaxAddress);
 
 #ifdef ARCHITECTURE_arm64ec
   ValidMultiblockMember = ValidMultiblockMember && !RtlIsEcCode(TargetRIP);
@@ -1381,7 +1390,282 @@ bool Decoder::InstCanContinue() const {
   return false;
 }
 
+bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
+  if (Target == ReturnRIP || Target == EntryPoint || InlineRejected.contains(Target) || Target >= SectionMaxAddress ||
+      !CTX->InlineCallSite(ReturnRIP)) {
+    return false;
+  }
+#ifdef ARCHITECTURE_arm64ec
+  if (RtlIsEcCode(Target)) {
+    return false;
+  }
+#endif
+  // Whether the callee qualifies is checked once the unit is decoded (CheckInlinedCallees)
+  BlockInfo.InlinedCalls[Target].push_back(ReturnRIP);
+  BlockInfo.InlinedCallSites.emplace(ReturnRIP, Target);
+  const auto Caller = std::exchange(CurrentOrigin, Target);
+  AddBranchTarget(Target);
+  CurrentOrigin = Caller;
+  return true;
+}
+
+void Decoder::RejectInline(uint64_t Origin) {
+  if (Origin && InlineRejected.insert(Origin).second) {
+    InlineRetry = true;
+  }
+}
+
+// A callee compiles into the unit only if its code is its own and leaves only by its ret or by calls: every edge out
+// of one of its blocks goes to a block of the same callee, and no other code branches into it. Its instructions are
+// at most FEX_INLINECALLS, within 2 GB of the unit's entry, and none below the entry is in memory the guest can write:
+// inline SMC looks for a write within the unit's range from its entry up. Anything else rejects the callee, and the
+// unit is decoded again without it.
+void Decoder::CheckInlinedCallees() {
+  auto FindBlock = [this](uint64_t Address) -> const DecodedBlocks* {
+    auto It = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Address,
+                               [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+    return It != BlockInfo.Blocks.end() && It->Entry == Address ? &*It : nullptr;
+  };
+
+  fextl::map<uint64_t, uint64_t> Instructions;
+  for (const auto& Block : BlockInfo.Blocks) {
+    const uint64_t Origin = BlockOriginOf(Block.Entry);
+    if (Origin) {
+      Instructions[Origin] += Block.NumInstructions;
+    }
+    // An edge to Address. Without a block there it leaves the unit, unless MayEnd: the return site of an ordinary call
+    // to a function that doesn't return, whose first instruction the decoder found invalid, or the code after an
+    // instruction that doesn't go on. A return site the decoder didn't reach, or dropped for its zero bytes, is a way
+    // out. A block there has to be of the same origin either way.
+    auto Edge = [&](uint64_t Address, bool MayEnd = false) {
+      const auto Succ = FindBlock(Address);
+      if (!Succ) {
+        if (!MayEnd) {
+          RejectInline(Origin);
+        }
+        return;
+      }
+      const uint64_t SuccOrigin = BlockOriginOf(Succ->Entry);
+      if (SuccOrigin != Origin) {
+        RejectInline(Origin);
+        RejectInline(SuccOrigin);
+      }
+    };
+
+    const uint64_t End = Block.Entry + Block.Size;
+    if (Block.BlockStatus != DecodedBlockStatus::SUCCESS || !Block.NumInstructions) {
+      RejectInline(Origin);
+      continue;
+    }
+    // The IR's guest offsets from the unit's entry are i32
+    const auto FitsOffset = [this](uint64_t Address) {
+      const auto Offset = static_cast<int64_t>(Address - EntryPoint);
+      return Offset == static_cast<int32_t>(Offset);
+    };
+    if (Origin && (!FitsOffset(Block.Entry) || !FitsOffset(End))) {
+      RejectInline(Origin);
+      continue;
+    }
+    const auto& Last = Block.DecodedInstructions[Block.NumInstructions - 1];
+    const auto Flags = Last.TableInfo ? Last.TableInfo->Flags : 0;
+    if (!(Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END))) {
+      Edge(End);
+      continue;
+    }
+    if (Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+      if (auto Site = BlockInfo.InlinedCallSites.find(End); Site != BlockInfo.InlinedCallSites.end() && Last.OP == 0xE8) {
+        // The callee's entry is its own block, and the ret has a return site to go back to
+        const auto Callee = FindBlock(Site->second);
+        if (Origin || !Callee || BlockOriginOf(Callee->Entry) != Site->second || !FindBlock(End)) {
+          RejectInline(Site->second);
+        }
+      }
+      // The return site, of an inlined call or of an ordinary one
+      Edge(End, !BlockInfo.InlinedCallSites.contains(End) && InvalidBlocks.contains(End));
+      continue;
+    }
+    if (Last.OP == 0xCC || (Last.OP == 0xCD && Last.Src[0].IsLiteral() && Last.Src[0].Literal() == 0x29)) {
+      // int3 and __fastfail's int 0x29 raise an exception that doesn't come back, which leaves the unit as one would
+      // from any instruction. Every other instruction that ends a block without a branch, popf, an int that Windows
+      // services and goes on after, a system call, rejects the callee below.
+      Edge(End, true);
+      continue;
+    }
+    switch (Last.OP) {
+    case 0xC2:
+    case 0xC3:
+      // An inlined callee's ret goes to the return sites of its calls, which the calls checked
+      break;
+    case 0x70 ... 0x7F:
+    case 0x80 ... 0x8F:
+      Edge(End + Last.Src[0].Literal());
+      Edge(End);
+      break;
+    case 0xE9:
+    case 0xEB: Edge(End + Last.Src[0].Literal()); break;
+    case 0xE0 ... 0xE3:
+      // loop and jrcxz leave the unit unless their target is a block of it, which then has to be of the same origin,
+      // as the block after them
+      RejectInline(Origin);
+      Edge(End + Last.Src[0].Literal(), true);
+      Edge(End, true);
+      break;
+    default:
+      // An indirect jump, any other int, popf: a way out other than the ret. What can go on after it in the unit, from
+      // the unit's own code too, has to be of the same origin.
+      RejectInline(Origin);
+      Edge(End, true);
+      break;
+    }
+  }
+
+  for (const auto& [Callee, Count] : Instructions) {
+    if (Count > CTX->Config.InlineCalls()) {
+      RejectInline(Callee);
+    }
+  }
+
+  for (const auto& Inst : WritableInsts) {
+    if (Inst.Address >= EntryPoint) {
+      continue;
+    }
+    auto It = std::upper_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Inst.Address,
+                               [](uint64_t Address, const auto& a) { return Address < a.Entry; });
+    if (It != BlockInfo.Blocks.begin()) {
+      RejectInline(BlockOriginOf(std::prev(It)->Entry));
+    }
+  }
+}
+
+// The callee's entry polled the suspend doorbell, and an inlined call doesn't. So a loop that contains an inlined call
+// polls at its header: the target of each back edge, from a depth-first walk of the unit's blocks, whose loop holds a
+// block that ends in an inlined call. Every cycle has a back edge, and its loop, the blocks that reach the edge's source
+// without passing its target, holds the whole cycle. The ret of a callee with several calls in the unit is taken to go
+// back to each of their return sites, which can only add a poll.
+void Decoder::FindLoopsWithInlinedCalls() {
+  auto& Blocks = BlockInfo.Blocks;
+  const size_t Count = Blocks.size();
+  auto Index = [&](uint64_t Address) -> std::optional<size_t> {
+    auto It = std::lower_bound(Blocks.begin(), Blocks.end(), Address, [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+    if (It == Blocks.end() || It->Entry != Address) {
+      return std::nullopt;
+    }
+    return It - Blocks.begin();
+  };
+
+  fextl::vector<fextl::vector<size_t>> Succs(Count), Preds(Count);
+  fextl::vector<bool> InlinedCall(Count);
+  for (size_t i = 0; i < Count; ++i) {
+    const auto& Block = Blocks[i];
+    auto Add = [&](uint64_t Address) {
+      if (auto j = Index(Address)) {
+        Succs[i].push_back(*j);
+        Preds[*j].push_back(i);
+      }
+    };
+    const uint64_t End = Block.Entry + Block.Size;
+    if (!Block.NumInstructions) {
+      continue;
+    }
+    const auto& Last = Block.DecodedInstructions[Block.NumInstructions - 1];
+    const auto Flags = Last.TableInfo ? Last.TableInfo->Flags : 0;
+    if (!(Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END))) {
+      Add(End);
+    } else if (Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+      if (auto Site = BlockInfo.InlinedCallSites.find(End); Site != BlockInfo.InlinedCallSites.end() && Last.OP == 0xE8) {
+        InlinedCall[i] = true;
+        Add(Site->second);
+      } else {
+        Add(End);
+      }
+    } else {
+      switch (Last.OP) {
+      case 0xC2:
+      case 0xC3:
+        if (auto Sites = BlockInfo.InlinedCalls.find(Block.InlineOrigin); Block.InlineOrigin && Sites != BlockInfo.InlinedCalls.end()) {
+          for (auto Site : Sites->second) {
+            Add(Site);
+          }
+        }
+        break;
+      case 0xE9:
+      case 0xEB: Add(End + Last.Src[0].Literal()); break;
+      case 0x70 ... 0x7F:
+      case 0x80 ... 0x8F:
+      case 0xE0 ... 0xE3:
+        // A conditional branch, a loop or jrcxz goes to its target or on
+        Add(End + Last.Src[0].Literal());
+        Add(End);
+        break;
+      default:
+        // Anything else at worst has an edge too many
+        Add(End);
+        break;
+      }
+    }
+  }
+
+  // Depth-first from the entry, then from any block it doesn't reach. 0 unvisited, 1 on the walk's stack, 2 done.
+  fextl::vector<uint8_t> State(Count);
+  fextl::vector<std::pair<size_t, size_t>> BackEdges;
+  fextl::vector<std::pair<size_t, size_t>> Stack;
+  auto Walk = [&](size_t Root) {
+    if (State[Root]) {
+      return;
+    }
+    State[Root] = 1;
+    Stack.push_back({Root, 0});
+    while (!Stack.empty()) {
+      auto& [Node, Next] = Stack.back();
+      if (Next == Succs[Node].size()) {
+        State[Node] = 2;
+        Stack.pop_back();
+        continue;
+      }
+      const size_t Succ = Succs[Node][Next++];
+      if (State[Succ] == 1) {
+        BackEdges.push_back({Node, Succ});
+      } else if (!State[Succ]) {
+        State[Succ] = 1;
+        Stack.push_back({Succ, 0});
+      }
+    }
+  };
+  if (auto Entry = Index(EntryPoint)) {
+    Walk(*Entry);
+  }
+  for (size_t i = 0; i < Count; ++i) {
+    Walk(i);
+  }
+
+  fextl::vector<bool> InLoop(Count);
+  fextl::vector<size_t> Work;
+  for (auto [Source, Header] : BackEdges) {
+    if (Blocks[Header].SuspendCheck) {
+      continue;
+    }
+    std::fill(InLoop.begin(), InLoop.end(), false);
+    InLoop[Header] = true;
+    bool HasInlinedCall = InlinedCall[Header];
+    Work.assign(1, Source);
+    while (!Work.empty() && !HasInlinedCall) {
+      const size_t Node = Work.back();
+      Work.pop_back();
+      if (InLoop[Node]) {
+        continue;
+      }
+      InLoop[Node] = true;
+      HasInlinedCall = InlinedCall[Node];
+      Work.insert(Work.end(), Preds[Node].begin(), Preds[Node].end());
+    }
+    Blocks[Header].SuspendCheck = HasInlinedCall;
+  }
+}
+
 void Decoder::AddBranchTarget(uint64_t Target) {
+  if (InlineEnabled) {
+    BlockOrigin.try_emplace(Target, CurrentOrigin);
+  }
   if (VisitedBlocks.contains(Target)) {
     return;
   }
@@ -1403,6 +1687,12 @@ void Decoder::AddBranchTarget(uint64_t Target) {
       uint64_t SplitOffset = SplitAddr - BlockIt->Entry;
 
       LOGMAN_THROW_A_FMT(SplitIdx != 0, "unexpected");
+
+      if (InlineEnabled) {
+        // The second half is the code of whatever the block was. A branch from other code makes CheckInlinedCallees
+        // reject the callee involved.
+        BlockOrigin[Target] = BlockOriginOf(BlockIt->Entry);
+      }
 
       if (SplitAddr == Target) {
         // Split at the boundary
@@ -1655,6 +1945,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       BlockIt->Entry = RIPToDecode;
       BlockIt->Size = 0;
       BlockIt->IsEntryPoint = EntryBlock;
+      CurrentOrigin = InlineEnabled ? BlockOriginOf(RIPToDecode) : 0;
 
       PCOffset = 0;
       BlockStartOffset = DecodedSize;
@@ -1750,6 +2041,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
             DecodedMaxAddress -= PCOffset;
           }
           EraseBlock = true;
+          if (InlineEnabled && BlockIt->NumInstructions == 1 &&
+              (BlockIt->BlockStatus == DecodedBlockStatus::INVALID_INST || BlockIt->BlockStatus == DecodedBlockStatus::UNIMPLEMENTED_INST)) {
+            InvalidBlocks.insert(BlockIt->Entry);
+          }
         } else {
           LogMan::Msg::EFmt("{} instruction in entry block: {:X}",
                             BlockIt->BlockStatus == DecodedBlockStatus::BREAKPOINT_0       ? "Breakpoint" :
@@ -1832,6 +2127,27 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     return;
   }
 
+  if (InlineEnabled && !BlockInfo.InlinedCalls.empty()) {
+    CheckInlinedCallees();
+    if (InlineRetry) {
+      // Decode again without the callees that don't qualify. Each round rejects at least one more, and after a few the
+      // unit inlines nothing.
+      constexpr uint32_t MaxInlineRetries = 8;
+      auto Rejected = std::move(InlineRejected);
+      const auto Retries = InlineRetries + 1;
+      SetupDecodeInstructionsAtEntry(Thread, EntryPoint, MaxInst);
+      InlineRejected = std::move(Rejected);
+      InlineRetries = Retries;
+      InlineEnabled = Retries < MaxInlineRetries;
+      DecodeLoop(_InstStream, GuestSizePause);
+      return;
+    }
+    for (auto& Block : BlockInfo.Blocks) {
+      Block.InlineOrigin = BlockOriginOf(Block.Entry);
+    }
+    FindLoopsWithInlinedCalls();
+  }
+
   BlockInfo.TotalInstructionCount = TotalInstructions;
 
   for (auto& Block : BlockInfo.Blocks) {
@@ -1877,6 +2193,14 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   EntryPoint = PC;
   BlockInfo.EntryPoints = {PC};
+  BlockInfo.InlinedCalls.clear();
+  BlockInfo.InlinedCallSites.clear();
+  BlockOrigin.clear();
+  InvalidBlocks.clear();
+  CurrentOrigin = 0;
+  InlineRejected.clear();
+  InlineRetry = false;
+  InlineRetries = 0;
 
   TotalInstructions = 0;
 
@@ -1909,6 +2233,12 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   EntryBlock = true;
   FinalInstruction = false;
+
+  // GW2 on Mac (jdrly/gw2-on-mac#408): not with the disk cache or code caching, which would have to store a unit that
+  // starts below its entry, and only where multiblock decoding can reach the callee
+  InlineEnabled = CTX->Config.InlineCalls() && CTX->Config.Multiblock() && BlockInfo.Is64BitMode && this->MaxInst > 1 &&
+                  !CTX->DiskCache.IsReadingDiskCache() && !CTX->DiskCache.IsWritingDiskCache() && !CTX->GetCodeCache().IsGeneratingCache &&
+                  !EnableCodeCaching() && !EnableCodeCacheValidation();
 }
 
 } // namespace FEXCore::Frontend

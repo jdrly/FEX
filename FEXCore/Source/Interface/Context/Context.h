@@ -263,6 +263,14 @@ public:
     return (Config.ABIFlags() & Exit) && PC >= ABIFlagsBegin && PC < ABIFlagsEnd;
   }
 
+  void LoadInlineCallSites(uint64_t ImageBase, uint64_t ImageSize) override;
+
+  // Whether FEX_INLINECALLS may inline the direct call that returns to ReturnRIP: with FEX_INLINECALLSITES only a listed
+  // one, with no list any. LoadInlineCallSites runs before the first compile, so the set doesn't change under a reader.
+  bool InlineCallSite(uint64_t ReturnRIP) const {
+    return Config.InlineCallSites().empty() || InlineCallSiteSet.contains(ReturnRIP);
+  }
+
   void MarkMonoDetected() override {
     MonoDetected = true;
   }
@@ -397,6 +405,8 @@ public:
     FEX_CONFIG_OPT(GuestAddressLiterals, GUESTADDRESSLITERALS);
     FEX_CONFIG_OPT(SkipReturnSiteSuspendCheck, SKIPRETURNSITESUSPENDCHECK);
     FEX_CONFIG_OPT(ABIFlags, ABIFLAGS);
+    FEX_CONFIG_OPT(InlineCalls, INLINECALLS);
+    FEX_CONFIG_OPT(InlineCallSites, INLINECALLSITES);
   } Config;
 
   bool SoftwareRNGEnabled() const {
@@ -545,6 +555,7 @@ private:
   fextl::unordered_map<uint64_t, CustomIRHandlerEntry> CustomIRHandlers;
   uint64_t ABIFlagsBegin {};
   uint64_t ABIFlagsEnd {};
+  fextl::set<uint64_t> InlineCallSiteSet;
   IntervalList<uint64_t> ForceTSOValidRanges; // The ranges for which ForceTSOInstructions has populated data
   fextl::set<uint64_t> ForceTSOInstructions;
 

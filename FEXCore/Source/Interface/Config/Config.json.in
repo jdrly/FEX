@@ -898,6 +898,26 @@
           "ARM64EC only: an exit from JIT code into native code reads the suspend doorbell from the CPU state frame,",
           "one load in place of three through the CPU area. Exits from native code keep the CPU area's pointer."
         ]
+      },
+      "InlineCalls": {
+        "Type": "uint32",
+        "Default": "0",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A direct call to a callee of at most this many guest instructions that leaves only by ret or by calls of its own",
+          "compiles into the caller's unit: the call pushes its return address and jumps, the callee's ret compares and jumps back.",
+          "Neither touches the call-return stack, and the callee's entry doesn't poll. 0 is off."
+        ]
+      },
+      "InlineCallSites": {
+        "Type": "str",
+        "Default": "",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "With InlineCalls: a file of the call sites that may inline, one a line, each the hex offset from the main executable's",
+          "image base of the byte after the call. Only those inline. A file that can't be read or lists nothing turns inlining off.",
+          "Unset, every direct call whose callee qualifies inlines."
+        ]
       }
     }
   },

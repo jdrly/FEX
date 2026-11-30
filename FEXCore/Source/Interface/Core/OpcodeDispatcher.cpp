@@ -100,8 +100,91 @@ void OpDispatchBuilder::LEAOp(OpcodeArgs) {
 
 void OpDispatchBuilder::NOPOp(OpcodeArgs) {}
 
+// GW2 on Mac (jdrly/gw2-on-mac#408): a call whose callee the decoder compiled into this unit is a jump to it, after
+// the push of its return address. It doesn't touch the call-return stack, and it polls nothing: the header of a loop
+// that contains it does.
+bool OpDispatchBuilder::InlinedCall(const X86Tables::DecodedOp& Op, uint64_t Target) {
+  const uint64_t ReturnRIP = Op->PC + Op->InstSize;
+  if (!InlineInfo) {
+    return false;
+  }
+  auto Site = InlineInfo->InlinedCallSites.find(ReturnRIP);
+  if (Site == InlineInfo->InlinedCallSites.end() || Site->second != Target) {
+    return false;
+  }
+  CalculateDeferredFlags();
+  // Still a call for the ABI: the flags it leaves are dead (#390's switch and range)
+  ABIFlagsDeadAtExit = CTX->ABIFlagsDead(Op->PC, FEXCore::Config::CONFIG_ABIFLAGS_CALL);
+  FlushRegisterCache();
+  InvalidateABIFlags();
+  _Jump(GetNewJumpBlock(Target), true);
+  return true;
+}
+
+// The ret of an inlined callee pops the return address and compares it with that of each call to the callee in this
+// unit, and jumps to the return site it matches. Any other address, where the guest changed its return address, leaves
+// the unit as a plain jump: the call pushed no call-return stack entry for the ret to pop.
+bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
+  if (!InlineOrigin || !InlineInfo) {
+    return false;
+  }
+  auto Sites = InlineInfo->InlinedCalls.find(InlineOrigin);
+  if (Sites == InlineInfo->InlinedCalls.end()) {
+    return false;
+  }
+  const auto GPRSize = GetGPROpSize();
+  Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
+  Ref NewRIP = Pop(GPRSize, SP);
+  uint64_t Extra = 0;
+  if (Op->OP == 0xC2) {
+    Extra = Op->Src[0].Literal();
+    SP = Add(GPRSize, SP, Extra);
+  }
+  StoreGPRRegister(X86State::REG_RSP, SP);
+  CalculateDeferredFlags();
+  BlockSetRIP = true;
+  ABIFlagsDeadAtExit = CTX->ABIFlagsDead(Op->PC, FEXCore::Config::CONFIG_ABIFLAGS_RET);
+  FlushRegisterCache();
+  InvalidateABIFlags();
+
+  // SSA values don't cross blocks: each compare after the first, and the exit, pop the return address again. rsp goes
+  // back to the ret's first, so a fault in the load, where another thread took the page away in between, is the ret's
+  // own with the ret's rsp. Whichever value a pop gets, the ret goes where a ret that read it would.
+  auto ReloadRIP = [&] {
+    StoreGPRRegister(X86State::REG_RSP, Sub(GPRSize, LoadGPRRegister(X86State::REG_RSP), IR::OpSizeToSize(GPRSize) + Extra));
+    FlushRegisterCache();
+    Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
+    Ref RIP = Pop(GPRSize, SP);
+    if (Extra) {
+      SP = Add(GPRSize, SP, Extra);
+    }
+    StoreGPRRegister(X86State::REG_RSP, SP);
+    return RIP;
+  };
+  bool First = true;
+  for (auto Site : Sites->second) {
+    if (!First) {
+      NewRIP = ReloadRIP();
+    }
+    First = false;
+    Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
+    auto CondJump_ = CondJump(Diff, CondClass::EQ);
+    SetTrueJumpTarget(CondJump_, GetNewJumpBlock(Site));
+    auto Next = CreateNewCodeBlockAfter(GetCurrentBlock());
+    SetFalseJumpTarget(CondJump_, Next);
+    SetCurrentCodeBlock(Next);
+    StartNewBlock();
+  }
+  ExitFunction(ReloadRIP(), BranchHint::None);
+  return true;
+}
+
 void OpDispatchBuilder::RETOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
+
+  if (InlinedRet(Op)) {
+    return;
+  }
 
   Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
   Ref NewRIP = Pop(GPRSize, SP);
@@ -556,6 +639,10 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
 
   // Push the return address.
   Push(GPRSize, ConstantPC);
+
+  if (TargetOffset != 0 && InlinedCall(Op, Op->PC + Op->InstSize + TargetOffset)) {
+    return;
+  }
 
   if (TargetOffset != 0) {
     // Store the RIP
@@ -4179,16 +4266,23 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
 
 void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
   Ref PrevCodeBlock {};
-  for (auto& Target : *Blocks) {
-    auto CodeNode = CreateCodeNode(Target.IsEntryPoint, Target.Entry - Entry);
+  // GW2 on Mac (jdrly/gw2-on-mac#408): the IR's block list starts at the entry's block, so the blocks of a callee
+  // inlined below the entry come after the others. Without FEX_INLINECALLS there are none.
+  for (const bool Below : {false, true}) {
+    for (auto& Target : *Blocks) {
+      if ((Target.Entry < Entry) != Below) {
+        continue;
+      }
+      auto CodeNode = CreateCodeNode(Target.IsEntryPoint, static_cast<int32_t>(Target.Entry - Entry), Target.SuspendCheck);
 
-    JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
+      JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
 
-    if (PrevCodeBlock) {
-      LinkCodeBlocks(PrevCodeBlock, CodeNode);
+      if (PrevCodeBlock) {
+        LinkCodeBlocks(PrevCodeBlock, CodeNode);
+      }
+
+      PrevCodeBlock = CodeNode;
     }
-
-    PrevCodeBlock = CodeNode;
   }
 }
 

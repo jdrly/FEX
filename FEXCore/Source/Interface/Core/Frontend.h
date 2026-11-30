@@ -7,6 +7,7 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CodeCache.h>
 #include <FEXCore/Utils/ThreadPoolAllocator.h>
+#include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/vector.h>
 #include <FEXCore/fextl/robin_map.h>
@@ -54,6 +55,12 @@ public:
     bool IsEntryPoint {};
     bool ForceFullSMCDetection {};
     fextl::vector<DataMask> DataMasks;
+    // FEX_INLINECALLS (jdrly/gw2-on-mac#408): the entry of the inlined callee this block's code belongs to, 0 for the
+    // unit's own code
+    uint64_t InlineOrigin {};
+    // Polls the suspend doorbell at its start: the header of a loop that contains an inlined call, whose callee's entry
+    // no longer polls
+    bool SuspendCheck {};
   };
 
   struct DecodedBlockInformation final {
@@ -65,6 +72,10 @@ public:
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
+    // FEX_INLINECALLS: each inlined callee's entry and the return addresses of the calls to it that compile into the unit
+    fextl::map<uint64_t, fextl::vector<uint64_t>> InlinedCalls;
+    // The same calls, by return address, with the callee's entry
+    fextl::map<uint64_t, uint64_t> InlinedCallSites;
   };
 
   Decoder(FEXCore::Core::InternalThreadState* Thread);
@@ -113,6 +124,7 @@ private:
   FEXCore::Context::ContextImpl* CTX;
 
   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
+  FEX_CONFIG_OPT(EnableCodeCaching, ENABLECODECACHINGWIP);
 
   DecodedBlockStatus DecodeInstructionImpl(uint64_t PC);
   DecodedBlockStatus DecodeInstruction(uint64_t PC);
@@ -122,6 +134,29 @@ private:
   bool InstCanContinue() const;
 
   void AddBranchTarget(uint64_t Target);
+
+  // FEX_INLINECALLS (jdrly/gw2-on-mac#408)
+  bool TryInlineCall(uint64_t Target, uint64_t ReturnRIP);
+  void RejectInline(uint64_t Origin);
+  void CheckInlinedCallees();
+  void FindLoopsWithInlinedCalls();
+  uint64_t BlockOriginOf(uint64_t BlockEntry) const {
+    auto It = BlockOrigin.find(BlockEntry);
+    return It == BlockOrigin.end() ? 0 : It->second;
+  }
+  // Whether this unit may inline at all, set up at its entry
+  bool InlineEnabled {};
+  // The callee whose code the block being decoded belongs to, 0 for the unit's own code
+  uint64_t CurrentOrigin {};
+  // Each block's origin, from the first branch that named it or the block it was split from
+  fextl::map<uint64_t, uint64_t> BlockOrigin;
+  // Blocks the decoder dropped because their first instruction is invalid
+  fextl::set<uint64_t> InvalidBlocks;
+  // Callees found not to qualify. They stay rejected while the decoder retries the same entry
+  fextl::set<uint64_t> InlineRejected;
+  uint64_t InlineRejectedFor {~0ULL};
+  bool InlineRetry {};
+  uint32_t InlineRetries {};
 
   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
   void PruneInlinedBranchDataMasks();
