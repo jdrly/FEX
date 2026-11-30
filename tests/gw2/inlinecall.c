@@ -1,0 +1,427 @@
+/* gw2 (jdrly/gw2-on-mac#408): direct calls that FEX_INLINECALLS compiles into the caller's unit
+ * keep suspend, exceptions and returns working. A Win64 x86_64 program, built with llvm-mingw.
+ *
+ * An inlined call pushes its return address and jumps, and the callee's ret compares and jumps
+ * back. Neither touches the call-return stack, and the callee's entry, which polled the suspend
+ * doorbell, is gone. So:
+ *
+ *   suspend   two loops whose only call is to a 3-instruction leaf, closed by "je" back, which
+ *             polls nothing. One leaf lies above the loop's function, one below it, where the
+ *             unit's guest offsets are negative. Each loop is suspended 1,000 times, within 10 s
+ *             each time. Inlined, the header of the loop polls: every suspend has to be at the
+ *             loop's top, with rax equal to the counter in memory. Not inlined, at the leaf's
+ *             entry or after the call, as in tests/gw2/callloop.c.
+ *   catch     a function calls a 2-instruction callee that loads through its argument, 1,000 times
+ *             with a valid pointer and 1,000 times with NULL. A vectored handler takes the access
+ *             violation, which has to name the callee's load, and sends the thread to a landing
+ *             pad in the caller with the caller's stack pointer, as a catch there would. Each call
+ *             has to return what it should. One callee lies above the caller, one below.
+ *   resume    the same, but the handler gives the load a value and resumes in the callee after
+ *             it. The callee's ret then runs outside the unit its call was compiled into.
+ *
+ * Each case prints its count, and the program prints the return address of each call FEX_INLINECALLS
+ * inlines here ("site <name> <address> <offset from the image base>"), for tests/gw2/cases.zsh to
+ * find in FEX's log and to write a call-site list from.
+ *
+ * GW2_INLINECALL_EXPECT=inlined (with FEX_INLINECALLS at 8 or more): every suspend at the loop's top.
+ * GW2_INLINECALL_EXPECT=off: every suspend at the leaf's entry or after the call.
+ * The catch and resume cases check the same in both.
+ *
+ * Ends with "gw2 test inlinecall: passed". */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+
+typedef long long (*loop_fn)(volatile long long *counter, volatile LONG *stop);
+long long il_loop_above(volatile long long *counter, volatile LONG *stop);
+long long il_loop_below(volatile long long *counter, volatile LONG *stop);
+extern const unsigned char il_leaf_above[], il_leaf_below[], il_loop_above_top[], il_loop_below_top[];
+extern const unsigned char il_loop_above_ret[], il_loop_below_ret[];
+
+typedef int (*ex_fn)(const int *p, int value);
+int ex_b_above(const int *p, int value);
+int ex_b_below(const int *p, int value);
+extern const unsigned char ex_c_above[], ex_c_below[], ex_b_above_ret[], ex_b_below_ret[];
+extern const unsigned char ex_b_above_landing[], ex_b_below_landing[];
+/* the caller's stack pointer before its call, for the handler's catch */
+unsigned long long ex_b_rsp;
+
+/* Each leaf and callee sits after a ret or before its caller's entry, where no unit decodes into it
+ * through a fallthrough: compiled on its own, it is a unit of its own. The callers have more than 8
+ * instructions, so with FEX_INLINECALLS=8 the C code that calls them doesn't inline them. */
+__asm__(".text\n"
+        ".p2align 4\n"
+        ".globl il_leaf_below\n"
+        "il_leaf_below:\n"
+        "  incq %rax\n"
+        "  movq %rax, (%rcx)\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl ex_c_below\n"
+        "ex_c_below:\n"
+        "  movl (%rcx), %eax\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl il_loop_below\n"
+        "il_loop_below:\n"
+        "  xorl %eax, %eax\n"
+        ".globl il_loop_below_top\n"
+        "il_loop_below_top:\n"
+        "  call il_leaf_below\n"
+        ".globl il_loop_below_ret\n"
+        "il_loop_below_ret:\n"
+        "  cmpl $0, (%rdx)\n"
+        "  je il_loop_below_top\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl il_loop_above\n"
+        "il_loop_above:\n"
+        "  xorl %eax, %eax\n"
+        ".globl il_loop_above_top\n"
+        "il_loop_above_top:\n"
+        "  call il_leaf_above\n"
+        ".globl il_loop_above_ret\n"
+        "il_loop_above_ret:\n"
+        "  cmpl $0, (%rdx)\n"
+        "  je il_loop_above_top\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl il_leaf_above\n"
+        "il_leaf_above:\n"
+        "  incq %rax\n"
+        "  movq %rax, (%rcx)\n"
+        "  ret\n"
+
+        /* ex_b_<where>(p, value): *p + value, or value - 1 through the landing pad after a catch */
+        ".p2align 4\n"
+        ".globl ex_b_below\n"
+        "ex_b_below:\n"
+        "  pushq %rbx\n"
+        "  pushq %rsi\n"
+        "  pushq %rdi\n"
+        "  subq $0x20, %rsp\n"
+        "  movq %rsp, ex_b_rsp(%rip)\n"
+        "  movl %edx, %ebx\n"
+        "  movl $1, %esi\n"
+        "  movl $2, %edi\n"
+        "  call ex_c_below\n"
+        ".globl ex_b_below_ret\n"
+        "ex_b_below_ret:\n"
+        "  addl %ebx, %eax\n"
+        "  addq $0x20, %rsp\n"
+        "  popq %rdi\n"
+        "  popq %rsi\n"
+        "  popq %rbx\n"
+        "  ret\n"
+        ".globl ex_b_below_landing\n"
+        "ex_b_below_landing:\n"
+        "  leal -1(%rbx), %eax\n"
+        "  addq $0x20, %rsp\n"
+        "  popq %rdi\n"
+        "  popq %rsi\n"
+        "  popq %rbx\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl ex_b_above\n"
+        "ex_b_above:\n"
+        "  pushq %rbx\n"
+        "  pushq %rsi\n"
+        "  pushq %rdi\n"
+        "  subq $0x20, %rsp\n"
+        "  movq %rsp, ex_b_rsp(%rip)\n"
+        "  movl %edx, %ebx\n"
+        "  movl $1, %esi\n"
+        "  movl $2, %edi\n"
+        "  call ex_c_above\n"
+        ".globl ex_b_above_ret\n"
+        "ex_b_above_ret:\n"
+        "  addl %ebx, %eax\n"
+        "  addq $0x20, %rsp\n"
+        "  popq %rdi\n"
+        "  popq %rsi\n"
+        "  popq %rbx\n"
+        "  ret\n"
+        ".globl ex_b_above_landing\n"
+        "ex_b_above_landing:\n"
+        "  leal -1(%rbx), %eax\n"
+        "  addq $0x20, %rsp\n"
+        "  popq %rdi\n"
+        "  popq %rsi\n"
+        "  popq %rbx\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl ex_c_above\n"
+        "ex_c_above:\n"
+        "  movl (%rcx), %eax\n"
+        "  ret\n");
+
+static int failed;
+
+/* ---- suspend ---- */
+
+struct loop
+{
+    const char *name;
+    loop_fn fn;
+    const unsigned char *leaf, *ret, *top;
+};
+
+static const struct loop loops[] = {
+    {"above", il_loop_above, il_leaf_above, il_loop_above_ret, il_loop_above_top},
+    {"below", il_loop_below, il_leaf_below, il_loop_below_ret, il_loop_below_top},
+};
+
+#define SUSPENDS 1000
+#define LIMIT_MS 10000
+
+static volatile long long counter;
+static volatile LONG stop;
+static loop_fn running;
+static long long result;
+
+static DWORD WINAPI spinner(void *arg)
+{
+    (void)arg;
+    result = running(&counter, &stop);
+    return 0;
+}
+
+static HANDLE target, request, done;
+static CONTEXT seen;
+static BOOL seen_ok;
+static DWORD seen_error;
+
+static DWORD WINAPI suspender(void *arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        WaitForSingleObject(request, INFINITE);
+        CONTEXT ctx = {.ContextFlags = CONTEXT_FULL};
+        BOOL ok = SuspendThread(target) != (DWORD)-1 && GetThreadContext(target, &ctx);
+        seen_error = ok ? 0 : GetLastError();
+        seen = ctx;
+        seen_ok = ok;
+        SetEvent(done);
+    }
+}
+
+static void suspend_loop(const struct loop *l, int inlined)
+{
+    counter = 0;
+    stop = 0;
+    running = l->fn;
+    HANDLE t = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
+    if (!t)
+    {
+        printf("gw2 test inlinecall: suspend %s FAILED: CreateThread error %lu\n", l->name, GetLastError());
+        failed = 1;
+        return;
+    }
+    ULONGLONG deadline = GetTickCount64() + LIMIT_MS;
+    while (counter < 1000 && GetTickCount64() < deadline)
+        Sleep(1);
+    if (counter < 1000)
+    {
+        printf("gw2 test inlinecall: suspend %s FAILED: the loop counted to %lld in %d ms\n", l->name, counter, LIMIT_MS);
+        failed = 1;
+        return;
+    }
+    target = t;
+    ULONGLONG longest = 0;
+    int at_top = 0, at_leaf = 0, at_ret = 0;
+    for (int i = 1; i <= SUSPENDS; i++)
+    {
+        ULONGLONG start = GetTickCount64();
+        SetEvent(request);
+        DWORD w = WaitForSingleObject(done, LIMIT_MS);
+        ULONGLONG took = GetTickCount64() - start;
+        if (took > longest)
+            longest = took;
+        if (w != WAIT_OBJECT_0 || !seen_ok)
+        {
+            if (w == WAIT_TIMEOUT)
+                printf("gw2 test inlinecall: suspend %s FAILED at %d: not suspended within %d ms\n", l->name, i, LIMIT_MS);
+            else
+                printf("gw2 test inlinecall: suspend %s FAILED at %d: error %lu\n", l->name, i, seen_error);
+            failed = 1;
+            return;
+        }
+        long long memory = counter;
+        int top = seen.Rip == (DWORD64)l->top, leaf = seen.Rip == (DWORD64)l->leaf, ret = seen.Rip == (DWORD64)l->ret;
+        at_top += top;
+        at_leaf += leaf;
+        at_ret += ret;
+        if (!(inlined ? top : leaf || ret) || (long long)seen.Rax != memory || seen.Rcx != (DWORD64)&counter ||
+            seen.Rdx != (DWORD64)&stop)
+        {
+            printf("gw2 test inlinecall: suspend %s FAILED at %d: rip %p (top %p, leaf %p, after the call %p), rax %lld, counter %lld, "
+                   "rcx %p, rdx %p\n",
+                   l->name, i, (void *)seen.Rip, (const void *)l->top, (const void *)l->leaf, (const void *)l->ret,
+                   (long long)seen.Rax, memory, (void *)seen.Rcx, (void *)seen.Rdx);
+            failed = 1;
+            ResumeThread(t);
+            return;
+        }
+        if (ResumeThread(t) == (DWORD)-1)
+        {
+            printf("gw2 test inlinecall: suspend %s FAILED at %d: ResumeThread error %lu\n", l->name, i, GetLastError());
+            failed = 1;
+            return;
+        }
+        deadline = GetTickCount64() + LIMIT_MS;
+        while (counter == memory && GetTickCount64() < deadline)
+            SwitchToThread();
+        if (counter == memory)
+        {
+            printf("gw2 test inlinecall: suspend %s FAILED at %d: the counter stayed at %lld after the resume\n", l->name, i, memory);
+            failed = 1;
+            return;
+        }
+    }
+    stop = 1;
+    if (WaitForSingleObject(t, LIMIT_MS) != WAIT_OBJECT_0)
+    {
+        printf("gw2 test inlinecall: suspend %s FAILED: the thread didn't end\n", l->name);
+        failed = 1;
+        return;
+    }
+    CloseHandle(t);
+    if (result != counter)
+    {
+        printf("gw2 test inlinecall: suspend %s FAILED: the thread returned %lld, the counter is %lld\n", l->name, result, counter);
+        failed = 1;
+        return;
+    }
+    printf("gw2 test inlinecall: suspend %s: %d times, %d at the loop's top, %d at the leaf's entry, %d after the call, longest %llu ms\n",
+           l->name, SUSPENDS, at_top, at_leaf, at_ret, longest);
+}
+
+/* ---- catch and resume ---- */
+
+struct caller
+{
+    const char *name;
+    ex_fn fn;
+    const unsigned char *callee, *landing;
+};
+
+static const struct caller callers[] = {
+    {"above", ex_b_above, ex_c_above, ex_b_above_landing},
+    {"below", ex_b_below, ex_c_below, ex_b_below_landing},
+};
+
+#define ROUNDS 1000
+#define RESUMED 42
+
+static volatile LONG resume;
+static const struct caller *current;
+static volatile LONG faults, wrong_address;
+
+static LONG CALLBACK handler(EXCEPTION_POINTERS *e)
+{
+    if (!current || e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    faults++;
+    if (e->ContextRecord->Rip != (DWORD64)current->callee || e->ExceptionRecord->ExceptionAddress != (void *)current->callee)
+    {
+        wrong_address++;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (resume)
+    {
+        /* movl (%rcx), %eax is 2 bytes */
+        e->ContextRecord->Rax = RESUMED;
+        e->ContextRecord->Rip += 2;
+    }
+    else
+    {
+        e->ContextRecord->Rip = (DWORD64)current->landing;
+        e->ContextRecord->Rsp = ex_b_rsp;
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void exceptions(const struct caller *c, int resuming)
+{
+    const char *mode = resuming ? "resume" : "catch";
+    static const int value = 1000;
+    current = c;
+    resume = resuming;
+    faults = wrong_address = 0;
+    int good = 0;
+    for (int i = 0; i < ROUNDS; i++)
+    {
+        int ok = c->fn(&value, i);
+        int bad = c->fn(NULL, i);
+        int want_bad = resuming ? RESUMED + i : i - 1;
+        if (ok != value + i || bad != want_bad)
+        {
+            printf("gw2 test inlinecall: %s %s FAILED at %d: returned %d and %d, wanted %d and %d\n", mode, c->name, i, ok, bad,
+                   value + i, want_bad);
+            failed = 1;
+            break;
+        }
+        good++;
+    }
+    current = NULL;
+    if (wrong_address || (!failed && faults != ROUNDS))
+    {
+        printf("gw2 test inlinecall: %s %s FAILED: %ld faults, %ld of them not at the callee's load %p\n", mode, c->name, faults, wrong_address,
+               (const void *)c->callee);
+        failed = 1;
+        return;
+    }
+    if (!failed)
+        printf("gw2 test inlinecall: %s %s: %d rounds, %ld faults at the callee's load\n", mode, c->name, good, faults);
+}
+
+int main(void)
+{
+    const char *expect = getenv("GW2_INLINECALL_EXPECT");
+    if (!expect || (strcmp(expect, "inlined") && strcmp(expect, "off")))
+    {
+        printf("gw2 test inlinecall: FAILED: GW2_INLINECALL_EXPECT has to be inlined or off\n");
+        return 1;
+    }
+    int inlined = !strcmp(expect, "inlined");
+    const unsigned char *base = (const unsigned char *)GetModuleHandleW(NULL);
+    const struct
+    {
+        const char *name;
+        const unsigned char *ret;
+    } sites[] = {
+        {"loop-above", il_loop_above_ret},
+        {"loop-below", il_loop_below_ret},
+        {"catch-above", ex_b_above_ret},
+        {"catch-below", ex_b_below_ret},
+    };
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++)
+        printf("gw2 test inlinecall: site %s %llx %llx\n", sites[i].name, (unsigned long long)sites[i].ret,
+               (unsigned long long)(sites[i].ret - base));
+    fflush(stdout);
+
+    request = CreateEventW(NULL, FALSE, FALSE, NULL);
+    done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!request || !done || !CreateThread(NULL, 0, suspender, NULL, 0, NULL) || !AddVectoredExceptionHandler(1, handler))
+    {
+        printf("gw2 test inlinecall: FAILED: setup error %lu\n", GetLastError());
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(loops) / sizeof(loops[0]) && !failed; i++)
+        suspend_loop(&loops[i], inlined);
+    for (int resuming = 0; resuming < 2 && !failed; resuming++)
+        for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]) && !failed; i++)
+            exceptions(&callers[i], resuming);
+    if (failed)
+        return 1;
+    printf("gw2 test inlinecall: passed\n");
+    return 0;
+}

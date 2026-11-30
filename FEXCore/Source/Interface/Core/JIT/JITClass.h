@@ -86,6 +86,9 @@ private:
   uint32_t SSANodeMultiplier {24};
 
   ARMEmitter::BiDirectionalLabel* PendingTargetLabel {};
+  // GW2 on Mac (jdrly/gw2-on-mac#408): the pending jump is an inlined call, which polls no doorbell when it goes back.
+  // The header of a loop that contains it polls instead (CodeBlock's SuspendCheck).
+  bool PendingTargetInlinedCall {};
   ARMEmitter::BiDirectionalLabel* PendingCallReturnTargetLabel {};
 
   // Reduced precision x87: a block with X87PC ops is emitted once for each
@@ -194,7 +197,7 @@ private:
     ARMEmitter::ForwardLabel Label;
     ARMEmitter::Register RipReg {ARMEmitter::Reg::r0};
     // The return's guest offset, for the lookup's RIP entry
-    uint64_t GuestEntryOffset {};
+    int64_t GuestEntryOffset {};
   };
   fextl::vector<PendingReturnLookup> PendingReturnLookups;
   // GW2 on Mac (jdrly/gw2-on-mac#391): with GuestAddressLiterals, the guest addresses that InsertGuestRIPMove loads

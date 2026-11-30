@@ -48,6 +48,7 @@ $end_info$
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/Event.h>
 #include <FEXCore/Utils/File.h>
+#include <FEXCore/Utils/FileLoading.h>
 #include <FEXCore/Utils/LogManager.h>
 #include "FEXCore/Utils/SignalScopeGuards.h"
 #include <FEXCore/Utils/Threads.h>
@@ -63,6 +64,8 @@ $end_info$
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <fcntl.h>
@@ -735,6 +738,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
   // Set again below for decoded code
   Thread->OpDispatcher->SetWriteBackVectorCacheEachInst(false);
+  Thread->OpDispatcher->SetInlineInfo(nullptr);
+  Thread->OpDispatcher->SetInlineOrigin(0);
 
   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
     std::shared_lock lk(CustomIRMutex);
@@ -758,6 +763,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
                                         AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
     Thread->OpDispatcher->SetWriteBackVectorCacheEachInst(BlockInfo->InWritableRange);
+    Thread->OpDispatcher->SetInlineInfo(BlockInfo->InlinedCalls.empty() ? nullptr : BlockInfo);
+    if (!BlockInfo->InlinedCalls.empty() && (FEXCore::Config::Get_DISASSEMBLE()() & FEXCore::Config::Disassemble::STATS)) {
+      // GW2 on Mac (jdrly/gw2-on-mac#408): the inlined calls, with the listing's statistics
+      for (const auto& [ReturnRIP, Callee] : BlockInfo->InlinedCallSites) {
+        uint64_t Instructions = 0;
+        for (const auto& Block : BlockInfo->Blocks) {
+          Instructions += Block.InlineOrigin == Callee ? Block.NumInstructions : 0;
+        }
+        LogMan::Msg::IFmt("Inlined call: return {:x} callee {:x} instructions {}", ReturnRIP, Callee, Instructions);
+      }
+    }
 
     const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
 
@@ -796,6 +812,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
       // Set the block entry point
       Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
+      Thread->OpDispatcher->SetInlineOrigin(Block.InlineOrigin);
 
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
@@ -849,7 +866,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
         // A fault in ValidateCode is the instruction's fetch fault, which needs its RIP, see IsCodeValidationRead
         if (ExtendedDebugInfo || ValidatesCode || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
-          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+          Thread->OpDispatcher->_GuestOpcode(static_cast<int32_t>(InstAddress - GuestRIP));
         }
 
         if (ValidatesCode) {
@@ -1184,8 +1201,11 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
     DiskCache.Validate(*DiskCacheGuestCodeKey, *Hit, CompiledCode, Region);
   }
 
-  // if this ever fires, we need to serialize the offset into disk cache
-  LOGMAN_THROW_A_FMT(StartAddr == GuestRIP, "StartAddr offset from GuestRIP");
+  // if this ever fires, we need to serialize the offset into disk cache. Only a callee FEX_INLINECALLS compiled into the
+  // unit lies below its entry, and the decoder inlines nothing while the disk cache or code caching is in use.
+  LOGMAN_THROW_A_FMT(StartAddr == GuestRIP || (!DiskCacheGuestCodeKey && !DiskCache.IsWritingDiskCache() && !CodeCache.IsGeneratingCache &&
+                                               !Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedCalls.empty()),
+                     "StartAddr offset from GuestRIP");
 
   // The core managed to compile the code.
   if (Config.BlockJITNaming()) {
@@ -1408,6 +1428,57 @@ void ContextImpl::AddThunkTrampolineIRHandler(uintptr_t Entrypoint, uintptr_t Gu
       LogMan::Msg::EFmt("Input address for AddThunkTrampoline is already linked elsewhere");
     }
   }
+}
+
+void ContextImpl::LoadInlineCallSites(uint64_t ImageBase) {
+  // GW2 on Mac (jdrly/gw2-on-mac#408): the call sites a sampler session found hot. A list that is configured but can't be
+  // used leaves the set empty, so nothing inlines and the code can't grow past what the list allowed.
+  const auto& Path = Config.InlineCallSites();
+  if (!Config.InlineCalls() || Path.empty()) {
+    return;
+  }
+  fextl::string Data;
+  if (!FEXCore::FileLoading::LoadFile(Data, Path)) {
+    LogMan::Msg::IFmt("FEX: InlineCalls: can't read {}, nothing inlines", Path);
+    return;
+  }
+  fextl::set<uint64_t> Sites;
+  size_t LineNumber = 0;
+  for (size_t Begin = 0; Begin < Data.size();) {
+    size_t End = Data.find('\n', Begin);
+    if (End == fextl::string::npos) {
+      End = Data.size();
+    }
+    ++LineNumber;
+    auto Line = std::string_view(Data).substr(Begin, End - Begin);
+    Begin = End + 1;
+    Line = Line.substr(0, Line.find('#'));
+    while (!Line.empty() && isspace(static_cast<unsigned char>(Line.back()))) {
+      Line.remove_suffix(1);
+    }
+    while (!Line.empty() && isspace(static_cast<unsigned char>(Line.front()))) {
+      Line.remove_prefix(1);
+    }
+    if (Line.empty()) {
+      continue;
+    }
+    if (Line.starts_with("0x") || Line.starts_with("0X")) {
+      Line.remove_prefix(2);
+    }
+    uint64_t Offset {};
+    auto [Ptr, Error] = std::from_chars(Line.data(), Line.data() + Line.size(), Offset, 16);
+    if (Line.empty() || Error != std::errc {} || Ptr != Line.data() + Line.size()) {
+      LogMan::Msg::IFmt("FEX: InlineCalls: line {} of {} isn't a hex offset, nothing inlines", LineNumber, Path);
+      return;
+    }
+    Sites.insert(ImageBase + Offset);
+  }
+  if (Sites.empty()) {
+    LogMan::Msg::IFmt("FEX: InlineCalls: {} lists no call site, nothing inlines", Path);
+    return;
+  }
+  LogMan::Msg::IFmt("FEX: InlineCalls {} at {} call sites from {}, image base {:x}", Config.InlineCalls(), Sites.size(), Path, ImageBase);
+  InlineCallSiteSet = std::move(Sites);
 }
 
 void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) {

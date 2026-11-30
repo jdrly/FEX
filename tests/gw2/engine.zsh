@@ -175,6 +175,7 @@ for label in $result_labels; do
   case $label in
     (*-engine-like) in_set=engine-like ;;
     (*-dev) in_set=dev ;;
+    (*-inline) in_set=inline ;;
   esac
   print "| $label | $in_set | ${results[$label/engine]:--} | ${results[$label/mine]:--} |"
 done

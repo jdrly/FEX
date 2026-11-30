@@ -484,6 +484,63 @@ check exitbell-on-profilestats mine 90 exitbell.exe "$exitbell" $bell FEX_PROFIL
 check exitbell-skipret mine 90 exitbell.exe "$exitbell" $skipret
 check exitbell-on-skipret mine 90 exitbell.exe "$exitbell" $bell $skipret
 check smoke-exitbell mine 40 fex.exe "$smoke" $bell
+# jdrly/gw2-on-mac#408: FEX_INLINECALLS, under which a direct call to a callee of at most that many
+# instructions that leaves only by its ret or by calls compiles into the caller's unit, and
+# FEX_INLINECALLSITES, a file of the call sites that may. inlinecall.exe (tests/gw2/inlinecall.c)
+# suspends 1,000 times each two loops whose only call is to a leaf, one above and one below the
+# loop's function, and takes 1,000 access violations each in two callees, catching them in the
+# caller and resuming in the callee. Inlined, every suspend lands at the loop's top, where its
+# header polls, and every fault names the callee's load. Off, under both FEXes, and on at 8, where
+# FEX's statistics log each inlined call: inline_sites checks that it names the four the program
+# prints. Then with a list of those four, written from the off case's log, and with a list that
+# can't be read, which turns inlining off.
+inlinecall='gw2 test inlinecall: passed'
+inlineon=FEX_INLINECALLS=8
+inlinelog=(FEX_DISASSEMBLE=stats FEX_SILENTLOG=0 WINEDEBUG=)
+# inline_sites <label>: FEX's log names each call site the program printed as inlined
+inline_sites() {
+  [[ $which == mine ]] && (( ${+ran[$1]} )) || return 0
+  local log=() site missing=()
+  [[ -f $prefix/$1.log ]] && log=(${(f)"$(tr -d '\r' <"$prefix/$1.log")"})
+  local sites=(${${(M)log:#gw2 test inlinecall: site *}#gw2 test inlinecall: site })
+  for site in $sites; do
+    (( ${log[(I)*Inlined call: return ${${=site}[2]} *]} )) || missing+=(${${=site}[1]})
+  done
+  if (( ${#sites} == 4 && ! ${#missing} )); then
+    print "ok    $1-sites: FEX inlined the program's 4 calls"
+  else
+    print "FAIL  $1-sites: the program named ${#sites} calls, FEX's log doesn't name ${missing:-all of them} as inlined"
+    failed+=1
+  fi
+}
+# inline_said <label> <pattern>: FEX's log has a line that matches
+inline_said() {
+  [[ $which == mine ]] && (( ${+ran[$1]} )) || return 0
+  local log=()
+  [[ -f $prefix/$1.log ]] && log=(${(f)"$(tr -d '\r' <"$prefix/$1.log")"})
+  if (( ${log[(I)$~2]} )); then
+    print "ok    $1-log: FEX said $2"
+  else
+    print "FAIL  $1-log: no line of FEX's log matches $2"
+    failed+=1
+  fi
+}
+check inlinecall both 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off
+check inlinecall-on mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon $inlinelog
+inline_sites inlinecall-on
+if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
+  # the offsets from the image base the off case printed, one a line, and the list's path as Wine
+  # sees it (Z:\ is the Mac's root)
+  sitelog=(${(f)"$(tr -d '\r' <"$prefix/inlinecall.log" 2>/dev/null)"})
+  print -l -- ${${${(M)sitelog:#gw2 test inlinecall: site *}##* }} >"$prefix/inlinecall-sites.txt"
+  sitelist="Z:${prefix//\//\\}\\inlinecall-sites.txt"
+  check inlinecall-list mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon FEX_INLINECALLSITES=$sitelist $inlinelog
+  inline_sites inlinecall-list
+  inline_said inlinecall-list '*FEX: InlineCalls 8 at 4 call sites from *'
+fi
+check inlinecall-unreadable mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $inlineon \
+  'FEX_INLINECALLSITES=Z:\nonexistent\inlinecall-sites.txt' FEX_SILENTLOG=0 WINEDEBUG=
+inline_said inlinecall-unreadable "*FEX: InlineCalls: can't read *, nothing inlines*"
 
 # The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again
 # under a set of my switches runs once under each:
@@ -545,3 +602,20 @@ check abiflags-dev mine 60 abiflags.exe "$abiflags" $dev
 check abiflags-engine-like mine 60 abiflags.exe "$abiflags" $enginelike
 check exitbell-dev mine 90 exitbell.exe "$exitbell" $dev
 check exitbell-engine-like mine 90 exitbell.exe "$exitbell" $enginelike
+check inlinecall-dev mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $dev
+check inlinecall-engine-like mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $enginelike
+
+# The inline set (jdrly/gw2-on-mac#408), under mine only: the dev set with FEX_INLINECALLS=64 and no
+# list, so every direct call to a callee that qualifies inlines, in these programs and in the CRT
+# code under them. The programs whose checks don't depend on where a block starts or polls run
+# again with it. callloop.exe doesn't: its leaf inlines, and its suspends land at the loop's top.
+inlineset=($dev FEX_INLINECALLS=64)
+check smoke-default-inline mine 40 fex.exe "$smoke" $inlineset
+check entryfault-inline mine 120 entryfault.exe "$entryfault" $inlineset
+check retlookup-inline mine 60 retlookup.exe "$retlookup" $inlineset
+check ripaddr-inline mine 60 ripaddr.exe "$ripaddr" $inlineset
+check foldbranch-inline mine 60 foldbranch.exe "$foldbranch" $inlineset
+check abiflags-inline mine 60 abiflags.exe "$abiflags" $inlineset
+check singlestep-inline mine 60 singlestep.exe 'gw2 test singlestep: passed' $inlineset
+check exitbell-inline mine 90 exitbell.exe "$exitbell" $inlineset
+check inlinecall-inline mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineset

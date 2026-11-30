@@ -999,7 +999,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
       // if there's a pending branch, and it is not fall-through
       if (PendingTargetLabel && PendingTargetLabel != Target) {
-        if (PendingTargetLabel->Backward.Location) {
+        if (PendingTargetLabel->Backward.Location && !PendingTargetInlinedCall) {
           EmitSuspendInterruptCheck();
         }
         b_OrRestart(PendingTargetLabel);
@@ -1038,6 +1038,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       PendingTargetLabel = nullptr;
 
       BindOrRestart(Target);
+
+      // GW2 on Mac (jdrly/gw2-on-mac#408): the header of a loop that contains an inlined call, whose callee's entry no
+      // longer polls. It polls wherever the block is entered from, with a RIP entry of its own for the suspend's
+      // context, even where the entry point above polled already.
+      if (BlockIROp->SuspendCheck) {
+        DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+        EmitSuspendInterruptCheck();
+      }
     }
 
     // Reduced precision x87, see X87PCCopy.
@@ -1129,7 +1137,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       // Another copy follows, so the branches that this one left pending
       // can't fall through.
       if (PendingTargetLabel) {
-        if (PendingTargetLabel->Backward.Location) {
+        if (PendingTargetLabel->Backward.Location && !PendingTargetInlinedCall) {
           EmitSuspendInterruptCheck();
         }
         b_OrRestart(PendingTargetLabel);
@@ -1170,7 +1178,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // Make sure last branch is generated. It certainly can't be eliminated here.
   if (PendingTargetLabel) {
-    if (PendingTargetLabel->Backward.Location) {
+    if (PendingTargetLabel->Backward.Location && !PendingTargetInlinedCall) {
       EmitSuspendInterruptCheck();
     }
     b_OrRestart(PendingTargetLabel);
@@ -1184,11 +1192,18 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   // misses (BranchOps.cpp, ExitFunction): the instructions that otherwise follow the compare, ending in the same ret.
   // Each gets a RIP entry with its return's guest offset, so a host PC in it maps to that return as it did inline, and
   // the code after the last one goes back to the unit's last guest offset, as it was without them.
-  const uint64_t UnitLastGuestOffset = DebugData->GuestOpcodes.empty() ? 0 : DebugData->GuestOpcodes.back().GuestEntryOffset;
+  const int64_t UnitLastGuestOffset = DebugData->GuestOpcodes.empty() ? 0 : DebugData->GuestOpcodes.back().GuestEntryOffset;
   for (auto& Lookup : PendingReturnLookups) {
     ARMEmitter::ForwardLabel l_Found;
     BindOrRestart(&Lookup.Label);
     DebugData->GuestOpcodes.push_back({Lookup.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+    if (CTX->Config.InlineCalls()) {
+      // GW2 on Mac (jdrly/gw2-on-mac#408): the popped entry isn't the one this return goes to, so it goes back on the
+      // call-return stack. An inlined call pushes none, and a thread that left its unit inside the callee, for an
+      // exception or a suspend, returns from the callee's own unit and would otherwise pop its caller's entry, and
+      // every return after it would miss too.
+      sub(ARMEmitter::Size::i64Bit, REG_CALLRET_SP.R(), REG_CALLRET_SP.R(), 0x10);
+    }
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, Lookup.RipReg, ARMEmitter::ShiftType::LSL,
          FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
@@ -1287,7 +1302,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     // Store the RIP entries.
     JITBlockTail.NumberOfRIPEntries = DebugData->GuestOpcodes.size();
     JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
-    uintptr_t CurrentRIPOffset = 0;
+    int64_t CurrentRIPOffset = 0;
     uint64_t CurrentPCOffset = 0;
 
     for (size_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
