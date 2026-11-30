@@ -1434,8 +1434,9 @@ void Decoder::CheckInlinedCallees() {
       Instructions[Origin] += Block.NumInstructions;
     }
     // An edge to Address. Without a block there it leaves the unit, unless MayEnd: the return site of an ordinary call
-    // to a function that doesn't return, whose garbage after the call the decoder dropped. One the decoder didn't reach
-    // before it ran out of instructions is a way out.
+    // to a function that doesn't return, which the decoder dropped for an invalid instruction, or the code after an
+    // instruction that doesn't go on. A return site the decoder didn't reach, or dropped for its zero bytes, is a way
+    // out. A block there has to be of the same origin either way.
     auto Edge = [&](uint64_t Address, bool MayEnd = false) {
       const auto Succ = FindBlock(Address);
       if (!Succ) {
@@ -1480,13 +1481,14 @@ void Decoder::CheckInlinedCallees() {
         }
       }
       // The return site, of an inlined call or of an ordinary one
-      Edge(End, !BlockInfo.InlinedCallSites.contains(End) && VisitedBlocks.contains(End));
+      Edge(End, !BlockInfo.InlinedCallSites.contains(End) && InvalidBlocks.contains(End));
       continue;
     }
     if (Last.OP == 0xCC || (Last.OP == 0xCD && Last.Src[0].IsLiteral() && Last.Src[0].Literal() == 0x29)) {
       // int3 and __fastfail's int 0x29 raise an exception that doesn't come back, which leaves the unit as one would
       // from any instruction. Every other instruction that ends a block without a branch, popf, an int that Windows
       // services and goes on after, a system call, rejects the callee below.
+      Edge(End, true);
       continue;
     }
     switch (Last.OP) {
@@ -1502,8 +1504,10 @@ void Decoder::CheckInlinedCallees() {
     case 0xE9:
     case 0xEB: Edge(End + Last.Src[0].Literal()); break;
     default:
-      // An indirect jump, a loop or jrcxz, any other int, popf: a way out other than the ret
+      // An indirect jump, a loop or jrcxz, any other int, popf: a way out other than the ret. What can go on after it
+      // in the unit, from the unit's own code too, has to be of the same origin.
       RejectInline(Origin);
+      Edge(End, true);
       break;
     }
   }
@@ -2030,6 +2034,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
             DecodedMaxAddress -= PCOffset;
           }
           EraseBlock = true;
+          if (InlineEnabled) {
+            InvalidBlocks.insert(BlockIt->Entry);
+          }
         } else {
           LogMan::Msg::EFmt("{} instruction in entry block: {:X}",
                             BlockIt->BlockStatus == DecodedBlockStatus::BREAKPOINT_0       ? "Breakpoint" :
@@ -2181,6 +2188,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.InlinedCalls.clear();
   BlockInfo.InlinedCallSites.clear();
   BlockOrigin.clear();
+  InvalidBlocks.clear();
   CurrentOrigin = 0;
   InlineRejected.clear();
   InlineRetry = false;

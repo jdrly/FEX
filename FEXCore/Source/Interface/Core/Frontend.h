@@ -150,6 +150,8 @@ private:
   uint64_t CurrentOrigin {};
   // Each block's origin, from the first branch that named it or the block it was split from
   fextl::map<uint64_t, uint64_t> BlockOrigin;
+  // Blocks the decoder dropped for an invalid instruction
+  fextl::set<uint64_t> InvalidBlocks;
   // Callees found not to qualify. They stay rejected while the decoder retries the same entry
   fextl::set<uint64_t> InlineRejected;
   uint64_t InlineRejectedFor {~0ULL};

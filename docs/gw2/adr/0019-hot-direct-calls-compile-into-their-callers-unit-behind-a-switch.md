@@ -53,9 +53,10 @@ as before. Once the unit is decoded, `Decoder::CheckInlinedCallees` keeps a call
   system call, `int 0x81`, the cycle counter, and `int 0x2d`, the debug services) reject it. An
   `int3` or `__fastfail`'s `int 0x29` ends a path with an exception that doesn't come back, as any
   instruction can. The return site of an ordinary call to a function that doesn't return may be
-  missing where the decoder dropped what follows the call, but not where it ran out of
-  instructions before it got there;
-- no other code branches into it, and its entry is its own: shared code rejects both sides;
+  missing where the decoder dropped it for an invalid instruction, but not where it dropped it for
+  its zero bytes or ran out of instructions before it got there;
+- no other code branches or falls into it, after any instruction that can go on in the unit, and
+  its entry is its own: shared code rejects both sides;
 - it has at most N instructions, all within 2 GB of the unit's entry, where the IR's `i32` guest
   offsets reach;
 - if it lies below the unit's entry, none of its instructions is in memory the guest can write (see
@@ -97,9 +98,9 @@ The `ret` of a callee called from several sites is taken to go to each return si
 add a poll. The poll has a RIP entry of its own, so a suspended thread's context names the header.
 
 The header polls once an iteration, two instructions, where the callee's entry polled once a call.
-A suspended thread's flags at the header are what FEX's dead-flag pass left there: a flag the header
-writes before it reads it may not have been computed on the way in. FEX's own poll before a jump
-back has the same property, and the program never reads such a flag.
+The dead-flag pass takes every flag as read at such a header, since a suspended thread's context
+shows them there: without that, a flag the header writes before it reads it could be stale in
+`GetThreadContext`. That costs 422 instructions on the harness's units at 256.
 The inlined call's jump doesn't poll, though it goes back in the code when the callee lies between
 the unit's entry and the call: that jump is no loop's back edge.
 
@@ -149,18 +150,18 @@ dev.7's switches; `work/fex-hot/inl408/` in my workspace, which git ignores):
 | Run | Host instructions | Code | Inlined edges |
 |---|---|---|---|
 | unset, and `FEX_INLINECALLS=0` with the list | 908,145 | | 0 |
-| list, 64 | 952,648 | +4.9% | 699 |
-| list, 256 | 1,015,164 | +11.8% | 931 |
+| list, 64 | 952,944 | +4.9% | 699 |
+| list, 256 | 1,015,586 | +11.8% | 931 |
 
 Unset and 0 give the base's units unit for unit, apart from literal words that hold host addresses.
 The prototype on `explore/bold` inlined 702 and 954 edges for +4.1% and +11.0%. Mine inlines a
 subset of its edges. The 23 it doesn't take at 256 fail a check the prototype didn't make: a
 branch into the callee from other code, or an edge from the callee out of the unit. 3,647 of my
-instructions at 256 are the `sub` in each return's out-of-line lookup, and 864 are the polls of 288
-loop headers. The prototype had no header polls and 848 more polls than the base. 25 of its units
+instructions at 256 are the `sub` in each return's out-of-line lookup, 864 are the polls of 288
+loop headers, and 422 the flags those headers read. The prototype had no header polls and 848 more polls than the base. 25 of its units
 came out smaller than the base's, none of mine, and I didn't look further into its numbers. With
 those 25 at the base's size, the prototype's code is 11.1% more. Mine is 11.4% more without the
-`sub`s.
+`sub`s. Jan accepted 931 edges and +11.8% in place of the issue's 954 and 11% on 2026-11-30.
 
 Nobody has measured this in play.
 
