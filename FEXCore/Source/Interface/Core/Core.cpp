@@ -1204,7 +1204,8 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
   // if this ever fires, we need to serialize the offset into disk cache. Only a callee FEX_INLINECALLS compiled into the
   // unit lies below its entry, and the decoder inlines nothing while the disk cache or code caching is in use.
   LOGMAN_THROW_A_FMT(StartAddr == GuestRIP || (!DiskCacheGuestCodeKey && !DiskCache.IsWritingDiskCache() && !CodeCache.IsGeneratingCache &&
-                                               !Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedCalls.empty()),
+                                               StartAddr == Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks.front().Entry &&
+                                               Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks.front().InlineOrigin),
                      "StartAddr offset from GuestRIP");
 
   // The core managed to compile the code.
@@ -1430,7 +1431,7 @@ void ContextImpl::AddThunkTrampolineIRHandler(uintptr_t Entrypoint, uintptr_t Gu
   }
 }
 
-void ContextImpl::LoadInlineCallSites(uint64_t ImageBase) {
+void ContextImpl::LoadInlineCallSites(uint64_t ImageBase, uint64_t ImageSize) {
   // GW2 on Mac (jdrly/gw2-on-mac#408): the call sites a sampler session found hot. A list that is configured but can't be
   // used leaves the set empty, so nothing inlines and the code can't grow past what the list allowed.
   const auto& Path = Config.InlineCallSites();
@@ -1469,6 +1470,10 @@ void ContextImpl::LoadInlineCallSites(uint64_t ImageBase) {
     auto [Ptr, Error] = std::from_chars(Line.data(), Line.data() + Line.size(), Offset, 16);
     if (Line.empty() || Error != std::errc {} || Ptr != Line.data() + Line.size()) {
       LogMan::Msg::IFmt("FEX: InlineCalls: line {} of {} isn't a hex offset, nothing inlines", LineNumber, Path);
+      return;
+    }
+    if (Offset >= ImageSize) {
+      LogMan::Msg::IFmt("FEX: InlineCalls: line {} of {} lies outside the image's {:x} bytes, nothing inlines", LineNumber, Path, ImageSize);
       return;
     }
     Sites.insert(ImageBase + Offset);

@@ -1100,7 +1100,7 @@ NTSTATUS ProcessInit() {
   }
 
   // FEX_INLINECALLSITES names call sites in the main executable by their offset from its image base (jdrly/gw2-on-mac#408)
-  CTX->LoadInlineCallSites(reinterpret_cast<uint64_t>(MainModule));
+  CTX->LoadInlineCallSites(reinterpret_cast<uint64_t>(MainModule), RtlImageNtHeader(MainModule)->OptionalHeader.SizeOfImage);
 
   HandleImageMap(NtDllBase);
 

@@ -223,12 +223,13 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void SetABIFlagsRange(uint64_t Begin, uint64_t End) = 0;
 
   /**
-   * @brief Reads FEX_INLINECALLSITES, whose offsets are from the main executable's ImageBase (jdrly/gw2-on-mac#408).
+   * @brief Reads FEX_INLINECALLSITES, whose offsets are from the main executable's ImageBase and below its ImageSize
+   * (jdrly/gw2-on-mac#408).
    *
    * Called once, before any code compiles. Logs how many call sites it read, or why it read none, in which case
    * FEX_INLINECALLS inlines nothing.
    */
-  FEX_DEFAULT_VISIBILITY virtual void LoadInlineCallSites(uint64_t ImageBase) = 0;
+  FEX_DEFAULT_VISIBILITY virtual void LoadInlineCallSites(uint64_t ImageBase, uint64_t ImageSize) = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoDetected() = 0;
 

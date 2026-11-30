@@ -263,7 +263,7 @@ public:
     return (Config.ABIFlags() & Exit) && PC >= ABIFlagsBegin && PC < ABIFlagsEnd;
   }
 
-  void LoadInlineCallSites(uint64_t ImageBase) override;
+  void LoadInlineCallSites(uint64_t ImageBase, uint64_t ImageSize) override;
 
   // Whether FEX_INLINECALLS may inline the direct call that returns to ReturnRIP: with FEX_INLINECALLSITES only a listed
   // one, with no list any. LoadInlineCallSites runs before the first compile, so the set doesn't change under a reader.

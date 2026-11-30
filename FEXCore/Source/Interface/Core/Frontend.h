@@ -124,6 +124,7 @@ private:
   FEXCore::Context::ContextImpl* CTX;
 
   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
+  FEX_CONFIG_OPT(EnableCodeCaching, ENABLECODECACHINGWIP);
 
   DecodedBlockStatus DecodeInstructionImpl(uint64_t PC);
   DecodedBlockStatus DecodeInstruction(uint64_t PC);

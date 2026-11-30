@@ -147,13 +147,19 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
   FlushRegisterCache();
   InvalidateABIFlags();
 
-  // SSA values don't cross blocks: each compare after the first, and the exit, read the popped address again from its
-  // slot, now just below rsp. Nothing of this thread runs between the reads (no poll, no exit, nothing that faults), so
-  // only another thread could change the slot, and whichever value a read gets, the ret then goes where a ret that
-  // read that value would.
+  // SSA values don't cross blocks: each compare after the first, and the exit, pop the return address again. rsp goes
+  // back to the ret's first, so a fault in the load, where another thread took the page away in between, is the ret's
+  // own with the ret's rsp. Whichever value a pop gets, the ret goes where a ret that read it would.
   auto ReloadRIP = [&] {
-    Ref NewSP = LoadGPRRegister(X86State::REG_RSP);
-    return _LoadMemGPR(GPRSize, Sub(OpSize::i64Bit, NewSP, IR::OpSizeToSize(GPRSize) + Extra), GPRSize);
+    StoreGPRRegister(X86State::REG_RSP, Sub(GPRSize, LoadGPRRegister(X86State::REG_RSP), IR::OpSizeToSize(GPRSize) + Extra));
+    FlushRegisterCache();
+    Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
+    Ref RIP = Pop(GPRSize, SP);
+    if (Extra) {
+      SP = Add(GPRSize, SP, Extra);
+    }
+    StoreGPRRegister(X86State::REG_RSP, SP);
+    return RIP;
   };
   bool First = true;
   for (auto Site : Sites->second) {

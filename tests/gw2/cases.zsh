@@ -492,24 +492,29 @@ check smoke-exitbell mine 40 fex.exe "$smoke" $bell
 # caller and resuming in the callee. Inlined, every suspend lands at the loop's top, where its
 # header polls, and every fault names the callee's load. Off, under both FEXes, and on at 8, where
 # FEX's statistics log each inlined call: inline_sites checks that it names the four the program
-# prints. Then with a list of those four, written from the off case's log, and with a list that
-# can't be read, which turns inlining off.
+# prints. Then with a list of three of them, written from the off case's log, where the fourth has
+# to stay an ordinary call, and with a list that can't be read, which turns inlining off.
 inlinecall='gw2 test inlinecall: passed'
 inlineon=FEX_INLINECALLS=8
 inlinelog=(FEX_DISASSEMBLE=stats FEX_SILENTLOG=0 WINEDEBUG=)
-# inline_sites <label>: FEX's log names each call site the program printed as inlined
+# inline_sites <label> <name>...: FEX's log names the program's call sites given as inlined, and none
+# of its others
 inline_sites() {
-  [[ $which == mine ]] && (( ${+ran[$1]} )) || return 0
-  local log=() site missing=()
-  [[ -f $prefix/$1.log ]] && log=(${(f)"$(tr -d '\r' <"$prefix/$1.log")"})
+  local label=$1
+  shift
+  [[ $which == mine ]] && (( ${+ran[$label]} )) || return 0
+  local log=() site wrong=() inlined
+  [[ -f $prefix/$label.log ]] && log=(${(f)"$(tr -d '\r' <"$prefix/$label.log")"})
   local sites=(${${(M)log:#gw2 test inlinecall: site *}#gw2 test inlinecall: site })
   for site in $sites; do
-    (( ${log[(I)*Inlined call: return ${${=site}[2]} *]} )) || missing+=(${${=site}[1]})
+    inlined=0
+    (( ${log[(I)*Inlined call: return ${${=site}[2]} *]} )) && inlined=1
+    (( inlined == ${@[(Ie)${${=site}[1]}]} > 0 )) || wrong+=(${${=site}[1]})
   done
-  if (( ${#sites} == 4 && ! ${#missing} )); then
-    print "ok    $1-sites: FEX inlined the program's 4 calls"
+  if (( ${#sites} == 4 && ! ${#wrong} )); then
+    print "ok    $label-sites: FEX inlined $* and no other of the program's 4 calls"
   else
-    print "FAIL  $1-sites: the program named ${#sites} calls, FEX's log doesn't name ${missing:-all of them} as inlined"
+    print "FAIL  $label-sites: the program named ${#sites} calls, wanted $* inlined, wrong: ${wrong:-all}"
     failed+=1
   fi
 }
@@ -527,16 +532,17 @@ inline_said() {
 }
 check inlinecall both 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off
 check inlinecall-on mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon $inlinelog
-inline_sites inlinecall-on
+inline_sites inlinecall-on loop-above loop-below catch-above catch-below
 if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
-  # the offsets from the image base the off case printed, one a line, and the list's path as Wine
-  # sees it (Z:\ is the Mac's root)
+  # the offsets from the image base the off case printed, one a line, all but catch-below's, and the
+  # list's path as Wine sees it (Z:\ is the Mac's root)
   sitelog=(${(f)"$(tr -d '\r' <"$prefix/inlinecall.log" 2>/dev/null)"})
-  print -l -- ${${${(M)sitelog:#gw2 test inlinecall: site *}##* }} >"$prefix/inlinecall-sites.txt"
+  sitelog=(${(M)sitelog:#gw2 test inlinecall: site *})
+  print -l -- ${${sitelog:#* catch-below *}##* } >"$prefix/inlinecall-sites.txt"
   sitelist="Z:${prefix//\//\\}\\inlinecall-sites.txt"
   check inlinecall-list mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon FEX_INLINECALLSITES=$sitelist $inlinelog
-  inline_sites inlinecall-list
-  inline_said inlinecall-list '*FEX: InlineCalls 8 at 4 call sites from *'
+  inline_sites inlinecall-list loop-above loop-below catch-above
+  inline_said inlinecall-list '*FEX: InlineCalls 8 at 3 call sites from *'
 fi
 check inlinecall-unreadable mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $inlineon \
   'FEX_INLINECALLSITES=Z:\nonexistent\inlinecall-sites.txt' FEX_SILENTLOG=0 WINEDEBUG=

@@ -49,9 +49,12 @@ as before. Once the unit is decoded, `Decoder::CheckInlinedCallees` keeps a call
 
 - every edge out of each of its blocks goes to a block of the same callee: a conditional branch, a
   jump, a fallthrough, or the return site of an ordinary call. A jump out of the unit, an indirect
-  jump, `loop`, `jrcxz` and `popf` reject it. An `int3`, `int` or `ud2` ends a path with an
-  exception, as any instruction can, and the return site of an ordinary call to a function that
-  doesn't return may be missing;
+  jump, `loop`, `jrcxz`, `popf` and every `int` that goes on after it (on ARM64EC `int 0x2e`, a
+  system call, `int 0x81`, the cycle counter, and `int 0x2d`, the debug services) reject it. An
+  `int3` or `__fastfail`'s `int 0x29` ends a path with an exception that doesn't come back, as any
+  instruction can. The return site of an ordinary call to a function that doesn't return may be
+  missing where the decoder dropped what follows the call, but not where it ran out of
+  instructions before it got there;
 - no other code branches into it, and its entry is its own: shared code rejects both sides;
 - it has at most N instructions, all within 2 GB of the unit's entry, where the IR's `i32` guest
   offsets reach;
@@ -60,16 +63,17 @@ as before. Once the unit is decoded, `Decoder::CheckInlinedCallees` keeps a call
 
 A rejected callee goes into a list for this entry and the unit is decoded again without it, up to 8
 times, after which the unit inlines nothing. Inlining is off in a 32-bit process, without
-multiblock, for a one-instruction compile and while the disk cache or code caching is in use.
+multiblock, for a one-instruction compile and while the disk cache or code caching
+(`FEX_ENABLECODECACHINGWIP`, generating or validating a cache) is in use.
 
 ### The list
 
 `FEX_INLINECALLSITES` is a text file: one call site a line, the hex offset from the main
 executable's image base of the byte after the call (the return address), `#` comments and blank
-lines allowed. The ARM64EC frontend reads it once it has registered the main image, as it does
+lines allowed. Each has to lie within the image's `SizeOfImage`. The ARM64EC frontend reads it once it has registered the main image, as it does
 `.text` for `FEX_ABIFLAGS`, and logs `FEX: InlineCalls N at <n> call sites from <path>, image base
-<base>`. A file that can't be read, has a line that isn't a hex offset or lists nothing logs why and
-turns inlining off: a bad path in the app can't grow the code past what a list allows. Unset,
+<base>`. A file that can't be read, has a line that isn't a hex offset or lies outside the image,
+or lists nothing logs why and turns inlining off: a bad path in the app can't grow the code past what a list allows. Unset,
 every direct call whose callee qualifies inlines, which the tests use.
 
 The reviewer and I settled on a list because of the harness's numbers: inlining every eligible call
@@ -93,6 +97,9 @@ The `ret` of a callee called from several sites is taken to go to each return si
 add a poll. The poll has a RIP entry of its own, so a suspended thread's context names the header.
 
 The header polls once an iteration, two instructions, where the callee's entry polled once a call.
+A suspended thread's flags at the header are what FEX's dead-flag pass left there: a flag the header
+writes before it reads it may not have been computed on the way in. FEX's own poll before a jump
+back has the same property, and the program never reads such a flag.
 The inlined call's jump doesn't poll, though it goes back in the code when the callee lies between
 the unit's entry and the call: that jump is no loop's back edge.
 
@@ -110,7 +117,9 @@ one without it). A miss always pops an entry that isn't the one returned to, so 
 that a miss doesn't pop. That heals every case where the stack holds one entry too few, a `push;
 ret` used as a jump among them. Where it holds too many (a `longjmp`, a catch several frames up), the
 stale entries stay on top, where before they went one a miss. Both orders miss at every return
-below them, so nothing gets worse there, and the stale entries wait under the new calls.
+below them, and the stale entries wait under the new calls. One case gets worse: a function that
+replaces its own return address on the stack and returns. Its entry used to go with the miss, and
+its caller's return then hit. Now the entry stays on top, and every return below it misses. Compiled code doesn't do that; hand-written trampolines can.
 
 A throw from an inlined callee caught in its caller leaves the stack right: the call pushed nothing
 the catch would have to discard. Without inlining that case leaves a stale entry.
@@ -162,7 +171,8 @@ Nobody has measured this in play.
   caller, that fault 1,000 times each, caught in the caller by a vectored handler that moves the
   thread to a landing pad, and 1,000 times each resumed after the load. Inlined at 8, every suspend
   is at the loop's top, every fault names the callee's load, and every call returns what it
-  should. Off, under both FEXes; on; with a list of the four sites; with a list that can't be read.
+  should. Off, under both FEXes; on; with a list of three of the four sites, where the fourth stays
+  an ordinary call; with a list that can't be read.
 - The inline set reruns Mach9's smoke test, `entryfault`, `retlookup`, `ripaddr`, `foldbranch`,
   `abiflags`, `singlestep`, `exitbell` and `inlinecall` with the dev switches and `FEX_INLINECALLS=64`, no list,
   so the CRT's small functions inline too.

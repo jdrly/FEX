@@ -1434,7 +1434,8 @@ void Decoder::CheckInlinedCallees() {
       Instructions[Origin] += Block.NumInstructions;
     }
     // An edge to Address. Without a block there it leaves the unit, unless MayEnd: the return site of an ordinary call
-    // to a function that doesn't return, whose garbage after the call the decoder dropped.
+    // to a function that doesn't return, whose garbage after the call the decoder dropped. One the decoder didn't reach
+    // before it ran out of instructions is a way out.
     auto Edge = [&](uint64_t Address, bool MayEnd = false) {
       const auto Succ = FindBlock(Address);
       if (!Succ) {
@@ -1479,12 +1480,13 @@ void Decoder::CheckInlinedCallees() {
         }
       }
       // The return site, of an inlined call or of an ordinary one
-      Edge(End, !BlockInfo.InlinedCallSites.contains(End));
+      Edge(End, !BlockInfo.InlinedCallSites.contains(End) && VisitedBlocks.contains(End));
       continue;
     }
-    if (!(Flags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP) && Last.OP != 0x9D) {
-      // int3, int, ud2, hlt and the like raise an exception, which leaves the unit as one would from any instruction.
-      // popf goes on in the code after it, outside the unit.
+    if (Last.OP == 0xCC || (Last.OP == 0xCD && Last.Src[0].IsLiteral() && Last.Src[0].Literal() == 0x29)) {
+      // int3 and __fastfail's int 0x29 raise an exception that doesn't come back, which leaves the unit as one would
+      // from any instruction. Every other instruction that ends a block without a branch, popf, an int that Windows
+      // services and goes on after, a system call, rejects the callee below.
       continue;
     }
     switch (Last.OP) {
@@ -1500,7 +1502,7 @@ void Decoder::CheckInlinedCallees() {
     case 0xE9:
     case 0xEB: Edge(End + Last.Src[0].Literal()); break;
     default:
-      // An indirect jump, a loop or jrcxz, popf: a way out other than the ret
+      // An indirect jump, a loop or jrcxz, any other int, popf: a way out other than the ret
       RejectInline(Origin);
       break;
     }
@@ -2220,7 +2222,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   // starts below its entry, and only where multiblock decoding can reach the callee
   InlineEnabled = CTX->Config.InlineCalls() && CTX->Config.Multiblock() && BlockInfo.Is64BitMode && this->MaxInst > 1 &&
                   !CTX->DiskCache.IsReadingDiskCache() && !CTX->DiskCache.IsWritingDiskCache() && !CTX->GetCodeCache().IsGeneratingCache &&
-                  !EnableCodeCacheValidation();
+                  !EnableCodeCaching() && !EnableCodeCacheValidation();
 }
 
 } // namespace FEXCore::Frontend
