@@ -8,7 +8,7 @@
       "AFP",
       "CRYPTO"
     ],
-    "BinaryCacheVersion": 65
+    "BinaryCacheVersion": 66
   },
   "Comment": [
     "SSE4.2 string instructions are skipped here.",
