@@ -338,3 +338,34 @@ end:
 
 EXIT_FUNCTION_COUNTED ExitFunctionECCounted, ExitFunctionEC
 EXIT_FUNCTION_COUNTED ExitFunctionECCountedSkipFPCR, ExitFunctionECSkipFPCR
+
+  // FEX_EXITDOORBELLFROMFRAME (ProcessInit): ExitFunctionEC and ExitFunctionECSkipFPCR again, reading the suspend
+  // doorbell from the CPU state frame in x28 with one load, in place of three that each wait for the one before
+  // (TEB->ChpeV2CpuAreaInfo, its SuspendDoorbell pointer, the doorbell). x28 holds the frame only in JIT code, and these
+  // are reached only through CpuStateFrame::Pointers.ExitFunctionEC, which JIT code branches to. check_target_ec, which
+  // native code enters, keeps branching to ExitFunctionEC. Whenever JIT code runs, the CPU area's SuspendDoorbell points
+  // to the frame's (ThreadInit), so both read the same word. As in ExitFunctionEC, InSimulation is cleared before the
+  // doorbell is read: a suspend that comes before the store rings the doorbell, one after it stops the thread where it
+  // is. The doorbell's address goes into x16 before the store, as a context that is set while the thread is stopped
+  // after it passes through the ARM64EC context, which keeps x16 and x17 and zeroes x28. Module.cpp checks the
+  // offset. The single load is aurora-silicon/fex's, from its pull request 56 (MIT).
+.global ExitFunctionECFrameDoorbell
+ExitFunctionECFrameDoorbell:
+  mrs x17, fpcr
+  tbnz x17, #1, 1f // AH
+  tbz x17, #2, ExitFunctionECSkipFPCRFrameDoorbell // NEP
+1:
+  and x17, x17, #~6 // NEP + AH
+  msr fpcr, x17
+
+.global ExitFunctionECSkipFPCRFrameDoorbell
+ExitFunctionECSkipFPCRFrameDoorbell:
+  add x16, x28, #0x530 // &CpuStateFrame::SuspendDoorbell
+  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+  strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+  ldr w17, [x16]
+  cbz w17, ExitFunctionSuspendResumePoint
+  b ExitFunctionSuspendPoint
+
+EXIT_FUNCTION_COUNTED ExitFunctionECCountedFrameDoorbell, ExitFunctionECFrameDoorbell
+EXIT_FUNCTION_COUNTED ExitFunctionECCountedSkipFPCRFrameDoorbell, ExitFunctionECSkipFPCRFrameDoorbell

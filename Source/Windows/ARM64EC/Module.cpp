@@ -78,6 +78,10 @@ extern void* ExitFunctionEC;
 extern void* ExitFunctionECCounted;
 extern void* ExitFunctionECSkipFPCR;
 extern void* ExitFunctionECCountedSkipFPCR;
+extern void* ExitFunctionECFrameDoorbell;
+extern void* ExitFunctionECCountedFrameDoorbell;
+extern void* ExitFunctionECSkipFPCRFrameDoorbell;
+extern void* ExitFunctionECCountedSkipFPCRFrameDoorbell;
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
@@ -1003,8 +1007,11 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
 
 // The exits ThreadInit gives a thread without and with a stats slot. ExitFPCRCheck=afp without AFP takes the ones that
 // skip the FPCR read: without AFP the JIT never sets AH or NEP, so there is nothing to clear on the way out.
+// ExitDoorbellFromFrame takes the ones that read the suspend doorbell from the frame in x28.
 static void* ExitFunction = &ExitFunctionEC;
 static void* ExitFunctionCounted = &ExitFunctionECCounted;
+static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530,
+              "Module.S: ExitFunctionECSkipFPCRFrameDoorbell finds the doorbell at x28 + 0x530");
 
 NTSTATUS ProcessInit() {
   if (!InitSyscalls()) {
@@ -1053,6 +1060,14 @@ NTSTATUS ProcessInit() {
       ExitFunction = &ExitFunctionECSkipFPCR;
       ExitFunctionCounted = &ExitFunctionECCountedSkipFPCR;
       LogMan::Msg::IFmt("FEX: Exits to native code skip the FPCR check");
+    }
+
+    FEX_CONFIG_OPT(ExitDoorbellFromFrame, EXITDOORBELLFROMFRAME);
+    if (ExitDoorbellFromFrame()) {
+      const bool SkipFPCR = ExitFunction == &ExitFunctionECSkipFPCR;
+      ExitFunction = SkipFPCR ? &ExitFunctionECSkipFPCRFrameDoorbell : &ExitFunctionECFrameDoorbell;
+      ExitFunctionCounted = SkipFPCR ? &ExitFunctionECCountedSkipFPCRFrameDoorbell : &ExitFunctionECCountedFrameDoorbell;
+      LogMan::Msg::IFmt("FEX: Exits to native code read the suspend doorbell from the frame");
     }
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);

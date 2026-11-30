@@ -889,6 +889,15 @@
           "After the free, a thread starting meanwhile can get the same range, and the late removal takes away its mark.",
           "Only the Windows frontends emulate overcommit."
         ]
+      },
+      "ExitDoorbellFromFrame": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "ARM64EC only: an exit from JIT code into native code reads the suspend doorbell from the CPU state frame,",
+          "one load in place of three through the CPU area. Exits from native code keep the CPU area's pointer."
+        ]
       }
     }
   },
