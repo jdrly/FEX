@@ -570,6 +570,18 @@ check bittestfold both 60 bittestfold.exe "$bittestfold"
 check bittestfold-on mine 60 bittestfold.exe "$bittestfold" $bittestout
 check bittestfold-on-extendeddebuginfo mine 60 bittestfold.exe "$bittestfold" $bittestout FEX_EXTENDEDDEBUGINFO=1
 
+# jdrly/gw2-on-mac#455: FEX_COPYPROP, under which intra-block register-to-register copies propagate,
+# dead copy stores drop before a full-width overwrite, and one-source VZip(VDup, VDup) shufps
+# broadcasts collapse into a single dup. copyprop.exe (tests/gw2/copyprop.c) checks shufps
+# broadcasts (0x00/0x55/0xAA/0xFF), non-broadcast and source-modified shufps, scalar mulss after
+# movaps, GPR copy chains, xchg swaps, partial-width writes, and faulting loads that must preserve
+# both the copied register at the fault and a handler's mutation after resume.
+copyprop='gw2 test copyprop: passed'
+copypropon=FEX_COPYPROP=1
+check copyprop both 60 copyprop.exe "$copyprop"
+check copyprop-on mine 60 copyprop.exe "$copyprop" $copypropon
+check copyprop-on-extendeddebuginfo mine 60 copyprop.exe "$copyprop" $copypropon FEX_EXTENDEDDEBUGINFO=1
+
 # The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again
 # under a set of my switches runs once under each:
 #   dev          each of my on-or-off switches on: both lookups (#161, #162), the return
@@ -577,8 +589,8 @@ check bittestfold-on-extendeddebuginfo mine 60 bittestfold.exe "$bittestfold" $b
 #                at afp (#392), the branch fold's (#395), the return site's suspend check (#389),
 #                the flags at calls and returns at both (#390), the lookup cache's unmark
 #                before its free (#406), which every thread's end runs, the exit's doorbell
-#                from the frame (#407), the rep movsb tail ladder (#393), and the bit-test fold
-#                (#454).
+#                from the frame (#407), the rep movsb tail ladder (#393), the bit-test fold
+#                (#454), and intra-block copy propagation (#455).
 #                The values of the others that dev-switches.conf sets (128 MB, keep, a fixed L1,
 #                disableavx) have cases of their own above.
 #   engine-like  both lookups at 0, as the engine's FEX finds blocks. A release build of my app
@@ -589,7 +601,7 @@ check bittestfold-on-extendeddebuginfo mine 60 bittestfold.exe "$bittestfold" $b
 # FEX_SMCCHECKS=full: FEX's default mode finds a write into code by the page's fault, full
 # checks each block, so each set has both.
 dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout
-  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell $memcpytailon $bittestout)
+  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell $memcpytailon $bittestout $copypropon)
 enginelike=($lookupsoff)
 check smoke-default-dev mine 40 fex.exe "$smoke" $dev
 check smoke-smcchecks-full-engine-like mine 160 fex.exe "$smoke" $enginelike FEX_SMCCHECKS=full
@@ -637,6 +649,8 @@ check memcpytail-dev mine 60 memcpytail.exe "$memcpytail" $dev
 check memcpytail-engine-like mine 60 memcpytail.exe "$memcpytail" $enginelike
 check bittestfold-dev mine 60 bittestfold.exe "$bittestfold" $dev
 check bittestfold-engine-like mine 60 bittestfold.exe "$bittestfold" $enginelike
+check copyprop-dev mine 60 copyprop.exe "$copyprop" $dev
+check copyprop-engine-like mine 60 copyprop.exe "$copyprop" $enginelike
 
 # The inline set (jdrly/gw2-on-mac#408), under mine only: the dev set with FEX_INLINECALLS=64 and no
 # list, so every direct call to a callee that qualifies inlines, in these programs and in the CRT
@@ -654,3 +668,4 @@ check exitbell-inline mine 90 exitbell.exe "$exitbell" $inlineset
 check inlinecall-inline mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineset
 check memcpytail-inline mine 60 memcpytail.exe "$memcpytail" $inlineset
 check bittestfold-inline mine 60 bittestfold.exe "$bittestfold" $inlineset
+check copyprop-inline mine 60 copyprop.exe "$copyprop" $inlineset
