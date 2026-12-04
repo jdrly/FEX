@@ -927,6 +927,15 @@
           "A non-overlapping rep movsb copies the 1 to 31 bytes left after its 32-byte loop with a 16, 8, 4, 2 and 1 byte ladder",
           "in place of the byte-by-byte loop, in both directions. Copies with |dst - src| < 32 keep the byte loop."
         ]
+      },
+      "BitTestFold": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A single-bit test and its jz or jnz, and a constant-bit bt and its jc or jnc, fold into one tbz or tbnz",
+          "when the flags are dead after the jump."
+        ]
       }
     }
   },

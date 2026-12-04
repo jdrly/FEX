@@ -18,6 +18,9 @@ $end_info$
 #include <FEXCore/fextl/deque.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <bit>
+#include <optional>
+
 // Flag bit flags
 #define FLAG_V (1U << 0)
 #define FLAG_C (1U << 1)
@@ -157,12 +160,14 @@ private:
   unsigned FlagsForCondClassType(CondClass Cond);
   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+  void FoldAndBitTest(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref ExitNode);
   CondClass X86ToArmFloatCond(CondClass X86);
   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
 
-  // GW2 on Mac (jdrly/gw2-on-mac#395)
+  // GW2 on Mac (jdrly/gw2-on-mac#395, #454)
   FEX_CONFIG_OPT(FoldBranchPastMarkers, FOLDBRANCHPASTMARKERS);
+  FEX_CONFIG_OPT(BitTestFold, BITTESTFOLD);
 };
 
 unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond) {
@@ -480,25 +485,56 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
   }
 }
 
+static bool IsBitTestReg(IROps Op) {
+  return Op != OP_INLINECONSTANT && Op != OP_INLINEENTRYPOINTOFFSET;
+}
+
+static std::optional<uint64_t> SingleBitIndex(uint64_t Constant, OpSize Size) {
+  if (Size < OpSize::i8Bit || Size > OpSize::i64Bit) {
+    return std::nullopt;
+  }
+
+  const uint64_t Bits = IR::OpSizeAsBits(Size);
+  const uint64_t WidthMask = Bits == 64 ? ~0ULL : ((1ULL << Bits) - 1);
+  const uint64_t Mask = Constant & WidthMask;
+  if (Mask == 0 || (Mask & (Mask - 1)) != 0) {
+    return std::nullopt;
+  }
+
+  return std::countr_zero(Mask);
+}
+
 void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
   // Skip past StoreRegisters at the end -- they don't touch flags.
   //
   // GW2 on Mac (jdrly/gw2-on-mac#395), from aurora-silicon/fex edd71e9 (MIT): Core.cpp emits a GuestOpcode marker
   // before every Jcc, since it sets RIP, and TEST invalidates AF. With FoldBranchPastMarkers the scan skips both:
   // neither emits a flag-setting instruction or changes a register. Without it a compare and a Jcc never fold.
+  // With BitTestFold (jdrly/gw2-on-mac#454) the scan skips them for single-bit tests and CF bit branches only.
   const bool PastMarkers = FoldBranchPastMarkers();
+  const bool BitFold = BitTestFold();
+  const bool SkipMarkers = PastMarkers || BitFold;
+  bool SkippedMarker = false;
   auto PrevWrap = CodeNode->Header.Previous;
   while (true) {
     const auto PrevOp = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap)->Op;
-    if (!(PrevOp == OP_STOREREGISTER || PrevOp == OP_STOREPF || PrevOp == OP_STOREAF ||
-          (PastMarkers && (PrevOp == OP_GUESTOPCODE || PrevOp == OP_INVALIDATEFLAGS)))) {
-      break;
+    if (PrevOp == OP_STOREREGISTER || PrevOp == OP_STOREPF || PrevOp == OP_STOREAF) {
+      PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
+      continue;
     }
-    PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
+    if (SkipMarkers && (PrevOp == OP_GUESTOPCODE || PrevOp == OP_INVALIDATEFLAGS)) {
+      SkippedMarker = true;
+      PrevWrap = CurrentIR.GetNode(PrevWrap)->Header.Previous;
+      continue;
+    }
+    break;
   }
 
   auto Prev = CurrentIR.GetOp<IR::IROp_Header>(PrevWrap);
   if (Prev->Op == OP_AXFLAG) {
+    if (SkippedMarker && !PastMarkers) {
+      return;
+    }
     // Pattern match a branch fed by AXFLAG.
     CondClass ArmCond = X86ToArmFloatCond(Op->Cond);
     if (ArmCond == CondClass::AL) {
@@ -506,10 +542,75 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     }
 
     Op->Cond = ArmCond;
+  } else if (BitFold && (Prev->Op == OP_TESTNZ || Prev->Op == OP_TESTZ) &&
+             (Op->Cond == CondClass::NEQ || Op->Cond == CondClass::EQ)) {
+    // GW2 on Mac (jdrly/gw2-on-mac#454): fold single-bit TestNZ/TestZ + EQ/NEQ into TSTZ/TSTNZ (tbz/tbnz).
+    auto SecondArg = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[1]);
+    const auto FirstArg = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[0])->Op;
+    if (SecondArg->Op != OP_INLINECONSTANT || !IsBitTestReg(FirstArg)) {
+      return;
+    }
+
+    const auto Bit = SingleBitIndex(SecondArg->C<IR::IROp_InlineConstant>()->Constant, Prev->Size);
+    if (!Bit) {
+      return;
+    }
+
+    IREmit->SetWriteCursorBefore(CodeNode);
+    IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(Prev->Args[0]));
+    IREmit->ReplaceNodeArgument(CodeNode, 1, IREmit->_InlineConstant(*Bit));
+    Op->FromNZCV = false;
+    Op->CompareSize = OpSize::iInvalid;
+    Op->Cond = (Op->Cond == CondClass::EQ) ? CondClass::TSTZ : CondClass::TSTNZ;
+  } else if (BitFold && (Op->Cond == CondClass::ULT || Op->Cond == CondClass::UGE) &&
+             (Prev->Op == OP_CARRYINVERT || Prev->Op == OP_RMIFNZCV)) {
+    // GW2 on Mac (jdrly/gw2-on-mac#454): fold CF-writing RmifNZCV (+ optional CarryInvert) + ULT/UGE into tbz/tbnz.
+    bool Inverted = false;
+    auto RmifWrap = PrevWrap;
+    Ref CarryNode = nullptr;
+    if (Prev->Op == OP_CARRYINVERT) {
+      Inverted = true;
+      CarryNode = CurrentIR.GetNode(PrevWrap);
+      RmifWrap = CarryNode->Header.Previous;
+      while (true) {
+        const auto RO = CurrentIR.GetOp<IR::IROp_Header>(RmifWrap)->Op;
+        if (!(RO == OP_STOREREGISTER || RO == OP_STOREPF || RO == OP_STOREAF ||
+              RO == OP_GUESTOPCODE || RO == OP_INVALIDATEFLAGS)) {
+          break;
+        }
+        RmifWrap = CurrentIR.GetNode(RmifWrap)->Header.Previous;
+      }
+    }
+
+    auto RmifHdr = CurrentIR.GetOp<IR::IROp_Header>(RmifWrap);
+    if (RmifHdr->Op != OP_RMIFNZCV) {
+      return;
+    }
+    auto RmifOp = RmifHdr->C<IR::IROp_RmifNZCV>();
+    if ((RmifOp->Mask & 0b0010) == 0) {
+      return;
+    }
+    const auto SrcOp = CurrentIR.GetOp<IR::IROp_Header>(RmifOp->Src)->Op;
+    if (!IsBitTestReg(SrcOp)) {
+      return;
+    }
+
+    const uint64_t Bit = (RmifOp->Rotate + 1) & 63;
+    // Before CarryInvert: C = bit, so UGE (C==1) tests bit!=0 and ULT (C==0) tests bit==0. CarryInvert flips C.
+    const bool WantNZ = (Op->Cond == CondClass::UGE) ^ Inverted;
+    IREmit->SetWriteCursorBefore(CodeNode);
+    IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(RmifOp->Src));
+    IREmit->ReplaceNodeArgument(CodeNode, 1, IREmit->_InlineConstant(Bit));
+    Op->FromNZCV = false;
+    Op->CompareSize = OpSize::iInvalid;
+    Op->Cond = WantNZ ? CondClass::TSTNZ : CondClass::TSTZ;
+    if (CarryNode) {
+      IREmit->Remove(CarryNode);
+    }
+    IREmit->Remove(CurrentIR.GetNode(RmifWrap));
+    return;
   } else if (Prev->Op == OP_SUBNZCV) {
-    // Pattern match a branch fed by a compare. We could also handle bit tests
-    // here, but tbz/tbnz has a limited offset range which we don't have a way to
-    // deal with yet. Let's hope that's not a big deal.
+    // Pattern match a branch fed by a compare.
     if (!(Op->Cond == CondClass::NEQ || Op->Cond == CondClass::EQ) || (Prev->Size < OpSize::i32Bit)) {
       return;
     }
@@ -521,13 +622,28 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
 
     // SubNZCV inlines a zero first source ("Inline": ["Zero", ...]), as after "xor eax, eax; cmp eax, 0", and CondJump
     // needs a register there (aurora-silicon/fex edd71e9 checks the same).
-    const auto FirstArg = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[0])->Op;
-    if (FirstArg == OP_INLINECONSTANT || FirstArg == OP_INLINEENTRYPOINTOFFSET) {
+    Ref FirstNode = CurrentIR.GetNode(Prev->Args[0]);
+    auto FirstHdr = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[0]);
+    if (!IsBitTestReg(FirstHdr->Op)) {
       return;
     }
 
+    if (SkippedMarker && !PastMarkers) {
+      // Under BitTestFold alone, only fold SubNZCV past markers when its source is a single-use single-bit And
+      // (as 8/16-bit TEST with a non-sign bit emits), which FoldAndBitTest turns into tbz/tbnz right after.
+      if (!BitFold || FirstHdr->Op != OP_AND || FirstNode->GetUses() != 1 || FirstHdr->Size != Prev->Size) {
+        return;
+      }
+      auto AndSrc0 = CurrentIR.GetOp<IR::IROp_Header>(FirstHdr->Args[0]);
+      auto AndSrc1 = CurrentIR.GetOp<IR::IROp_Header>(FirstHdr->Args[1]);
+      if (AndSrc1->Op != OP_INLINECONSTANT || !IsBitTestReg(AndSrc0->Op) ||
+          !SingleBitIndex(AndSrc1->C<IR::IROp_InlineConstant>()->Constant, FirstHdr->Size)) {
+        return;
+      }
+    }
+
     // We've matched. Fold the compare into branch.
-    IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(Prev->Args[0]));
+    IREmit->ReplaceNodeArgument(CodeNode, 0, FirstNode);
     IREmit->ReplaceNodeArgument(CodeNode, 1, CurrentIR.GetNode(Prev->Args[1]));
     Op->FromNZCV = false;
     Op->CompareSize = Prev->Size;
@@ -539,6 +655,42 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
   // dead after the jump. The jump does not read flags anymore.  There is no
   // intervening instruction. Therefore the compare is dead.
   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
+}
+
+void DeadFlagCalculationEliminination::FoldAndBitTest(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref ExitNode) {
+  // GW2 on Mac (jdrly/gw2-on-mac#454): fold single-use And(reg, 1<<k) + CondJump(EQ/NEQ, 0) into TSTZ/TSTNZ.
+  if (Op->FromNZCV || (Op->Cond != CondClass::EQ && Op->Cond != CondClass::NEQ) || Op->CompareSize < OpSize::i32Bit) {
+    return;
+  }
+
+  auto Cmp2Hdr = CurrentIR.GetOp<IR::IROp_Header>(Op->Cmp2);
+  if (Cmp2Hdr->Op != OP_INLINECONSTANT || Cmp2Hdr->C<IR::IROp_InlineConstant>()->Constant != 0) {
+    return;
+  }
+
+  Ref Cmp1Node = CurrentIR.GetNode(Op->Cmp1);
+  auto Cmp1Hdr = CurrentIR.GetOp<IR::IROp_Header>(Op->Cmp1);
+  if (Cmp1Hdr->Op != OP_AND || Cmp1Node->GetUses() != 1 || Cmp1Hdr->Size != Op->CompareSize) {
+    return;
+  }
+
+  auto AndSrc0 = CurrentIR.GetOp<IR::IROp_Header>(Cmp1Hdr->Args[0]);
+  auto AndSrc1 = CurrentIR.GetOp<IR::IROp_Header>(Cmp1Hdr->Args[1]);
+  if (AndSrc1->Op != OP_INLINECONSTANT || !IsBitTestReg(AndSrc0->Op)) {
+    return;
+  }
+
+  const auto Bit = SingleBitIndex(AndSrc1->C<IR::IROp_InlineConstant>()->Constant, Cmp1Hdr->Size);
+  if (!Bit) {
+    return;
+  }
+
+  IREmit->SetWriteCursorBefore(ExitNode);
+  IREmit->ReplaceNodeArgument(ExitNode, 0, CurrentIR.GetNode(Cmp1Hdr->Args[0]));
+  IREmit->ReplaceNodeArgument(ExitNode, 1, IREmit->_InlineConstant(*Bit));
+  Op->CompareSize = OpSize::iInvalid;
+  Op->Cond = (Op->Cond == CondClass::EQ) ? CondClass::TSTZ : CondClass::TSTNZ;
+  IREmit->Remove(Cmp1Node);
 }
 
 /**
@@ -768,6 +920,10 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
       if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
         FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+      }
+
+      if (BitTestFold() && !Op->FromNZCV) {
+        FoldAndBitTest(IREmit, CurrentIR, Op, ExitNode);
       }
     }
   }
