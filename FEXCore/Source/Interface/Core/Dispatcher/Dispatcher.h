@@ -23,9 +23,14 @@ struct InternalThreadState;
 
 namespace FEXCore::Context {
 class ContextImpl;
+struct ExitFunctionLinkData;
+struct IndirectArmData;
 }
 
 namespace FEXCore::CPU {
+
+uint64_t ExitFunctionArm(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::IndirectArmData* ArmData);
+uint64_t ExitFunctionLinkIndirect(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
 
 #define STATE_PTR(STATE_TYPE, FIELD) STATE.R(), offsetof(FEXCore::Core::STATE_TYPE, FIELD)
 #define STATE_PTR_IDX(STATE_TYPE, FIELD, INDEX) STATE.R(), ARRAY_OFFSETOF(FEXCore::Core::STATE_TYPE, FIELD, INDEX)
@@ -59,6 +64,14 @@ public:
     return ExitFunctionLinkerAddress;
   }
 
+  uint64_t GetExitFunctionArmerAddress() const {
+    return ExitFunctionArmerAddress;
+  }
+
+  uint64_t GetExitFunctionLinkerIndirectAddress() const {
+    return ExitFunctionLinkerIndirectAddress;
+  }
+
   SignalDelegatorConfig MakeSignalDelegatorConfig() const;
 
 protected:
@@ -84,6 +97,8 @@ private:
   uint64_t ThreadDispatchSyscallHandler {};
   uint64_t ThreadDispatchRemoveCodeEntry {};
   uint64_t ExitFunctionLinkerAddress {};
+  uint64_t ExitFunctionArmerAddress {};
+  uint64_t ExitFunctionLinkerIndirectAddress {};
   uint64_t SignalHandlerReturnAddress {};
   uint64_t SignalHandlerReturnAddressRT {};
   uint64_t GuestSignal_SIGILL {};

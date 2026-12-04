@@ -11,7 +11,7 @@
       "SVE256",
       "SVEBITPERM"
     ],
-    "BinaryCacheVersion": 70
+    "BinaryCacheVersion": 71
   },
   "Instructions": {
     "vtestps xmm0, xmm1": {

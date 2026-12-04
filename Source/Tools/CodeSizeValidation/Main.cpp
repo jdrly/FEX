@@ -298,6 +298,43 @@ void CodeSizeValidation::CalculateBaseStats(FEXCore::Context::Context* CTX, FEXC
     KeepAll = false;
   }
 
+  // My fork's runner reports three indirect exits with FEX_INDIRECTCALLCACHE off and on (jdrly/gw2-on-mac#394):
+  // an indirect call (call rax; nop, 11 -> 6 instructions), a non-indexed memory indirect jump (jmp [rax + 8], 9 -> 4)
+  // and a register indirect jump (jmp rax, unchanged at 9).
+  if (Is64Bit) {
+    constexpr static struct {
+      const char* Name;
+      uint8_t Code[4];
+      size_t Size;
+      int32_t MaxInst;
+      bool IsCall;
+    } Probes[] = {
+      {"call", {0xff, 0xd0, 0x90}, 3, 2, true},          // call rax; nop
+      {"mem jump", {0xff, 0x60, 0x08}, 3, 1, false},     // jmp qword ptr [rax + 8]
+      {"reg jump", {0xff, 0xe0}, 2, 1, false},           // jmp rax
+    };
+    for (const auto& Probe : Probes) {
+      KeepExit = true;
+      auto Stats = CompileAndGetStats(CTX, Thread, Probe.Code, Probe.Size, Probe.MaxInst);
+      KeepExit = false;
+      const auto& Exit = Stats.second;
+      size_t Site = 0;
+      for (size_t i = 0; i < Exit.size(); ++i) {
+        const bool End = Probe.IsCall ? (Exit[i].starts_with("bl ") || Exit[i].starts_with("blr "))
+                                      : (Exit[i].starts_with("br ") || (i > 0 && Exit[i].starts_with("b ")));
+        if (End) {
+          Site = i + 1;
+          break;
+        }
+      }
+      fextl::fmt::print("Indirect {}: {} instructions:", Probe.Name, Site);
+      for (size_t i = 0; i < Site; ++i) {
+        fextl::fmt::print(" [{}]", Exit[i].c_str());
+      }
+      fextl::fmt::print("\n");
+    }
+  }
+
   SetupInfoDisabled = false;
 }
 
@@ -685,6 +722,10 @@ int main(int argc, char** argv, char** const envp) {
   }
   if (const char* InlineRetElide = getenv("FEX_INLINERETELIDE")) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINERETELIDE, InlineRetElide);
+  }
+  // and the indirect call cache probes with this set (jdrly/gw2-on-mac#394)
+  if (const char* IndirectCallCache = getenv("FEX_INDIRECTCALLCACHE")) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INDIRECTCALLCACHE, IndirectCallCache);
   }
 
   // Host feature override. Only supports overriding SVE width.

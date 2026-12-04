@@ -1507,8 +1507,13 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
   // No way to use this effectively in multiblock
   auto RIPOffset = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
 
-  // Store the new RIP
-  ExitFunction(RIPOffset);
+  // Store the new RIP.
+  // GW2 on Mac (jdrly/gw2-on-mac#394): non-indexed memory indirect jumps ([reg + offset], [rip + disp]) are
+  // virtual tail calls or thunks and can arm an inline cache; register and indexed SIB jumps include jump tables.
+  const bool IsCacheableMemJump =
+    CTX->Config.IndirectCallCache() && !Op->Src[0].IsGPR() &&
+    (!(Op->Src[0].IsSIB() || Op->Src[0].IsSIBRelocation()) || Op->Src[0].Data.SIB.Index == FEXCore::X86State::REG_INVALID);
+  ExitFunction(RIPOffset, IsCacheableMemJump ? BranchHint::IndirectJump : BranchHint::None);
 }
 
 void OpDispatchBuilder::JUMPFARIndirectOp(OpcodeArgs) {

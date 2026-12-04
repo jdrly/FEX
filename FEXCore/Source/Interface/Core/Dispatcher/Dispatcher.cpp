@@ -72,6 +72,8 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel l_Sleep;
   ARMEmitter::ForwardLabel l_CompileBlock;
   ARMEmitter::ForwardLabel l_CompileSingleStep;
+  ARMEmitter::ForwardLabel l_ExitFunctionArm;
+  ARMEmitter::ForwardLabel l_ExitFunctionLinkIndirect;
 
   // Push all the register we need to save
   PushCalleeSavedRegisters();
@@ -314,6 +316,62 @@ void Dispatcher::EmitDispatcher() {
       mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
 
       ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionLink));
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uintptr_t, void*, void*>(ARMEmitter::Reg::r2);
+      } else {
+        blr(ARMEmitter::Reg::r2);
+      }
+
+      if (!TMP_ABIARGS) {
+        mov(TMP1, ARMEmitter::XReg::x0);
+      }
+
+      FillStaticRegs();
+    });
+
+    br(TMP1);
+  }
+
+  {
+    // GW2 on Mac (jdrly/gw2-on-mac#394): first-execution armer for FEX_INDIRECTCALLCACHE.
+    // Receives IndirectArmData* in LR (right after the arm stub's blr), patches LookupLabel from
+    // `b arm` to `nop` once, and jumps to the dispatcher.
+    ExitFunctionArmerAddress = GetCursorAddress<uint64_t>();
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      mov(ARMEmitter::XReg::x0, STATE);
+      mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
+
+      ldr(ARMEmitter::XReg::x2, &l_ExitFunctionArm);
+      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+        GenerateIndirectRuntimeCall<uintptr_t, void*, void*>(ARMEmitter::Reg::r2);
+      } else {
+        blr(ARMEmitter::Reg::r2);
+      }
+
+      if (!TMP_ABIARGS) {
+        mov(TMP1, ARMEmitter::XReg::x0);
+      }
+
+      FillStaticRegs();
+    });
+
+    br(TMP1);
+  }
+
+  {
+    // GW2 on Mac (jdrly/gw2-on-mac#394): dedicated linker for FEX_INDIRECTCALLCACHE sites.
+    // Keeps legacy ExitFunctionLink untouched when FEX_INDIRECTCALLCACHE=0 and uses a CMODX-safe
+    // B <-> NOP far thunk.
+    ExitFunctionLinkerIndirectAddress = GetCursorAddress<uint64_t>();
+    EmitSignalGuardedRegion([&]() {
+      SpillStaticRegs(TMP1);
+
+      mov(ARMEmitter::XReg::x0, STATE);
+      mov(ARMEmitter::XReg::x1, ARMEmitter::XReg::lr);
+
+      ldr(ARMEmitter::XReg::x2, &l_ExitFunctionLinkIndirect);
       if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
         GenerateIndirectRuntimeCall<uintptr_t, void*, void*>(ARMEmitter::Reg::r2);
       } else {
@@ -676,6 +734,10 @@ void Dispatcher::EmitDispatcher() {
 
   FEXCore::Utils::MemberFunctionToPointerCast PMFCompileSingleStep(&FEXCore::Context::ContextImpl::CompileSingleStep);
   dc64(PMFCompileSingleStep.GetConvertedPointer());
+  (void)Bind(&l_ExitFunctionArm);
+  dc64(reinterpret_cast<uint64_t>(&ExitFunctionArm));
+  (void)Bind(&l_ExitFunctionLinkIndirect);
+  dc64(reinterpret_cast<uint64_t>(&ExitFunctionLinkIndirect));
 
   Start = reinterpret_cast<uint64_t>(DispatchPtr);
   End = GetCursorAddress<uint64_t>();

@@ -11,7 +11,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 70
+    "BinaryCacheVersion": 71
   },
   "Comment": [
     "jdrly/gw2-on-mac#390: the code of ABIFlags.json without FEX_ABIFLAGS. Every flag stays live at a call and a return."

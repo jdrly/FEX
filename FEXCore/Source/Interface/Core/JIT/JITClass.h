@@ -39,6 +39,7 @@ struct InternalThreadState;
 }
 namespace FEXCore::Context {
 struct ExitFunctionLinkData;
+struct IndirectArmData;
 }
 namespace FEXCore::IR {
 class RegisterAllocationPass;
@@ -63,6 +64,9 @@ public:
     Relocations.clear();
   }
 
+  static uint64_t ExitFunctionArm(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::IndirectArmData* ArmData);
+  static uint64_t ExitFunctionLinkIndirect(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+
 private:
   const bool HostSupportsSVE128 {};
   const bool HostSupportsSVE256 {};
@@ -82,6 +86,7 @@ private:
   // In the rare case when those assumptions are broken, FEX needs to safely restart the JIT.
   RestartOptions RestartControl {};
   bool RequiresFarARM64Jumps {};
+  bool EmitCheckTF {};
   // Default to 6 instructions per SSA node.
   uint32_t SSANodeMultiplier {24};
 
@@ -200,6 +205,25 @@ private:
     int64_t GuestEntryOffset {};
   };
   fextl::vector<PendingReturnLookup> PendingReturnLookups;
+  // GW2 on Mac (jdrly/gw2-on-mac#394): with IndirectCallCache, indirect calls and non-indexed memory indirect
+  // jumps emit a pre-emitted guard loading Record->GuestRIP (initialized to ~0ULL); on the first miss, LookupLabel's
+  // `b ArmLabel` runs ExitFunctionArm which publishes Record->GuestRIP (for x86) and patches `b ArmLabel` to `nop`.
+  struct PendingIndirectSite {
+    ARMEmitter::ForwardLabel GuestRIPLabel;
+    ARMEmitter::ForwardLabel ArmLabel;
+    ARMEmitter::ForwardLabel LookupLabel;
+    ARMEmitter::ForwardLabel ThunkLabel;
+    ARMEmitter::Register RipReg {ARMEmitter::Reg::r0};
+    ARMEmitter::XRegister CallReturnAddressReg {ARMEmitter::XReg::zr};
+    ARMEmitter::BiDirectionalLabel* CallReturnTarget {};
+    uint64_t CallerAddress {};
+    int64_t GuestEntryOffset {};
+    bool IsCall {};
+  };
+  fextl::vector<PendingIndirectSite> PendingIndirectSites;
+  ARMEmitter::ForwardLabel PendingExitLinkLabel;
+  ARMEmitter::ForwardLabel PendingExitArmLabel;
+  ARMEmitter::ForwardLabel PendingExitLinkIndirectLabel;
   // GW2 on Mac (jdrly/gw2-on-mac#391): with GuestAddressLiterals, the guest addresses that InsertGuestRIPMove loads
   // with ldr, one literal per address, placed after the unit's code (JIT.cpp).
   fextl::map<uint64_t, ARMEmitter::ForwardLabel> PendingGuestRIPLiterals;
