@@ -1,0 +1,64 @@
+{
+  "Features": {
+    "Env": {
+      "FEX_COPYPROP": "1"
+    },
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2",
+      "SVE256"
+    ],
+    "DisabledHostFeatures": [
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 69
+  },
+  "Comment": [
+    "jdrly/gw2-on-mac#455: FEX_COPYPROP=1 with SVE256 enabled, exercising the two non-HasSideEffects",
+    "guest-memory loads (OP_VBROADCASTFROMMEM from vbroadcastss ymm and OP_LOADMEMX87SVEOPTPREDICATE",
+    "from fld tword) as full copy-propagation barriers."
+  ],
+  "Instructions": {
+    "vbroadcastss ymm preserves copy store": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "mov rbx, rdi",
+        "vbroadcastss ymm2, dword [rcx]",
+        "mov rbx, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x6, x11",
+        "ld1rw {z18.s}, p7/z, [x7]",
+        "mov x6, x10"
+      ]
+    },
+    "fld tword preserves copy store": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 14,
+      "x86Insts": [
+        "mov rbx, rdi",
+        "fld tword [rcx]",
+        "mov rbx, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x6, x11",
+        "ld1h {z2.h}, p2/z, [x7]",
+        "mov x6, x10",
+        "ldrb w20, [x28, #1051]",
+        "add w20, w20, #0x7 (7)",
+        "and w20, w20, #0x7",
+        "strb w20, [x28, #1051]",
+        "add x21, x28, x20, lsl #4",
+        "str q2, [x21, #1056]",
+        "ldrb w21, [x28, #1202]",
+        "mov w22, #0x1",
+        "lsl w20, w22, w20",
+        "orr w20, w21, w20",
+        "strb w20, [x28, #1202]"
+      ]
+    }
+  }
+}
