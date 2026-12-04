@@ -918,6 +918,15 @@
           "image base of the byte after the call. Only those inline. A file that can't be read or lists nothing turns inlining off.",
           "Unset, every direct call whose callee qualifies inlines."
         ]
+      },
+      "MemCpyTail": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A non-overlapping rep movsb copies the 1 to 31 bytes left after its 32-byte loop with a 16, 8, 4, 2 and 1 byte ladder",
+          "in place of the byte-by-byte loop, in both directions. Copies with |dst - src| < 32 keep the byte loop."
+        ]
       }
     }
   },

@@ -407,6 +407,7 @@ public:
     FEX_CONFIG_OPT(ABIFlags, ABIFLAGS);
     FEX_CONFIG_OPT(InlineCalls, INLINECALLS);
     FEX_CONFIG_OPT(InlineCallSites, INLINECALLSITES);
+    FEX_CONFIG_OPT(MemCpyTail, MEMCPYTAIL);
   } Config;
 
   bool SoftwareRNGEnabled() const {

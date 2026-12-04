@@ -548,14 +548,25 @@ check inlinecall-unreadable mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_
   'FEX_INLINECALLSITES=Z:\nonexistent\inlinecall-sites.txt' FEX_SILENTLOG=0 WINEDEBUG=
 inline_said inlinecall-unreadable "*FEX: InlineCalls: can't read *, nothing inlines*"
 
+# jdrly/gw2-on-mac#393: FEX_MEMCPYTAIL, under which a non-overlapping rep movsb copies the 1 to 31
+# bytes left after its 32-byte loop with a 16/8/4/2/1 ladder in both directions while overlapping
+# copies (|dst - src| < 32) keep the byte-by-byte loop. memcpytail.exe tests every distance in
+# -64..+64 and every count in 0..130 in both directions, disjoint copies across all 16x16
+# alignments, guard bytes, final rdi/rsi/rcx, arithmetic flags and DF, MSVC's ERMS stub shape,
+# rep movsw/d/q and rep stosb. Off under both FEXes, on under mine, and in the rerun sets.
+memcpytail='gw2 test memcpytail: passed'
+memcpytailon=FEX_MEMCPYTAIL=1
+check memcpytail both 60 memcpytail.exe "$memcpytail"
+check memcpytail-on mine 60 memcpytail.exe "$memcpytail" $memcpytailon
+
 # The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again
 # under a set of my switches runs once under each:
 #   dev          each of my on-or-off switches on: both lookups (#161, #162), the return
 #                lookup's (#343), the guest address literals' (#391), the exit's FPCR check
 #                at afp (#392), the branch fold's (#395), the return site's suspend check (#389),
 #                the flags at calls and returns at both (#390), the lookup cache's unmark
-#                before its free (#406), which every thread's end runs, and the exit's doorbell
-#                from the frame (#407).
+#                before its free (#406), which every thread's end runs, the exit's doorbell
+#                from the frame (#407), and the rep movsb tail ladder (#393).
 #                The values of the others that dev-switches.conf sets (128 MB, keep, a fixed L1,
 #                disableavx) have cases of their own above.
 #   engine-like  both lookups at 0, as the engine's FEX finds blocks. A release build of my app
@@ -566,7 +577,7 @@ inline_said inlinecall-unreadable "*FEX: InlineCalls: can't read *, nothing inli
 # FEX_SMCCHECKS=full: FEX's default mode finds a write into code by the page's fault, full
 # checks each block, so each set has both.
 dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout
-  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell)
+  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell $memcpytailon)
 enginelike=($lookupsoff)
 check smoke-default-dev mine 40 fex.exe "$smoke" $dev
 check smoke-smcchecks-full-engine-like mine 160 fex.exe "$smoke" $enginelike FEX_SMCCHECKS=full
@@ -610,6 +621,8 @@ check exitbell-dev mine 90 exitbell.exe "$exitbell" $dev
 check exitbell-engine-like mine 90 exitbell.exe "$exitbell" $enginelike
 check inlinecall-dev mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $dev
 check inlinecall-engine-like mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $enginelike
+check memcpytail-dev mine 60 memcpytail.exe "$memcpytail" $dev
+check memcpytail-engine-like mine 60 memcpytail.exe "$memcpytail" $enginelike
 
 # The inline set (jdrly/gw2-on-mac#408), under mine only: the dev set with FEX_INLINECALLS=64 and no
 # list, so every direct call to a callee that qualifies inlines, in these programs and in the CRT
@@ -625,3 +638,4 @@ check abiflags-inline mine 60 abiflags.exe "$abiflags" $inlineset
 check singlestep-inline mine 60 singlestep.exe 'gw2 test singlestep: passed' $inlineset
 check exitbell-inline mine 90 exitbell.exe "$exitbell" $inlineset
 check inlinecall-inline mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineset
+check memcpytail-inline mine 60 memcpytail.exe "$memcpytail" $inlineset
