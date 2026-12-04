@@ -559,6 +559,17 @@ memcpytailon=FEX_MEMCPYTAIL=1
 check memcpytail both 60 memcpytail.exe "$memcpytail"
 check memcpytail-on mine 60 memcpytail.exe "$memcpytail" $memcpytailon
 
+# jdrly/gw2-on-mac#454: FEX_BITTESTFOLD, under which single-bit test + jz/jnz (8/16/32/64-bit) and
+# constant-bit bt/btc + jc/jnc fold into one tbz or tbnz when flags are dead after the jump.
+# bittestfold.exe (tests/gw2/bittestfold.c) runs those cases, late register overwrites, negative
+# cases and live-flag checks, and faults at the first load of both exits. Off under both FEXes, on,
+# and on with FEX_EXTENDEDDEBUGINFO=1.
+bittestfold='gw2 test bittestfold: passed'
+bittestout=FEX_BITTESTFOLD=1
+check bittestfold both 60 bittestfold.exe "$bittestfold"
+check bittestfold-on mine 60 bittestfold.exe "$bittestfold" $bittestout
+check bittestfold-on-extendeddebuginfo mine 60 bittestfold.exe "$bittestfold" $bittestout FEX_EXTENDEDDEBUGINFO=1
+
 # The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again
 # under a set of my switches runs once under each:
 #   dev          each of my on-or-off switches on: both lookups (#161, #162), the return
@@ -566,7 +577,8 @@ check memcpytail-on mine 60 memcpytail.exe "$memcpytail" $memcpytailon
 #                at afp (#392), the branch fold's (#395), the return site's suspend check (#389),
 #                the flags at calls and returns at both (#390), the lookup cache's unmark
 #                before its free (#406), which every thread's end runs, the exit's doorbell
-#                from the frame (#407), and the rep movsb tail ladder (#393).
+#                from the frame (#407), the rep movsb tail ladder (#393), and the bit-test fold
+#                (#454).
 #                The values of the others that dev-switches.conf sets (128 MB, keep, a fixed L1,
 #                disableavx) have cases of their own above.
 #   engine-like  both lookups at 0, as the engine's FEX finds blocks. A release build of my app
@@ -577,7 +589,7 @@ check memcpytail-on mine 60 memcpytail.exe "$memcpytail" $memcpytailon
 # FEX_SMCCHECKS=full: FEX's default mode finds a write into code by the page's fault, full
 # checks each block, so each set has both.
 dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout
-  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell $memcpytailon)
+  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell $memcpytailon $bittestout)
 enginelike=($lookupsoff)
 check smoke-default-dev mine 40 fex.exe "$smoke" $dev
 check smoke-smcchecks-full-engine-like mine 160 fex.exe "$smoke" $enginelike FEX_SMCCHECKS=full
@@ -623,6 +635,8 @@ check inlinecall-dev mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=
 check inlinecall-engine-like mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $enginelike
 check memcpytail-dev mine 60 memcpytail.exe "$memcpytail" $dev
 check memcpytail-engine-like mine 60 memcpytail.exe "$memcpytail" $enginelike
+check bittestfold-dev mine 60 bittestfold.exe "$bittestfold" $dev
+check bittestfold-engine-like mine 60 bittestfold.exe "$bittestfold" $enginelike
 
 # The inline set (jdrly/gw2-on-mac#408), under mine only: the dev set with FEX_INLINECALLS=64 and no
 # list, so every direct call to a callee that qualifies inlines, in these programs and in the CRT
@@ -639,3 +653,4 @@ check singlestep-inline mine 60 singlestep.exe 'gw2 test singlestep: passed' $in
 check exitbell-inline mine 90 exitbell.exe "$exitbell" $inlineset
 check inlinecall-inline mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineset
 check memcpytail-inline mine 60 memcpytail.exe "$memcpytail" $inlineset
+check bittestfold-inline mine 60 bittestfold.exe "$bittestfold" $inlineset

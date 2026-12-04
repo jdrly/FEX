@@ -638,6 +638,10 @@ int main(int argc, char** argv, char** const envp) {
   if (const char* MemCpyTail = getenv("FEX_MEMCPYTAIL")) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MEMCPYTAIL, MemCpyTail);
   }
+  // and my hot-code harness with this set (jdrly/gw2-on-mac#454): the listings set it in their Env
+  if (const char* BitTestFold = getenv("FEX_BITTESTFOLD")) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_BITTESTFOLD, BitTestFold);
+  }
 
   // Host feature override. Only supports overriding SVE width.
   enum HostFeatures {

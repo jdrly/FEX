@@ -63,6 +63,7 @@ How to read the columns:
 | `exit-doorbell` | 1 | An exit from JIT code into native code reads the suspend doorbell from the frame in `x28`, one load in place of three chained through the CPU area (ADR 0018, jdrly/gw2-on-mac#407, the load from aurora-silicon/fex's pull request 56). The exit is chosen once, at process start, as `exit-fpcr`'s is, and `ExitFunctionEC` and `check_target_ec` keep their bytes. It came after the head this table was written against | `FEX_EXITDOORBELLFROMFRAME` (off) | not in 0.2.1 | None yet. Its dev list row is `=1` | 0.43% of the game thread's samples sit on the exit's instructions after the FPCR test in #175's session, at 36,800 exits a frame at #398's busy spot. The ceiling is about 0.3 M cycles a frame. The exit microbenchmark's ns a call are in the pull request. No number from play | **decide.** Never a default. The open case is #398's counters in a session on and off |
 | `inline-calls` | 1 | A direct call to a closed callee of at most `FEX_INLINECALLS` instructions, at a call site `FEX_INLINECALLSITES` lists (any without a list), compiles into the caller's unit: the call pushes and jumps, the callee's `ret` compares and jumps back, with no call-return stack entry, `bl`, `ret` or entry poll. The header of a loop that contains an inlined call polls instead, a call-return stack miss puts the popped entry back, and guest offsets in the IR are signed (ADR 0019, jdrly/gw2-on-mac#408). It came after the head this table was written against | `FEX_INLINECALLS` (0, off), `FEX_INLINECALLSITES` (unset) | not in 0.2.1 | None yet. Its dev list rows are `FEX_INLINECALLS=256` and `FEX_INLINECALLSITES` at the game build's list | On the 3,109 units of #175's busy span with #175's 1,232 hot call sites, 931 edges inline for 11.8% more host code at 256, 699 for 4.9% at 64 (the issue asked for 954 and 11%; Jan accepted these on 2026-11-30). The call protocol held 4.8% of the game thread's samples where the callee is closed, and the inlined edges' lines 4.78% in the prototype (the advisor report of 2026-11-30, item 1). No number from play | **decide.** Never a default. The open case is cycles a frame and fps on and off with the list |
 | `memcpy-tail` | 1 | A non-overlapping `rep movsb` (`|dst - src| >= 32`) copies the 1 to 31 bytes left after its 32-byte loop with a 16/8/4/2/1 `tbz` ladder in both directions instead of falling through to the byte-by-byte loop. Overlapping copies (`|dst - src| < 32`) keep the byte loop (ADR 0020, jdrly/gw2-on-mac#393). It came after the head this table was written against | `FEX_MEMCPYTAIL` (off) | not in 0.2.1 | None yet. Its dev list row is `=1` | In #175's busy span `rep movsb` held 1.0% of the game thread's samples (1,124), 232 of them on the byte tail loop, and `0x1418eb290` is the one hot unit that emits it (89 to 121 body instructions, 108 to 140 full unit). On my M5 Max the 16/8/4/2/1 ladder measured 3.7x to 6.15x faster than the byte loop. No number from play | **decide.** Never a default. The open case is `memcpy`'s rows in a sampler session |
+| `bittest-fold` | 1 | Single-bit `test` with `jz` or `jnz` (8, 16, 32 and 64-bit) and constant-bit `bt` or `btc` with `jc` or `jnc` fold into one `tbz` or `tbnz` when NZCV is dead on both exits (ADR 0021, jdrly/gw2-on-mac#454). It came after the head this table was written against | `FEX_BITTESTFOLD` (off) | not in 0.2.1 | None yet. Its dev list row is for me to file | On the 3,109 units of #175's busy span with `#408` inlining on, 1,015,586 host instructions become 1,013,056 (-2,530, -0.25%), and without inlining 908,145 become 905,877 (-2,268, -0.25%), with zero `IRValidation` errors. No number from play | **decide.** Never a default. The open case is fps on and off |
 | `kept-0.3.1-history` | 31 | athei's 10 commits of the 0.3.1 base and my 21 on them, reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 30 |
 | `engine-move-merges` | 2 | `4af914c59`, with `597e7ccbedd`'s tree, and `35f3f2d0c` (#21), with `8a969bc74`'s | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
 
@@ -77,7 +78,7 @@ Numbers like #25 are this fork's pull requests. The triage is my workspace's
   builds and for `set fex mine`. `block-lookups` is the one topic with a result from play.
 - **Open:** `code-buffer`, `tso-syscalls`, `avx-hide`, `return-lookup`, `guest-address-literal`,
   `exit-fpcr`, `branch-fold`, `return-site-suspend`, `abi-flags`, `lookup-cache-unmark`,
-  `exit-doorbell`, `inline-calls` and `memcpy-tail`. None has a number from play.
+  `exit-doorbell`, `inline-calls`, `memcpy-tail` and `bittest-fold`. None has a number from play.
 
 ### Dropped
 
@@ -270,6 +271,7 @@ lookup-cache-unmark
 exit-doorbell
 inline-calls
 memcpy-tail
+bittest-fold
 engine-pins
 ```
 
@@ -302,6 +304,7 @@ lookup-cache-unmark Lookup cache: A thread's lookup cache leaves the emulated ov
 exit-doorbell Exits: An exit into native code reads the suspend doorbell from the frame, behind a switch
 inline-calls Calls: Hot direct calls compile into their caller's unit, behind a switch
 memcpy-tail MemCpy: A non-overlapping rep movsb finishes without a byte loop, behind a switch
+bittest-fold Branches: Single-bit tests and CF branches fold into tbz and tbnz, behind a switch
 upstream-shufps SHUFPS: Upstream's one-source SHUFPS takes PSHUFD's path (FEX-Emu 604f018 and b5a4954)
 engine-pins Engine pins: The check against Mach9 0.4.0's engine, my disk cache version and the regenerated listings
 ```

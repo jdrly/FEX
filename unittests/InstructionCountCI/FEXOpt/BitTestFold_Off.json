@@ -1,0 +1,405 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "AFP",
+      "MOPS"
+    ],
+    "BinaryCacheVersion": 68
+  },
+  "Comment": [
+    "jdrly/gw2-on-mac#454: the code of BitTestFold.json without FEX_BITTESTFOLD. None of the single-bit tests or bt",
+    "branches fold into tbz or tbnz."
+  ],
+  "Instructions": {
+    "test al, 0x01; jz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "test al, 0x01",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "and w20, w4, #0x1",
+        "cmp w20, #0x0 (0)",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test al, 0x80; jnz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test al, 0x80",
+        "jnz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst w4, #0x80",
+        "b.ne #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ax, 0x4000; jz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "test ax, 0x4000",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "and w20, w4, #0x4000",
+        "cmp w20, #0x0 (0)",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ax, 0x8000; jnz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test ax, 0x8000",
+        "jnz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst w4, #0x8000",
+        "b.ne #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ecx, 0x10; jz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test ecx, 0x10",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst w7, #0x10",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ecx, 0x80000000; jnz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test ecx, 0x80000000",
+        "jnz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst w7, #0x80000000",
+        "b.ne #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test rcx, 0x40000000; jz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test rcx, 0x40000000",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst x7, #0x40000000",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ah, 0x80; jz": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "test ah, 0x80",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "lsr w20, w4, #8",
+        "tst w20, #0x80",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "bt ecx, 5; jc": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "bt ecx, 5",
+        "jc .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "rmif x7, #4, #nzCv",
+        "cfinv",
+        "b.lo #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "bt rcx, 45; jnc": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "bt rcx, 45",
+        "jnc .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "rmif x7, #44, #nzCv",
+        "cfinv",
+        "b.hs #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "btc rcx, 33; jc": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "btc rcx, 33",
+        "jc .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "eor x7, x7, #0x200000000",
+        "rmif x7, #32, #nzCv",
+        "b.lo #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ecx, 0x03; jz (non-pow2)": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test ecx, 0x03",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst w7, #0x3",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test rcx, 0x80000000; jz (sign-ext)": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test rcx, 0x80000000",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst x7, #0xffffffff80000000",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ecx, 0x10; jz (live SF)": {
+      "x86InstructionCount": 10,
+      "ExpectedInstructionCount": 8,
+      "x86Insts": [
+        "test ecx, 0x10",
+        "jz .taken",
+        "sets al",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst w7, #0x10",
+        "b.eq #+0x50",
+        "cset x20, mi",
+        "bfxil x4, x20, #0, #8",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test ecx, 0x10; jz (live PF)": {
+      "x86InstructionCount": 10,
+      "ExpectedInstructionCount": 11,
+      "x86Insts": [
+        "test ecx, 0x10",
+        "jz .taken",
+        "setp al",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "ands w26, w7, #0x10",
+        "b.eq #+0x5c",
+        "eor w0, w26, w26, lsr #4",
+        "eor w0, w0, w0, lsr #2",
+        "eon w20, w0, w0, lsr #1",
+        "and w20, w20, #0x1",
+        "bfxil x4, x20, #0, #8",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cmp ecx, 0; jz (stays unfolded)": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "cmp ecx, 0",
+        "jz .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w7, #0x0 (0)",
+        "b.eq #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    }
+  }
+}
