@@ -4729,7 +4729,7 @@ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::
       if ((Target.Entry < Entry) != Below) {
         continue;
       }
-      auto CodeNode = CreateCodeNode(Target.IsEntryPoint, static_cast<int32_t>(Target.Entry - Entry), Target.SuspendCheck);
+      auto CodeNode = CreateCodeNode(Target.IsEntryPoint, static_cast<int32_t>(Target.Entry - Entry), Target.SuspendCheck, true);
 
       JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
 

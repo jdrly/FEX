@@ -46,6 +46,16 @@ struct SignalDelegatorConfig {
   uint64_t ThreadStopHandlerAddressSpillSRA;
   uint64_t ThreadStopHandlerAddress {};
 
+  // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): the dispatcher's doorbell check windows before branching into JIT
+  // code, and the trap instruction they branch to when the doorbell is set. Zero when inactive.
+  uint64_t DispatcherJumpCheckBegin {};
+  uint64_t DispatcherJumpCheckEnd {};
+  uint64_t DispatcherRetCheckBegin {};
+  uint64_t DispatcherRetCheckEnd {};
+  uint64_t DispatcherJumpTrap {};
+  uint64_t ExitFunctionArmer {};
+  uint64_t ExitFunctionLinkerIndirect {};
+
   // SRA information.
   uint16_t SRAGPRCount;
   uint16_t SRAFPRCount;

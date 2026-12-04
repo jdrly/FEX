@@ -964,6 +964,15 @@
           "An indirect call or non-indexed memory indirect jump arms once on its first x86 target into a guarded direct call or jump.",
           "The guard compares the target against the link record's guest address and falls back to the out-of-line L1 lookup on a miss."
         ]
+      },
+      "SuspendWithoutPoll": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Windows ARM64EC on Wine: omit the suspend doorbell poll from every JIT block entry and backward jump.",
+          "FEXUnixLib catches SIGUSR1 and steps a thread interrupted mid-block out of line to the next safe guest boundary."
+        ]
       }
     }
   },

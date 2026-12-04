@@ -33,6 +33,7 @@ $end_info$
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
 #include "Windows/Common/HardwareTSO.h"
+#include "Windows/Common/SuspendRelocator.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -85,6 +86,7 @@ extern void* ExitFunctionECCountedSkipFPCRFrameDoorbell;
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
+extern void* SuspendRedirectStub;
 extern uint64_t SyscallTable[];
 extern uint64_t SyscallTableEnd[];
 
@@ -165,6 +167,12 @@ struct FrontendThreadData {
   bool InUntrackedRead {};
   uint64_t UntrackedReadAddress {};
   uint64_t UntrackedReadSize {};
+  // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): per-thread SIGUSR1 handoff state (refcounted in FEXUnixLib)
+  // and private XOL scratch buffer.
+  FEXUnixLib_SuspendThreadState* SuspendState {};
+  uint8_t* SuspendScratchBuf {};
+  FEX::Windows::SuspendRelocator::RelocateResult SuspendScratch {};
+  uint32_t SuspendXOLSteps {};
 };
 
 namespace {
@@ -188,6 +196,35 @@ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 std::atomic<DWORD> TerminatingThread {};
 // Threads that ProcessTerm suspended, resumed again if the termination fails. Only the terminating thread uses it.
 fextl::vector<HANDLE> TerminationSuspendedThreads;
+
+// FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): process-wide JIT code buffer ranges and dispatcher check windows read
+// lock-free by FEXUnixLib's SIGUSR1 handler.
+FEXUnixLib_SuspendProcessConfig SuspendProcessConfig {};
+std::mutex SuspendCodeRangeMutex;
+
+void OnSuspendCodeBufferAlloc(uint64_t Begin, uint64_t End) {
+  std::scoped_lock Lock(SuspendCodeRangeMutex);
+  for (uint32_t i = 0; i < FEXUnixLib_SuspendProcessConfig::MaxCodeRanges; ++i) {
+    if (__atomic_load_n(&SuspendProcessConfig.CodeRanges[i].Begin, __ATOMIC_RELAXED) == 0) {
+      __atomic_store_n(&SuspendProcessConfig.CodeRanges[i].End, End, __ATOMIC_RELEASE);
+      __atomic_store_n(&SuspendProcessConfig.CodeRanges[i].Begin, Begin, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+  ERROR_AND_DIE_FMT("FEX: SuspendWithoutPoll code buffer range table full ({:x}-{:x})", Begin, End);
+}
+
+void OnSuspendCodeBufferFree(uint64_t Begin, uint64_t End) {
+  std::scoped_lock Lock(SuspendCodeRangeMutex);
+  for (uint32_t i = 0; i < FEXUnixLib_SuspendProcessConfig::MaxCodeRanges; ++i) {
+    if (__atomic_load_n(&SuspendProcessConfig.CodeRanges[i].Begin, __ATOMIC_RELAXED) == Begin &&
+        __atomic_load_n(&SuspendProcessConfig.CodeRanges[i].End, __ATOMIC_RELAXED) == End) {
+      __atomic_store_n(&SuspendProcessConfig.CodeRanges[i].Begin, uint64_t {0}, __ATOMIC_RELEASE);
+      __atomic_store_n(&SuspendProcessConfig.CodeRanges[i].End, uint64_t {0}, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+}
 
 std::pair<NTSTATUS, ThreadCPUArea> GetThreadCPUArea(HANDLE Thread) {
   THREAD_BASIC_INFORMATION Info;
@@ -519,10 +556,22 @@ void InstallHardwareTSOHooks(HMODULE NtDll) {
   }
 }
 
+bool IsSuspendScratchAddress(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+  if (!Thread || !Thread->FrontendPtr) {
+    return false;
+  }
+  const auto* Data = GetFrontendThreadData(Thread);
+  if (!Data->SuspendScratchBuf) {
+    return false;
+  }
+  const auto Base = reinterpret_cast<uint64_t>(Data->SuspendScratchBuf);
+  return Address >= Base && Address < Base + FEX::Windows::SuspendRelocator::kScratchBufferSize;
+}
+
 // Called before resuming a context with NtContinueNative, which bypasses the JIT entry points.
 void EnsureHardwareTSOForContinue(const ThreadCPUArea CPUArea, uint64_t Pc) {
   auto* Thread = CPUArea.ThreadState();
-  if (Thread && (IsDispatcherAddress(Pc) || CTX->IsAddressInCodeBuffer(Thread, Pc))) {
+  if (Thread && (IsDispatcherAddress(Pc) || CTX->IsAddressInCodeBuffer(Thread, Pc) || IsSuspendScratchAddress(Thread, Pc))) {
     FEX::Windows::HardwareTSO::EnsureOn(Thread->CurrentFrame);
   }
 }
@@ -1075,7 +1124,27 @@ NTSTATUS ProcessInit() {
 
   CTX->SetSignalDelegator(SignalDelegator.get());
   CTX->SetSyscallHandler(SyscallHandler.get());
+
+  FEX_CONFIG_OPT(SuspendWithoutPoll, SUSPENDWITHOUTPOLL);
+  if (SuspendWithoutPoll()) {
+    if (FEX::Windows::UnixLib::InstallSuspendHandler(&SuspendProcessConfig)) {
+      __atomic_store_n(&SuspendProcessConfig.SuspendRedirectStub, reinterpret_cast<uint64_t>(&SuspendRedirectStub), __ATOMIC_RELEASE);
+      CTX->SetCodeBufferRangeCallback(&OnSuspendCodeBufferAlloc, &OnSuspendCodeBufferFree);
+      CTX->SetSuspendWithoutPollActive(true);
+    } else {
+      LogMan::Msg::EFmt("FEX: SuspendWithoutPoll requested, but FEXUnixLib SIGUSR1 handler is unavailable; keeping doorbell polls");
+    }
+  }
+
   CTX->InitCore();
+  if (CTX->IsSuspendWithoutPollActive()) {
+    const auto& Config = SignalDelegator->GetConfig();
+    __atomic_store_n(&SuspendProcessConfig.DispatcherJumpCheckBegin, Config.DispatcherJumpCheckBegin, __ATOMIC_RELEASE);
+    __atomic_store_n(&SuspendProcessConfig.DispatcherJumpCheckEnd, Config.DispatcherJumpCheckEnd, __ATOMIC_RELEASE);
+    __atomic_store_n(&SuspendProcessConfig.DispatcherRetCheckBegin, Config.DispatcherRetCheckBegin, __ATOMIC_RELEASE);
+    __atomic_store_n(&SuspendProcessConfig.DispatcherRetCheckEnd, Config.DispatcherRetCheckEnd, __ATOMIC_RELEASE);
+    LogMan::Msg::IFmt("FEX: Suspending without JIT doorbell polls");
+  }
   Exception::HandlerConfig.emplace();
   InvalidationTracker.emplace(*CTX, Threads, WineFixesMemoryInfo);
   ImageTracker.emplace(*CTX, false);
@@ -1217,6 +1286,261 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
   GetCPUArea().Area->InSyscallCallback = Prev;
 }
 
+// FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): finish suspending a thread once it has reached a safe guest
+// basic-block boundary (or unit entry/exit). At a safe boundary all x87 state is already flushed to CPUState, so
+// ReconstructX87State must not replay a stale map from an earlier block.
+static bool CompleteSafePointSuspend(const ThreadCPUArea CPUArea, FEXCore::Core::InternalThreadState* Thread,
+                                     ARM64_NT_CONTEXT& NativeContext, uint64_t TargetHostPC, bool UseExplicitGuestRIP,
+                                     uint64_t ExplicitGuestRIP) {
+  auto* Data = GetFrontendThreadData(Thread);
+  if (Data->SuspendState) {
+    __atomic_store_n(&Data->SuspendState->ScratchCheckBegin, uint64_t {0}, __ATOMIC_RELEASE);
+    __atomic_store_n(&Data->SuspendState->ScratchCheckEnd, uint64_t {0}, __ATOMIC_RELEASE);
+  }
+  Data->SuspendScratch = {};
+  Data->SuspendXOLSteps = 0;
+
+  const auto& Config = SignalDelegator->GetConfig();
+  auto& State = Thread->CurrentFrame->State;
+  State.rip = UseExplicitGuestRIP ? ExplicitGuestRIP : CTX->RestoreRIPFromHostPC(Thread, TargetHostPC);
+
+  for (size_t i = 0; i < Config.SRAGPRCount; i++) {
+    State.gregs[i] = NativeContext.X[Config.SRAGPRMapping[i]];
+  }
+  for (size_t i = 0; i < Config.SRAFPRCount; i++) {
+    memcpy(State.xmm.sse.data[i], &NativeContext.V[Config.SRAFPRMapping[i]], sizeof(__uint128_t));
+  }
+  const uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, NativeContext.X, NativeContext.Cpsr);
+  CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+
+  NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext.Fpcr, NativeContext.Fpsr);
+  LogMan::Msg::DFmt("Suspending (no-poll): RIP: {:X} SP: {:X}", NativeContext.Pc, NativeContext.Sp);
+  CPUArea.Area->InSimulation = 0;
+  *CPUArea.Area->SuspendDoorbell = 0;
+  return true;
+}
+
+// Relocates the enclosing non-safe-point chunk around TargetPC into this thread's private MAP_JIT scratch buffer and
+// sets NativeContext.Pc to its entry. Returns true when NativeContext is ready to continue (either suspended or into
+// the scratch buffer).
+static bool StartSuspendXOL(const ThreadCPUArea CPUArea, FEXCore::Core::InternalThreadState* Thread, ARM64_NT_CONTEXT& NativeContext,
+                            uint64_t TargetPC, FEX::Windows::SuspendRelocator::Mode RelocMode) {
+  using namespace FEX::Windows::SuspendRelocator;
+  auto* Data = GetFrontendThreadData(Thread);
+
+  auto ClearScratchState = [&]() {
+    if (Data->SuspendState) {
+      __atomic_store_n(&Data->SuspendState->ScratchCheckBegin, uint64_t {0}, __ATOMIC_RELEASE);
+      __atomic_store_n(&Data->SuspendState->ScratchCheckEnd, uint64_t {0}, __ATOMIC_RELEASE);
+    }
+    Data->SuspendScratch = {};
+    Data->SuspendXOLSteps = 0;
+  };
+  auto FallbackToTarget = [&]() {
+    ClearScratchState();
+    NativeContext.Pc = TargetPC;
+    if (RelocMode == Mode::Suspend) {
+      Exception::ReconstructThreadState(Thread, NativeContext);
+      NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext.Fpcr, NativeContext.Fpsr);
+      CPUArea.Area->InSimulation = 0;
+      *CPUArea.Area->SuspendDoorbell = 0;
+    }
+    return true;
+  };
+
+  FEXCore::Context::Context::SuspendBlockInfo BlockInfo;
+  if (!CTX->LookupSuspendBlockInfo(Thread, TargetPC, BlockInfo)) {
+    return FallbackToTarget();
+  }
+
+  if (RelocMode == Mode::Suspend && BlockInfo.IsAtSafePoint) {
+    return CompleteSafePointSuspend(CPUArea, Thread, NativeContext, TargetPC, false, 0);
+  }
+
+  // Determine the executable region enclosing TargetPC without crossing into literal data.
+  uint64_t RegionBegin = BlockInfo.CodeBegin;
+  uint64_t RegionEnd = BlockInfo.SubblocksEnd;
+  if (TargetPC >= BlockInfo.JumpThunksBegin && TargetPC < BlockInfo.CodeOnlyEnd) {
+    // Out-of-line stubs with interleaved literal data: PendingIndirectSites (LookupLabel, ArmLabel + dc32,
+    // ThunkLabel + 24B ExitFunctionLinkData) and PendingJumpThunks (4 insns + 24B ExitFunctionLinkData).
+    // Execution only moves forward inside a stub; stop at the stub's terminating branch so RelocateWindow never
+    // reads trailing literal words.
+    RegionBegin = TargetPC;
+    RegionEnd = TargetPC;
+    const uint64_t Limit = std::min<uint64_t>(TargetPC + 80ULL, BlockInfo.CodeOnlyEnd);
+    while (RegionEnd < Limit) {
+      const uint32_t Insn = *reinterpret_cast<const uint32_t*>(RegionEnd);
+      RegionEnd += 4;
+      if (detail::IsBLR(Insn)) {
+        break;
+      }
+      if (detail::IsBR(Insn)) {
+        const uint8_t Rn = static_cast<uint8_t>((Insn >> 5) & 0x1FU);
+        // LookupLabel ends at `br TMP2` (x11); ThunkLabel / PendingJumpThunk only stop at `br TMP1` (x10) when
+        // started directly on it (an earlier `b l_DoLink` branches past `br TMP1` to `l_DoLink..blr TMP1`).
+        if (Rn != 10 || RegionEnd == TargetPC + 4) {
+          break;
+        }
+      }
+      if (RegionEnd == TargetPC + 4 && detail::IsB(Insn)) {
+        break;
+      }
+    }
+  } else if (TargetPC >= BlockInfo.SubblocksEnd && TargetPC < BlockInfo.JumpThunksBegin) {
+    RegionBegin = BlockInfo.SubblocksEnd;
+    RegionEnd = BlockInfo.JumpThunksBegin;
+  }
+
+  if (!Data->SuspendScratchBuf) {
+    Data->SuspendScratchBuf = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocJIT(kScratchBufferSize));
+    if (!Data->SuspendScratchBuf) {
+      LogMan::Msg::EFmt("FEX: Failed to allocate per-thread suspend scratch buffer");
+      return FallbackToTarget();
+    }
+  }
+
+  uint64_t WinBegin {};
+  uint64_t WinEnd {};
+  if (!ComputeWindow(TargetPC, RegionBegin, RegionEnd, BlockInfo.SafePoints, WinBegin, WinEnd)) {
+    return FallbackToTarget();
+  }
+
+  bool Relocated = false;
+  {
+    FEXCore::Allocator::ScopedJITWrite JITWrite;
+    Relocated = RelocateWindow(TargetPC, WinBegin, WinEnd, BlockInfo.SafePoints, Data->SuspendScratchBuf, kScratchBufferSize, RelocMode,
+                               static_cast<uint32_t>(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell)), Data->SuspendScratch);
+  }
+  if (!Relocated) {
+    return FallbackToTarget();
+  }
+
+  __builtin___clear_cache(reinterpret_cast<char*>(Data->SuspendScratchBuf),
+                          reinterpret_cast<char*>(Data->SuspendScratchBuf + Data->SuspendScratch.TotalBytesWritten));
+  if (Data->SuspendState) {
+    __atomic_store_n(&Data->SuspendState->ScratchCheckEnd, Data->SuspendScratch.CheckWindowEnd, __ATOMIC_RELEASE);
+    __atomic_store_n(&Data->SuspendState->ScratchCheckBegin, Data->SuspendScratch.CheckWindowBegin, __ATOMIC_RELEASE);
+  }
+  NativeContext.Pc = Data->SuspendScratch.ScratchEntryPC;
+  return true;
+}
+
+// Suspends immediately if TargetPC is a recorded safe point, otherwise advances out-of-line to the next safe point.
+// This also follows 1-instruction `l_CallReturn` branch shims (e.g. reduced-precision x87 call return targets) so a
+// predicted return never packs guest state with the caller's call RIP.
+static bool SuspendAtOrAdvanceToSafePoint(const ThreadCPUArea CPUArea, FEXCore::Core::InternalThreadState* Thread,
+                                          ARM64_NT_CONTEXT& NativeContext, uint64_t TargetPC) {
+  using namespace FEX::Windows::SuspendRelocator;
+  auto* Data = GetFrontendThreadData(Thread);
+  FEXCore::Context::Context::SuspendBlockInfo TargetInfo;
+  if (CTX->LookupSuspendBlockInfo(Thread, TargetPC, TargetInfo) && !TargetInfo.IsAtSafePoint) {
+    if (++Data->SuspendXOLSteps <= 64) {
+      const bool Rung = CPUArea.Area->SuspendDoorbell && __atomic_load_n(CPUArea.Area->SuspendDoorbell, __ATOMIC_RELAXED) != 0;
+      return StartSuspendXOL(CPUArea, Thread, NativeContext, TargetPC, Rung ? Mode::Suspend : Mode::ContinueCheck);
+    }
+    LogMan::Msg::EFmt("FEX: SuspendWithoutPoll XOL step limit reached at {:X}", TargetPC);
+  }
+  return CompleteSafePointSuspend(CPUArea, Thread, NativeContext, TargetPC, false, 0);
+}
+
+static bool HandleSuspendXOLTrap(const ThreadCPUArea CPUArea, FEXCore::Core::InternalThreadState* Thread, ARM64_NT_CONTEXT& NativeContext,
+                                 const FEX::Windows::SuspendRelocator::TrapEntry& Trap) {
+  using namespace FEX::Windows::SuspendRelocator;
+  auto* Data = GetFrontendThreadData(Thread);
+  const auto ClearScratchCheck = [&]() {
+    if (Data->SuspendState) {
+      __atomic_store_n(&Data->SuspendState->ScratchCheckBegin, uint64_t {0}, __ATOMIC_RELEASE);
+      __atomic_store_n(&Data->SuspendState->ScratchCheckEnd, uint64_t {0}, __ATOMIC_RELEASE);
+    }
+  };
+
+  switch (Trap.Kind) {
+  case TrapKind::ContinueTarget:
+    // SharedContinueTrap in ContinueCheckMode: X10 holds the TargetHostPC.
+    ClearScratchCheck();
+    return SuspendAtOrAdvanceToSafePoint(CPUArea, Thread, NativeContext, NativeContext.X10);
+
+  case TrapKind::DirectBranch:
+  case TrapKind::DirectCall:
+    ClearScratchCheck();
+    return SuspendAtOrAdvanceToSafePoint(CPUArea, Thread, NativeContext, Trap.TargetHostPC);
+
+  case TrapKind::IndirectBranch:
+  case TrapKind::IndirectCall:
+  case TrapKind::IndirectRet: {
+    const uint64_t TargetPC =
+      (Trap.Reg < 29) ? NativeContext.X[Trap.Reg] : (Trap.Reg == 29 ? NativeContext.Fp : (Trap.Reg == 30 ? NativeContext.Lr : 0));
+
+    if (CTX->IsAddressInCodeBuffer(Thread, TargetPC)) {
+      // L1 hit or call-ret stack hit: verify TargetPC is a real safe point (following any l_CallReturn branch shim).
+      ClearScratchCheck();
+      return SuspendAtOrAdvanceToSafePoint(CPUArea, Thread, NativeContext, TargetPC);
+    }
+    if (TargetPC == Thread->CurrentFrame->Pointers.ExitFunctionEC) {
+      // Native ARM64EC exit: ExitFunctionEC checks SuspendDoorbell and traps at ExitFunctionSuspendPoint.
+      ClearScratchCheck();
+      Data->SuspendScratch = {};
+      Data->SuspendXOLSteps = 0;
+      NativeContext.Pc = TargetPC;
+      return true;
+    }
+    if (Trap.Kind == TrapKind::IndirectCall) {
+      // Only non-returning dispatcher entries (DispatcherLoopTop for indirect calls / CheckTF, and
+      // ExitFunctionLinker / ExitFunctionArmer / ExitFunctionLinkerIndirect which read trailing metadata at LR)
+      // leave scratch with OrigPC + 4. Every other indirect call target (returning dispatcher ABI thunks such as
+      // F64*/SoftFloat and C++ runtime helpers such as CPUID/XGetBV/RDRAND) returns via `ret`, so keep scratch
+      // intact and return to Trap.ScratchNextPC.
+      const auto& Ptrs = Thread->CurrentFrame->Pointers;
+      const auto& SigConfig = SignalDelegator->GetConfig();
+      if (TargetPC == Ptrs.DispatcherLoopTop || TargetPC == Ptrs.ExitFunctionLinker ||
+          (SigConfig.ExitFunctionArmer && TargetPC == SigConfig.ExitFunctionArmer) ||
+          (SigConfig.ExitFunctionLinkerIndirect && TargetPC == SigConfig.ExitFunctionLinkerIndirect)) {
+        ClearScratchCheck();
+        NativeContext.Lr = Trap.OrigPC + 4;
+        Data->SuspendScratch = {};
+        Data->SuspendXOLSteps = 0;
+        NativeContext.Pc = TargetPC;
+        return true;
+      }
+      NativeContext.Lr = Trap.ScratchNextPC;
+      NativeContext.Pc = TargetPC;
+      return true;
+    }
+    if (IsDispatcherAddress(TargetPC)) {
+      // Non-returning dispatcher target via `br`/`ret` (DispatcherLoopTop, syscall dispatcher, synchronous fault).
+      ClearScratchCheck();
+      Data->SuspendScratch = {};
+      Data->SuspendXOLSteps = 0;
+      NativeContext.Pc = TargetPC;
+      return true;
+    }
+    // e.g. CallbackReturn (`ret`)
+    ClearScratchCheck();
+    Data->SuspendScratch = {};
+    Data->SuspendXOLSteps = 0;
+    NativeContext.Pc = TargetPC;
+    return true;
+  }
+  }
+  return false;
+}
+
+// Before resuming JIT code via NtContinueNative after a transparent fault, close the signal race window inside
+// NtContinueNative by either suspending immediately (if the doorbell is already rung) or running the rest of the
+// current basic block in ContinueCheckMode.
+static void PrepareContinueToJIT(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& NativeContext) {
+  auto* Thread = CPUArea.ThreadState();
+  if (!CTX || !CTX->IsSuspendWithoutPollActive() || !Thread || !CPUArea.Area->InSimulation ||
+      !CTX->IsAddressInCodeBuffer(Thread, NativeContext.Pc)) {
+    return;
+  }
+  ScopedCallbackDisable guard;
+  const bool Rung = CPUArea.Area->SuspendDoorbell && __atomic_load_n(CPUArea.Area->SuspendDoorbell, __ATOMIC_RELAXED) != 0;
+  GetFrontendThreadData(Thread)->SuspendXOLSteps = 0;
+  StartSuspendXOL(CPUArea, Thread, NativeContext, NativeContext.Pc,
+                  Rung ? FEX::Windows::SuspendRelocator::Mode::Suspend : FEX::Windows::SuspendRelocator::Mode::ContinueCheck);
+}
+
 // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
 bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
   auto Thread = CPUArea.ThreadState();
@@ -1230,6 +1554,76 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     NativeContext->Pc = reinterpret_cast<uintptr_t>(&ExitFunctionSuspendResumePoint); // Jump to the suspend resume point.
     *CPUArea.Area->SuspendDoorbell = 0;
     return true;
+  }
+
+  if (CTX->IsSuspendWithoutPollActive()) {
+    // 1. SIGUSR1 redirected an interrupted JIT PC to SuspendRedirectStub (`brk #0xCAF0`).
+    if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION &&
+        NativeContext->Pc == reinterpret_cast<uint64_t>(&SuspendRedirectStub)) {
+      auto* Data = GetFrontendThreadData(Thread);
+      const uint64_t OrigPC = Data->SuspendState ? __atomic_exchange_n(&Data->SuspendState->InterruptedPC, uint64_t {0}, __ATOMIC_ACQ_REL) : 0;
+      if (OrigPC) {
+        NativeContext->Pc = OrigPC;
+        Data->SuspendXOLSteps = 0;
+        if (CPUArea.Area->SuspendDoorbell && __atomic_load_n(CPUArea.Area->SuspendDoorbell, __ATOMIC_RELAXED) != 0 &&
+            CTX->IsAddressInCodeBuffer(Thread, OrigPC)) {
+          return StartSuspendXOL(CPUArea, Thread, *NativeContext, OrigPC, FEX::Windows::SuspendRelocator::Mode::Suspend);
+        }
+        return true;
+      }
+    }
+
+    // 2. Dispatcher jump-to-JIT doorbell check trapped (`brk #0xCAF2`): X10 holds target JIT PC (or
+    // DispatcherLoopTop when ExitFunctionLink / ExitFunctionLinkIndirect fell back for an ARM64EC or unlinked target).
+    const auto& SigConfig = SignalDelegator->GetConfig();
+    if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && SigConfig.DispatcherJumpTrap &&
+        NativeContext->Pc == SigConfig.DispatcherJumpTrap) {
+      if (NativeContext->X10 == Thread->CurrentFrame->Pointers.DispatcherLoopTop) {
+        NativeContext->Pc = NativeContext->X10;
+        return true;
+      }
+      GetFrontendThreadData(Thread)->SuspendXOLSteps = 0;
+      return SuspendAtOrAdvanceToSafePoint(CPUArea, Thread, *NativeContext, NativeContext->X10);
+    }
+
+    // 3. Exception or XOL trap inside this thread's private suspend scratch buffer.
+    if (IsSuspendScratchAddress(Thread, NativeContext->Pc)) {
+      auto* Data = GetFrontendThreadData(Thread);
+      if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
+        const uint32_t Word = *reinterpret_cast<uint32_t*>(NativeContext->Pc);
+        if (Word == FEX::Windows::SuspendRelocator::kXOLTrapInsn) {
+          if (const auto* Trap = Data->SuspendScratch.FindTrap(NativeContext->Pc)) {
+            return HandleSuspendXOLTrap(CPUArea, Thread, *NativeContext, *Trap);
+          }
+        }
+        if (Word == FEX::Windows::SuspendRelocator::kHelperRetTrapInsn) {
+          // Already executing in scratch; skip the post-helper doorbell check and finish the block.
+          NativeContext->Pc += 4;
+          return true;
+        }
+      }
+
+      // A genuine fault (SIGSEGV, SIGBUS, SMC, CallRetStack, guest brk/hlt) occurred while executing a relocated
+      // instruction in scratch: translate PC back to its original JIT PC and fall through to normal fault handling.
+      const uint64_t OrigPC = Data->SuspendScratch.LookupOrigPC(NativeContext->Pc);
+      if (Data->SuspendState) {
+        __atomic_store_n(&Data->SuspendState->ScratchCheckBegin, uint64_t {0}, __ATOMIC_RELEASE);
+        __atomic_store_n(&Data->SuspendState->ScratchCheckEnd, uint64_t {0}, __ATOMIC_RELEASE);
+      }
+      Data->SuspendScratch = {};
+      if (OrigPC) {
+        NativeContext->Pc = OrigPC;
+      }
+    }
+
+    // 4. Post-helper return doorbell check trapped (`brk #0xCAF3`) inside a JIT CodeBuffer: SIGUSR1 rang the
+    // doorbell while inside a returning C++ helper or dispatcher ABI thunk. Advance past the brk and finish the block.
+    if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) &&
+        *reinterpret_cast<uint32_t*>(NativeContext->Pc) == FEX::Windows::SuspendRelocator::kHelperRetTrapInsn) {
+      NativeContext->Pc += 4;
+      GetFrontendThreadData(Thread)->SuspendXOLSteps = 0;
+      return StartSuspendXOL(CPUArea, Thread, *NativeContext, NativeContext->Pc, FEX::Windows::SuspendRelocator::Mode::Suspend);
+    }
   }
 
   if (FEX::Windows::IsDataAccessViolation(*Exception)) {
@@ -1318,7 +1712,9 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
         Cont = OvercommitTracker->HandleAccessViolation(FaultAddress);
       }
       if (Cont) {
-        EnsureHardwareTSOForContinue(GetCPUArea(), NativeContext->Pc);
+        const auto OvercommitCPUArea = GetCPUArea();
+        PrepareContinueToJIT(OvercommitCPUArea, *NativeContext);
+        EnsureHardwareTSOForContinue(OvercommitCPUArea, NativeContext->Pc);
         NtContinueNative(NativeContext, false);
       }
     }
@@ -1335,6 +1731,7 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
   }
 
   if (Cont) {
+    PrepareContinueToJIT(CPUArea, *NativeContext);
     EnsureHardwareTSOForContinue(CPUArea, NativeContext->Pc);
     NtContinueNative(NativeContext, false);
   }
@@ -1660,6 +2057,14 @@ NTSTATUS ThreadInit() {
   FEX::Windows::InitCRTThread();
   const auto CPUArea = GetCPUArea();
 
+  FEXUnixLib_SuspendThreadState* SuspendState {};
+  if (CTX->IsSuspendWithoutPollActive()) {
+    SuspendState = FEX::Windows::UnixLib::RegisterSuspendThread(reinterpret_cast<const uint8_t*>(CPUArea.Area));
+    if (!SuspendState) {
+      ERROR_AND_DIE_FMT("FEX: SuspendWithoutPoll failed to register thread with FEXUnixLib");
+    }
+  }
+
   static constexpr size_t EmulatorStackSize = 0x40000;
   const uint64_t EmulatorStack =
     reinterpret_cast<uint64_t>(::VirtualAlloc(nullptr, EmulatorStackSize, MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE));
@@ -1717,7 +2122,9 @@ NTSTATUS ThreadInit() {
                             .AMD64_ControlWord = 0x27f};
   Exception::LoadStateFromECContext(Thread, CPUArea.ContextAmd64().AMD64_Context, false);
 
-  Thread->FrontendPtr = new FrontendThreadData();
+  auto* FrontendData = new FrontendThreadData();
+  FrontendData->SuspendState = SuspendState;
+  Thread->FrontendPtr = FrontendData;
 
   {
     auto ThreadTID = GetCurrentThreadId();
@@ -1838,7 +2245,16 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     CPUArea.Area->SuspendDoorbell = nullptr;
   }
 
-  delete GetFrontendThreadData(ThreadState);
+  auto* FrontendData = GetFrontendThreadData(ThreadState);
+  if (FrontendData->SuspendState) {
+    FEX::Windows::UnixLib::UnregisterSuspendThread(FrontendData->SuspendState, Self);
+    FrontendData->SuspendState = nullptr;
+  }
+  if (FrontendData->SuspendScratchBuf) {
+    FEXCore::Allocator::VirtualFree(FrontendData->SuspendScratchBuf, FEX::Windows::SuspendRelocator::kScratchBufferSize);
+    FrontendData->SuspendScratchBuf = nullptr;
+  }
+  delete FrontendData;
 
   // GDT and LDT are mirrored, only free one.
   delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];

@@ -390,6 +390,135 @@ void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread
   State.flags[X86State::X87FLAG_TOP_LOC] = (ContextTop - Push) & 7;
 }
 
+void ContextImpl::SetCodeBufferRangeCallback(void (*OnAlloc)(uint64_t Begin, uint64_t End),
+                                             void (*OnFree)(uint64_t Begin, uint64_t End)) {
+  std::scoped_lock lk {CodeBufferListLock};
+  CodeBufferAllocCallback = OnAlloc;
+  CodeBufferFreeCallback = OnFree;
+  if (OnAlloc || OnFree) {
+    for (auto& WeakBuf : CodeBufferList) {
+      if (auto Buf = WeakBuf.lock()) {
+        if (OnFree) {
+          Buf->SetFreeCallback(OnFree);
+        }
+        if (OnAlloc) {
+          OnAlloc(reinterpret_cast<uint64_t>(Buf->GetBufferBase()),
+                  reinterpret_cast<uint64_t>(Buf->GetBufferBase()) + Buf->UsableSize());
+        }
+      }
+    }
+  }
+}
+
+bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, SuspendBlockInfo& Out) {
+  Out = {};
+  SyncCurrentBlock(Thread, HostPC);
+  const auto Frame = Thread->CurrentFrame;
+  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Frame);
+  if (!InlineHeader || !InlineTail->HasSuspendSafePoints || HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+    return false;
+  }
+
+  const uint64_t BlockSize = InlineTail->Size;
+  const auto End = reinterpret_cast<const uint8_t*>(BlockBegin + BlockSize);
+  auto Data = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+  bool Valid = Data < End;
+
+  const auto Read = [&](auto Decode, size_t MaxSize) {
+    uint8_t Bytes[17] {};
+    memcpy(Bytes, Data, Valid ? std::min<size_t>(MaxSize, End - Data) : 0);
+    const auto Decoded = Decode(Bytes);
+    Valid = Valid && Decoded.Size <= static_cast<size_t>(End - Data);
+    Data += Valid ? Decoded.Size : 0;
+    return Decoded;
+  };
+  const auto ReadVL64 = [&](int64_t Max) {
+    const auto Integer = Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64::Decode(Bytes); }, 9).Integer;
+    Valid = Valid && Integer >= 0 && Integer <= Max;
+    return Valid ? Integer : 0;
+  };
+  const auto ReadU8 = [&]() {
+    Valid = Valid && Data < End;
+    return Valid ? *Data++ : uint8_t {};
+  };
+
+  // Skip RIP entries.
+  for (uint32_t i = 0; Valid && i < InlineTail->NumberOfRIPEntries; ++i) {
+    Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64pair::Decode(Bytes); }, 17);
+  }
+
+  // Skip optional X87StackMap entries (mirrors ReconstructX87State's exact layout).
+  if (Valid && InlineTail->HasX87StackMap) {
+    const int64_t Count = ReadVL64((End - Data) / 2);
+    const int64_t SpillSlotCount = ReadVL64(BlockSize / CPU::CPUBackend::MaxSpillSlotSize);
+    const uint8_t ReducedByte = ReadU8();
+    Valid = Valid && ReducedByte <= 1;
+    uint64_t Offset {};
+    for (int64_t i = 0; Valid && i < Count; ++i) {
+      Offset += ReadVL64((BlockSize - Offset) / 4) * 4;
+      const uint8_t Header = ReadU8();
+      if (Header & CPU::CPUBackend::X87StackMapUnknown) {
+        continue;
+      }
+      if (Header & CPU::CPUBackend::X87StackMapHasValidMask) {
+        ReadU8();
+      }
+      if (Header & CPU::CPUBackend::X87StackMapHasEmptyMask) {
+        ReadU8();
+      }
+      if (Header & CPU::CPUBackend::X87StackMapHasValueMask) {
+        ReadU8();
+      }
+      const uint8_t ChangedMask = Header & CPU::CPUBackend::X87StackMapHasChangedMask ? ReadU8() : 0;
+      for (uint32_t Slot = 0; Valid && Slot < 8; ++Slot) {
+        if (ChangedMask & (1U << Slot)) {
+          const uint8_t Location = ReadU8();
+          if (Location & CPU::CPUBackend::X87StackMapInSpillSlot) {
+            ReadVL64(SpillSlotCount - 1);
+          }
+        }
+      }
+    }
+  }
+
+  if (!Valid) {
+    return false;
+  }
+
+  const int64_t MaxInsts = static_cast<int64_t>(InlineHeader->OffsetToBlockTail / 4);
+  const int64_t CodeOnlyEndInsts = ReadVL64(MaxInsts);
+  const int64_t SubblocksEndInsts = ReadVL64(CodeOnlyEndInsts);
+  const int64_t JumpThunksBeginInsts = ReadVL64(CodeOnlyEndInsts);
+  const int64_t SafePointCount = ReadVL64(End - Data);
+  if (!Valid) {
+    return false;
+  }
+
+  Out.BlockBegin = BlockBegin;
+  Out.CodeBegin = BlockBegin + sizeof(CPU::CPUBackend::JITCodeHeader) +
+                  ((Thread->CPUBackend && Thread->CPUBackend->EntryHeaderLookup) ? 4 : 0);
+  Out.CodeOnlyEnd = BlockBegin + static_cast<uint64_t>(CodeOnlyEndInsts) * 4;
+  Out.SubblocksEnd = BlockBegin + static_cast<uint64_t>(SubblocksEndInsts) * 4;
+  Out.JumpThunksBegin = BlockBegin + static_cast<uint64_t>(JumpThunksBeginInsts) * 4;
+  Out.SafePoints.reserve(static_cast<size_t>(SafePointCount));
+
+  int64_t InstOffset = 0;
+  for (int64_t i = 0; Valid && i < SafePointCount; ++i) {
+    InstOffset += ReadVL64(CodeOnlyEndInsts - InstOffset);
+    if (!Valid) {
+      return false;
+    }
+    const uint64_t Addr = BlockBegin + static_cast<uint64_t>(InstOffset) * 4;
+    Out.SafePoints.push_back(Addr);
+    if (Addr == HostPC) {
+      Out.IsAtSafePoint = true;
+    }
+  }
+
+  return Valid;
+}
+
 uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
                                                  uint64_t PSTATE) {
   const auto Frame = Thread->CurrentFrame;
@@ -691,9 +820,18 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
     Symbols.RegisterJITSpace(Buffer->GetBufferBase(), Buffer->TotalAllocationSize());
   }
 
+  void (*OnAlloc)(uint64_t, uint64_t) {};
   {
     std::scoped_lock lk {CodeBufferListLock};
+    if (CodeBufferFreeCallback) {
+      Buffer->SetFreeCallback(CodeBufferFreeCallback);
+    }
+    OnAlloc = CodeBufferAllocCallback;
     CodeBufferList.emplace_back(Buffer);
+  }
+  if (OnAlloc) {
+    OnAlloc(reinterpret_cast<uint64_t>(Buffer->GetBufferBase()),
+            reinterpret_cast<uint64_t>(Buffer->GetBufferBase()) + Buffer->UsableSize());
   }
 }
 
@@ -1402,7 +1540,7 @@ void ContextImpl::AddThunkTrampolineIRHandler(uintptr_t Entrypoint, uintptr_t Gu
     Entrypoint,
     [this, GuestThunkEntrypoint](uintptr_t Entrypoint, FEXCore::IR::IREmitter* emit) {
       auto IRHeader = emit->_IRHeader(emit->Invalid(), Entrypoint, 0, 0, 0, 0);
-      auto Block = emit->CreateCodeNode(true, 0);
+      auto Block = emit->CreateCodeNode(true, 0, false, true);
       IRHeader.first->Blocks = emit->WrapNode(Block);
       emit->SetCurrentCodeBlock(Block);
 
