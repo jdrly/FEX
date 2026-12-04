@@ -70,6 +70,10 @@
 #   arithmetic flag across a call or a return (docs/gw2/adr/0017). asm-inline is asm-cuts with
 #   FEX_INLINECALLS=64 and no list, so every direct call whose callee qualifies compiles into its
 #   caller's unit, and it has to fail what asm-cuts fails (jdrly/gw2-on-mac#408, docs/gw2/adr/0019).
+#   FEX_INLINERETELIDE (jdrly/gw2-on-mac#456, docs/gw2/adr/0023) acts on ARM64EC only, where async
+#   Linux signals cannot resume inside a leaf; CodeSizeValidation probes safe and memory-writing
+#   inlined leaves under HostType=Arm64ec and asserts that FEX_INLINERETELIDE=1 drops the return
+#   check and miss exit on the safe leaf while keeping the push and leaving the writer unchanged.
 #   FEXCore's API test of the lookup cache (FEXCore/unittests/APITests/LookupCache.cpp) checks that its
 #   overcommit range is already free at the unmark unset and still reserved with
 #   FEX_LOOKUPCACHEUNMARKFIRST (jdrly/gw2-on-mac#406).
@@ -855,6 +859,49 @@ jobs:
           done
           if [[ ! -s $out/address-0 ]] || ! cmp -s "$out/address-0" "$out/address-unset"; then
             echo "::error::FEX_GUESTADDRESSLITERALS unset has to emit the probes as at 0"
+            status=1
+          fi
+          # two inlined single-site leaves under ARM64EC, from CodeSizeValidation's probes, with FEX_INLINECALLS=16
+          # and FEX_INLINERETELIDE off, on and unset (jdrly/gw2-on-mac#456). On, the read-only leaf drops its
+          # return check and miss exit while keeping the call-site push, and the pointer-writing callee stays unchanged.
+          for v in 0 1 unset; do
+            if [[ $v == unset ]]; then vars=(-u FEX_INLINERETELIDE FEX_INLINECALLS=16); else vars=(FEX_INLINECALLS=16 "FEX_INLINERETELIDE=$v"); fi
+            rc=0
+            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/Primary.json.instcountci \
+              >"$out/inline-ret-all-$v" 2>&1 || rc=$?
+            grep -E '^Inline ret (safe|write): ' "$out/inline-ret-all-$v" >"$out/inline-ret-$v" || true
+            sed "s/^/FEX_INLINERETELIDE=$v: /" "$out/inline-ret-$v" | tee -a "$out/totals"
+            if (( rc >= 128 )); then
+              echo "::error::CodeSizeValidation ended with $rc with FEX_INLINERETELIDE=$v"
+              tail -n 20 "$out/inline-ret-all-$v"
+              status=1
+            fi
+          done
+          if [[ ! -s $out/inline-ret-0 ]] || ! cmp -s "$out/inline-ret-0" "$out/inline-ret-unset"; then
+            echo "::error::FEX_INLINERETELIDE unset has to emit the inline ret probes as at 0"
+            status=1
+          fi
+          safe_off=$(sed -n 's/^Inline ret safe: \([0-9]*\) .*/\1/p' "$out/inline-ret-0")
+          safe_on=$(sed -n 's/^Inline ret safe: \([0-9]*\) .*/\1/p' "$out/inline-ret-1")
+          safe_line=$(grep '^Inline ret safe: ' "$out/inline-ret-1" || true)
+          safe_tail=${safe_line#*\[ret x1\]}
+          udf_off=$(grep '^Inline ret safe: ' "$out/inline-ret-0" | grep -o '\[udf #0x420f\]' | wc -l | tr -d ' ')
+          udf_on=$(grep '^Inline ret safe: ' "$out/inline-ret-1" | grep -o '\[udf #0x420f\]' | wc -l | tr -d ' ')
+          push_re='\[str x[0-9]+, \[x[0-9]+, #-8\]!\]'
+          elide_re='\[add x[0-9]+, x[0-9]+, #0x8 \(8\)\] \[b #-'
+          if [[ -z $safe_off || -z $safe_on ]] || (( safe_on == 0 || safe_on >= safe_off )) \
+             || [[ $udf_off != 2 || $udf_on != 1 ]] \
+             || [[ ! $safe_line =~ $push_re ]] \
+             || [[ $safe_tail == "$safe_line" ]] \
+             || [[ $safe_tail == *"[cbz "* ]] \
+             || [[ ! $safe_tail =~ $elide_re ]]; then
+            echo "::error::FEX_INLINERETELIDE=1 has to elide the safe leaf return check and miss exit while keeping the call-site push: off=${safe_off:-none} (udf=$udf_off), on=${safe_on:-none} (udf=$udf_on)"
+            status=1
+          fi
+          write_off=$(grep '^Inline ret write: ' "$out/inline-ret-0" || true)
+          write_on=$(grep '^Inline ret write: ' "$out/inline-ret-1" || true)
+          if [[ -z $write_off || -z $write_on || $write_off != "$write_on" ]]; then
+            echo "::error::FEX_INLINERETELIDE=1 must leave the pointer-writing callee unchanged"
             status=1
           fi
           exit "$status"

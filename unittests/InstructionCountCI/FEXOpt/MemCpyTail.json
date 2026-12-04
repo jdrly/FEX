@@ -14,7 +14,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 69
+    "BinaryCacheVersion": 70
   },
   "Comment": [
     "jdrly/gw2-on-mac#393: FEX_MEMCPYTAIL. After the 32-byte loop, a non-overlapping rep movsb finishes",

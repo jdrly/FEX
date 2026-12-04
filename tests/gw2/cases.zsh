@@ -484,16 +484,16 @@ check exitbell-on-profilestats mine 90 exitbell.exe "$exitbell" $bell FEX_PROFIL
 check exitbell-skipret mine 90 exitbell.exe "$exitbell" $skipret
 check exitbell-on-skipret mine 90 exitbell.exe "$exitbell" $bell $skipret
 check smoke-exitbell mine 40 fex.exe "$smoke" $bell
-# jdrly/gw2-on-mac#408: FEX_INLINECALLS, under which a direct call to a callee of at most that many
-# instructions that leaves only by its ret or by calls compiles into the caller's unit, and
-# FEX_INLINECALLSITES, a file of the call sites that may. inlinecall.exe (tests/gw2/inlinecall.c)
-# suspends 1,000 times each two loops whose only call is to a leaf, one above and one below the
-# loop's function, and takes 1,000 access violations each in two callees, catching them in the
-# caller and resuming in the callee. Inlined, every suspend lands at the loop's top, where its
-# header polls, and every fault names the callee's load. Off, under both FEXes, and on at 8, where
-# FEX's statistics log each inlined call: inline_sites checks that it names the four the program
-# prints. Then with a list of three of them, written from the off case's log, where the fourth has
-# to stay an ordinary call, and with a list that can't be read, which turns inlining off.
+# jdrly/gw2-on-mac#408, #456: FEX_INLINECALLS, under which a direct call to a callee of at most that
+# many instructions that leaves only by its ret or by calls compiles into the caller's unit;
+# FEX_INLINECALLSITES, a file of the call sites that may; and FEX_INLINERETELIDE, under which on
+# ARM64EC a single-site inlined read-only leaf keeps its call-site push and skips the return-address
+# pop, compare and miss exit. inlinecall.exe (tests/gw2/inlinecall.c) suspends 1,000 times each
+# three loops (two memory-writing leaves above and below their caller, plus a pure leaf), takes
+# 1,000 access violations each in two VEH-caught/resumed callees and 1,000 in a Windows x64 SEH
+# unwound callee, and checks pure/read-only/ret $8 leaves plus direct [rsp] and pointer-aliased
+# [rsp] overwrites. Off under both FEXes, on at 8, with FEX_INLINERETELIDE=1 (and with
+# FEX_SMCCHECKS=full), with a list of ten of the eleven sites, and with an unreadable list.
 inlinecall='gw2 test inlinecall: passed'
 inlineon=FEX_INLINECALLS=8
 inlinelog=(FEX_DISASSEMBLE=stats FEX_SILENTLOG=0 WINEDEBUG=)
@@ -511,10 +511,34 @@ inline_sites() {
     (( ${log[(I)*Inlined call: return ${${=site}[2]} *]} )) && inlined=1
     (( inlined == ${@[(Ie)${${=site}[1]}]} > 0 )) || wrong+=(${${=site}[1]})
   done
-  if (( ${#sites} == 4 && ! ${#wrong} )); then
-    print "ok    $label-sites: FEX inlined $* and no other of the program's 4 calls"
+  if (( ${#sites} == 11 && ! ${#wrong} )); then
+    print "ok    $label-sites: FEX inlined $* and no other of the program's 11 calls"
   else
     print "FAIL  $label-sites: the program named ${#sites} calls, wanted $* inlined, wrong: ${wrong:-all}"
+    failed+=1
+  fi
+}
+# inline_elided <label> <elided-list>: checks each site's ret-elided tag in FEX's log
+# (jdrly/gw2-on-mac#456). Every site in <elided-list> has ret-elided, and every other site does not.
+inline_elided() {
+  local label=$1 elided=(${=2})
+  [[ $which == mine ]] && (( ${+ran[$label]} )) || return 0
+  local log=() site wrong=() name addr got want
+  [[ -f $prefix/$label.log ]] && log=(${(f)"$(tr -d '\r' <"$prefix/$label.log")"})
+  local sites=(${${(M)log:#gw2 test inlinecall: site *}#gw2 test inlinecall: site })
+  for site in $sites; do
+    name=${${=site}[1]}
+    addr=${${=site}[2]}
+    got=0
+    (( ${log[(I)*Inlined call: return $addr * ret-elided]} )) && got=1
+    want=0
+    (( ${elided[(Ie)$name]} )) && want=1
+    (( got == want )) || wrong+=("$name:$got!=$want")
+  done
+  if (( ${#sites} == 11 && ! ${#wrong} )); then
+    print "ok    $label-elide: ret-elided (${2:-none}), none on the rest"
+  else
+    print "FAIL  $label-elide: wrong elision tags: ${wrong:-none (${#sites} sites)}"
     failed+=1
   fi
 }
@@ -530,9 +554,21 @@ inline_said() {
     failed+=1
   fi
 }
+inlineallsites=(loop-above loop-below loop-pure catch-above catch-below seh-catch pure ro ret8 write-rsp write-ptr)
+inlineelidesites="loop-pure catch-above catch-below seh-catch pure ro ret8"
 check inlinecall both 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off
 check inlinecall-on mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon $inlinelog
-inline_sites inlinecall-on loop-above loop-below catch-above catch-below
+inline_sites inlinecall-on $inlineallsites
+inline_elided inlinecall-on ""
+# jdrly/gw2-on-mac#456: FEX_INLINERETELIDE=1 elides safe single-site read-only leaves while keeping
+# their call-site push, and leaves memory-writing / [rsp]-modifying callees alone.
+retelide=FEX_INLINERETELIDE=1
+check inlinecall-retelide mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon $retelide $inlinelog
+inline_sites inlinecall-retelide $inlineallsites
+inline_elided inlinecall-retelide "$inlineelidesites"
+check inlinecall-retelide-smcchecks-full mine 160 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon $retelide FEX_SMCCHECKS=full $inlinelog
+inline_sites inlinecall-retelide-smcchecks-full $inlineallsites
+inline_elided inlinecall-retelide-smcchecks-full "$inlineelidesites"
 if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
   # the offsets from the image base the off case printed, one a line, all but catch-below's, and the
   # list's path as Wine sees it (Z:\ is the Mac's root)
@@ -541,8 +577,8 @@ if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
   print -l -- ${${sitelog:#* catch-below *}##* } >"$prefix/inlinecall-sites.txt"
   sitelist="Z:${prefix//\//\\}\\inlinecall-sites.txt"
   check inlinecall-list mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon FEX_INLINECALLSITES=$sitelist $inlinelog
-  inline_sites inlinecall-list loop-above loop-below catch-above
-  inline_said inlinecall-list '*FEX: InlineCalls 8 at 3 call sites from *'
+  inline_sites inlinecall-list loop-above loop-below loop-pure catch-above seh-catch pure ro ret8 write-rsp write-ptr
+  inline_said inlinecall-list '*FEX: InlineCalls 8 at 10 call sites from *'
 fi
 check inlinecall-unreadable mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $inlineon \
   'FEX_INLINECALLSITES=Z:\nonexistent\inlinecall-sites.txt' FEX_SILENTLOG=0 WINEDEBUG=
@@ -652,11 +688,12 @@ check bittestfold-engine-like mine 60 bittestfold.exe "$bittestfold" $enginelike
 check copyprop-dev mine 60 copyprop.exe "$copyprop" $dev
 check copyprop-engine-like mine 60 copyprop.exe "$copyprop" $enginelike
 
-# The inline set (jdrly/gw2-on-mac#408), under mine only: the dev set with FEX_INLINECALLS=64 and no
-# list, so every direct call to a callee that qualifies inlines, in these programs and in the CRT
-# code under them. The programs whose checks don't depend on where a block starts or polls run
-# again with it. callloop.exe doesn't: its leaf inlines, and its suspends land at the loop's top.
-inlineset=($dev FEX_INLINECALLS=64)
+# The inline set (jdrly/gw2-on-mac#408, #456), under mine only: the dev set with FEX_INLINECALLS=64,
+# FEX_INLINERETELIDE=1 and no list, so every direct call to a callee that qualifies inlines and safe
+# single-site leaves elide their return check, in these programs and in the CRT code under them. The
+# programs whose checks don't depend on where a block starts or polls run again with it.
+# callloop.exe doesn't: its leaf inlines, and its suspends land at the loop's top.
+inlineset=($dev FEX_INLINECALLS=64 $retelide)
 check smoke-default-inline mine 40 fex.exe "$smoke" $inlineset
 check entryfault-inline mine 120 entryfault.exe "$entryfault" $inlineset
 check retlookup-inline mine 60 retlookup.exe "$retlookup" $inlineset

@@ -771,7 +771,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         for (const auto& Block : BlockInfo->Blocks) {
           Instructions += Block.InlineOrigin == Callee ? Block.NumInstructions : 0;
         }
-        LogMan::Msg::IFmt("Inlined call: return {:x} callee {:x} instructions {}", ReturnRIP, Callee, Instructions);
+        const char* Elide = Thread->OpDispatcher->IsInlineRetElided(Callee) ? " ret-elided" : "";
+        LogMan::Msg::IFmt("Inlined call: return {:x} callee {:x} instructions {}{}", ReturnRIP, Callee, Instructions, Elide);
       }
     }
 
