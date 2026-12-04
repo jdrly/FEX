@@ -2385,7 +2385,68 @@ DEF_OP(MemCpy) {
       add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 32 / Size);
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
-      if (IsBackwards) {
+      if (CTX->Config.MemCpyTail() && Size == 1) {
+        // |dst - src| >= 32 and 1 <= TMP1 <= 31 bytes remain, so the source and destination tails are disjoint.
+        // Copy them with a 16/8/4/2/1 ladder in place of the byte-by-byte loop (jdrly/gw2-on-mac#393).
+        if (IsBackwards) {
+          add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32);
+          add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32);
+        }
+
+        auto EmitTailStep = [this, IsBackwards, &MemCpy](uint32_t Bytes) {
+          if (IsBackwards) {
+            const int32_t Step = -static_cast<int32_t>(Bytes);
+            switch (Bytes) {
+            case 16:
+              ldr<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP3, Step);
+              str<ARMEmitter::IndexType::PRE>(VTMP1.Q(), TMP2, Step);
+              break;
+            case 8:
+              ldr<ARMEmitter::IndexType::PRE>(TMP4, TMP3, Step);
+              str<ARMEmitter::IndexType::PRE>(TMP4, TMP2, Step);
+              break;
+            case 4:
+              ldr<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, Step);
+              str<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, Step);
+              break;
+            case 2:
+              ldrh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, Step);
+              strh<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, Step);
+              break;
+            case 1:
+              ldrb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP3, Step);
+              strb<ARMEmitter::IndexType::PRE>(TMP4.W(), TMP2, Step);
+              break;
+            default: LOGMAN_MSG_A_FMT("Unhandled MemCpy tail size: {}", Bytes); break;
+            }
+          } else {
+            const int32_t Step = static_cast<int32_t>(Bytes);
+            if (Bytes == 16) {
+              ldr<ARMEmitter::IndexType::POST>(VTMP1.Q(), TMP3, Step);
+              str<ARMEmitter::IndexType::POST>(VTMP1.Q(), TMP2, Step);
+            } else {
+              MemCpy(Bytes, Step);
+            }
+          }
+        };
+
+        ARMEmitter::ForwardLabel Skip16 {}, Skip8 {}, Skip4 {}, Skip2 {};
+        (void)tbz(TMP1, 4, &Skip16);
+        EmitTailStep(16);
+        (void)Bind(&Skip16);
+        (void)tbz(TMP1, 3, &Skip8);
+        EmitTailStep(8);
+        (void)Bind(&Skip8);
+        (void)tbz(TMP1, 2, &Skip4);
+        EmitTailStep(4);
+        (void)Bind(&Skip4);
+        (void)tbz(TMP1, 1, &Skip2);
+        EmitTailStep(2);
+        (void)Bind(&Skip2);
+        (void)tbz(TMP1, 0, &DoneInternal);
+        EmitTailStep(1);
+        (void)b(&DoneInternal);
+      } else if (IsBackwards) {
         add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
         add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 32 - Size);
       }
