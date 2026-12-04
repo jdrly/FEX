@@ -55,6 +55,8 @@ struct RelocNamedSymbolLiteral final {
     ///< Thread specific relocations
     // JIT Literal pointers
     SYMBOL_LITERAL_EXITFUNCTION_LINKER,
+    SYMBOL_LITERAL_EXITFUNCTION_ARMER,
+    SYMBOL_LITERAL_EXITFUNCTION_LINKER_INDIRECT,
   };
 
   RelocationHeader Header {};

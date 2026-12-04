@@ -54,6 +54,10 @@ struct FEX_PACKED ExitFunctionLinkData {
   int64_t CallerOffset;
 };
 
+struct FEX_PACKED IndirectArmData {
+  int32_t LookupOffset;
+};
+
 struct CustomIRResult {
   void* Creator;
   void* Data;
@@ -409,6 +413,7 @@ public:
     FEX_CONFIG_OPT(InlineCallSites, INLINECALLSITES);
     FEX_CONFIG_OPT(MemCpyTail, MEMCPYTAIL);
     FEX_CONFIG_OPT(InlineRetElide, INLINERETELIDE);
+    FEX_CONFIG_OPT(IndirectCallCache, INDIRECTCALLCACHE);
   } Config;
 
   bool SoftwareRNGEnabled() const {

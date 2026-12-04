@@ -345,6 +345,7 @@ static void PrintArg(fextl::ostringstream* out, const IRListView*, BranchHint Ar
     case BranchHint::Call: return "Call";
     case BranchHint::Return: return "Return";
     case BranchHint::CheckTF: return "CheckTF";
+    case BranchHint::IndirectJump: return "IndirectJump";
     }
     return "<Unknown Branch Hint>";
   }();

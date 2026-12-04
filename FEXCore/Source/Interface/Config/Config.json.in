@@ -955,6 +955,15 @@
           "inside its body keeps the call's return-address push for faults and SEH unwind, and jumps straight back to its",
           "return site without popping or checking the return address."
         ]
+      },
+      "IndirectCallCache": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "An indirect call or non-indexed memory indirect jump arms once on its first x86 target into a guarded direct call or jump.",
+          "The guard compares the target against the link record's guest address and falls back to the out-of-line L1 lookup on a miss."
+        ]
       }
     }
   },

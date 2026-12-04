@@ -61,11 +61,11 @@
 #   Three instructions CodeSizeValidation compiles above 4 GB, a [rip + …] load, a call's push of its
 #   return address and add [rip + …], rax, have to be 2, 2 and 5 instructions shorter with
 #   FEX_GUESTADDRESSLITERALS at 1 than at 0, and unset the same code as at 0 (jdrly/gw2-on-mac#391).
-#   The assembly tests run once more with #343's, #391's, #395's, #390's, #393's, #454's and #455's
-#   switches on (FEX_RETURNLOOKUPOUTOFLINE, FEX_GUESTADDRESSLITERALS, FEX_FOLDBRANCHPASTMARKERS,
-#   FEX_ABIFLAGS=both, FEX_MEMCPYTAIL, FEX_BITTESTFOLD, FEX_COPYPROP), as a dev build of my app runs
-#   them. That pass is asm-cuts, named for #164's two switches, which it ran too until I dropped them
-#   on 2026-11-27 (docs/gw2/adr/0013).
+#   The assembly tests run once more with #343's, #391's, #395's, #390's, #393's, #454's, #455's and
+#   #394's switches on (FEX_RETURNLOOKUPOUTOFLINE, FEX_GUESTADDRESSLITERALS,
+#   FEX_FOLDBRANCHPASTMARKERS, FEX_ABIFLAGS=both, FEX_MEMCPYTAIL, FEX_BITTESTFOLD, FEX_COPYPROP,
+#   FEX_INDIRECTCALLCACHE), as a dev build of my app runs them. That pass is asm-cuts, named for
+#   #164's two switches, which it ran too until I dropped them on 2026-11-27 (docs/gw2/adr/0013).
 #   TestHarnessRunner gives FEX_ABIFLAGS the test's code as its range, and no test reads an
 #   arithmetic flag across a call or a return (docs/gw2/adr/0017). asm-inline is asm-cuts with
 #   FEX_INLINECALLS=64 and no list, so every direct call whose callee qualifies compiles into its
@@ -766,14 +766,14 @@ jobs:
               cat "$out/asm-l1lookup-off.diff"
               status=1
             fi
-            # #343's, #391's, #395's, #390's, #393's, #454's and #455's switches with the lookups, as a dev
-            # build of my app runs them. The name is from #164's two switches, dropped on 2026-11-27
-            # (docs/gw2/adr/0013).
-            suite asm-cuts '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1
+            # #343's, #391's, #395's, #390's, #393's, #454's, #455's and #394's switches with the lookups,
+            # as a dev build of my app runs them. The name is from #164's two switches, dropped on
+            # 2026-11-27 (docs/gw2/adr/0013).
+            suite asm-cuts '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1
             # the same with #408's FEX_INLINECALLS at 64 and no list: every direct call to a callee that
             # qualifies compiles into its caller's unit. Its failures have to be asm-cuts', so it is kept
             # out of the reference comparison as a .list too.
-            suite asm-inline '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INLINECALLS=64
+            suite asm-inline '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1 FEX_INLINECALLS=64
             mv "$out/asm-inline.failed" "$out/asm-inline.list"
             if ! diff <(sed 's/^asm-inline /asm-cuts /' "$out/asm-inline.list" | LC_ALL=C sort) <(LC_ALL=C sort "$out/asm-cuts.failed") >"$out/asm-inline.diff"; then
               echo "::error::the asm tests fail differently with FEX_INLINECALLS=64 (< with it, > asm-cuts)"
@@ -902,6 +902,36 @@ jobs:
           write_on=$(grep '^Inline ret write: ' "$out/inline-ret-1" || true)
           if [[ -z $write_off || -z $write_on || $write_off != "$write_on" ]]; then
             echo "::error::FEX_INLINERETELIDE=1 must leave the pointer-writing callee unchanged"
+            status=1
+          fi
+          # three indirect exits, from CodeSizeValidation's probes, with FEX_INDIRECTCALLCACHE off, on
+          # and unset, which has to be off and the same code (jdrly/gw2-on-mac#394). On, an indirect call
+          # drops from 11 to 6 instructions, a non-indexed memory jump from 9 to 4, and a register jump
+          # stays at 9.
+          for v in 0 1 unset; do
+            if [[ $v == unset ]]; then vars=(-u FEX_INDIRECTCALLCACHE); else vars=("FEX_INDIRECTCALLCACHE=$v"); fi
+            rc=0
+            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/Primary.json.instcountci \
+              >"$out/icache-all-$v" 2>&1 || rc=$?
+            grep -E '^Indirect (call|mem jump|reg jump): ' "$out/icache-all-$v" >"$out/icache-$v" || true
+            sed "s/^/FEX_INDIRECTCALLCACHE=$v: /" "$out/icache-$v" | tee -a "$out/totals"
+            if (( rc >= 128 )); then
+              echo "::error::CodeSizeValidation ended with $rc with FEX_INDIRECTCALLCACHE=$v"
+              tail -n 20 "$out/icache-all-$v"
+              status=1
+            fi
+          done
+          for probe in "call:5" "mem jump:5" "reg jump:0"; do
+            name=${probe%:*} fewer=${probe#*:}
+            off=$(sed -n "s/^Indirect $name: \([0-9]*\) .*/\1/p" "$out/icache-0")
+            on=$(sed -n "s/^Indirect $name: \([0-9]*\) .*/\1/p" "$out/icache-1")
+            if [[ -z $off || -z $on ]] || (( on == 0 || on != off - fewer )); then
+              echo "::error::the indirect $name has to be $fewer instructions shorter with FEX_INDIRECTCALLCACHE=1: ${off:-none} off, ${on:-none} on"
+              status=1
+            fi
+          done
+          if [[ ! -s $out/icache-0 ]] || ! cmp -s "$out/icache-0" "$out/icache-unset"; then
+            echo "::error::FEX_INDIRECTCALLCACHE unset has to emit the probes as at 0"
             status=1
           fi
           exit "$status"
