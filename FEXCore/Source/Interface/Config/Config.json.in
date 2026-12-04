@@ -945,6 +945,16 @@
           "Propagates intra-block register-to-register copies, drops a dead copy store before a full-width overwrite,",
           "and collapses a one-source VZip of two identical VDupElements into a single VDupElement."
         ]
+      },
+      "InlineRetElide": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "ARM64EC only, with InlineCalls: a single-site inlined leaf proven not to write memory, change rsp or suspend",
+          "inside its body keeps the call's return-address push for faults and SEH unwind, and jumps straight back to its",
+          "return site without popping or checking the return address."
+        ]
       }
     }
   },

@@ -1,24 +1,41 @@
-/* gw2 (jdrly/gw2-on-mac#408): direct calls that FEX_INLINECALLS compiles into the caller's unit
- * keep suspend, exceptions and returns working. A Win64 x86_64 program, built with llvm-mingw.
+/* gw2 (jdrly/gw2-on-mac#408, #456): direct calls that FEX_INLINECALLS compiles into the caller's unit,
+ * with and without FEX_INLINERETELIDE, keep suspend, exceptions and returns working. A Win64 x86_64
+ * program, built with llvm-mingw.
  *
  * An inlined call pushes its return address and jumps, and the callee's ret compares and jumps
- * back. Neither touches the call-return stack, and the callee's entry, which polled the suspend
+ * back. With FEX_INLINERETELIDE=1 a single-site read-only leaf keeps the call's push (preserving
+ * stack guard faults, #UD and Windows x64 SEH unwinding) and skips the pop, compare and miss exit.
+ * Neither touches the call-return stack, and the callee's entry, which polled the suspend
  * doorbell, is gone. So:
  *
- *   suspend   two loops whose only call is to a 3-instruction leaf, closed by "je" back, which
- *             polls nothing. One leaf lies above the loop's function, one below it, where the
- *             unit's guest offsets are negative. Each loop is suspended 1,000 times, within 10 s
- *             each time. Inlined, the header of the loop polls: every suspend has to be at the
- *             loop's top, with rax equal to the counter in memory and the flags the loop's
- *             compare left, though the leaf writes them before it reads any. Not inlined, at the
- *             leaf's entry or after the call, as in tests/gw2/callloop.c.
- *   catch     a function calls a 2-instruction callee that loads through its argument, 1,000 times
- *             with a valid pointer and 1,000 times with NULL. A vectored handler takes the access
- *             violation, which has to name the callee's load, and sends the thread to a landing
- *             pad in the caller with the caller's stack pointer, as a catch there would. Each call
- *             has to return what it should. One callee lies above the caller, one below.
+ *   suspend   three loops whose only call is to a 3-instruction leaf, closed by "je" back, which
+ *             polls nothing. Two leaves write memory (one above the loop's function, one below it,
+ *             where the unit's guest offsets are negative, neither elided by FEX_INLINERETELIDE)
+ *             and one is a pure register-only leaf (elided with its push kept). Each loop is
+ *             suspended 1,000 times, within 10 s each time. Inlined, the header of the loop polls:
+ *             every suspend has to be at the loop's top, with rax equal to the counter in memory
+ *             and the flags the loop's compare left, though each leaf writes them before it reads
+ *             any. Not inlined, at the leaf's entry or after the call, as in tests/gw2/callloop.c.
+ *   catch     a function calls a 2-instruction read-only callee (elided with its push kept) that
+ *             loads through its argument, 1,000 times with a valid pointer and 1,000 times with
+ *             NULL. A vectored handler takes the access violation, which has to name the callee's
+ *             load with rsp at ex_b_rsp - 8 and the caller's return address at [rsp], and sends
+ *             the thread to a landing pad in the caller with the caller's stack pointer, as a catch
+ *             there would. Each call has to return what it should. One callee lies above the
+ *             caller, one below.
  *   resume    the same, but the handler gives the load a value and resumes in the callee after
- *             it. The callee's ret then runs outside the unit its call was compiled into.
+ *             it. The callee's ret then runs outside the unit its call was compiled into and pops
+ *             the pushed return address.
+ *   seh       a caller with real Windows x64 .pdata/.xdata unwind info (.seh_proc and .seh_handler)
+ *             calls a 2-instruction read-only leaf (elided with its push kept) that faults on NULL.
+ *             No VEH handles it: Windows itself unwinds through the leaf into the caller, invokes
+ *             the caller's SEH handler (which checks ExceptionAddress and ControlPc), and unwinds
+ *             to the caller's landing pad via RtlUnwindEx.
+ *   elide     a caller calls a pure leaf, a read-only leaf and a pure ret $8 leaf, checking exact
+ *             results and balanced rsp; another calls two callees that overwrite the return address
+ *             on the stack (one directly through [rsp], one through an argument pointer aliasing
+ *             [rsp_at_entry]), neither of which may be elided and both of which must jump to the
+ *             overwritten address.
  *
  * Each case prints its count, and the program prints the return address of each call FEX_INLINECALLS
  * inlines here ("site <name> <address> <offset from the image base>"), for tests/gw2/cases.zsh to
@@ -26,9 +43,11 @@
  *
  * GW2_INLINECALL_EXPECT=inlined (with FEX_INLINECALLS at 8 or more): every suspend at the loop's top.
  * GW2_INLINECALL_EXPECT=off: every suspend at the leaf's entry or after the call.
- * The catch and resume cases check the same in both.
+ * The catch, resume and elide cases check the same in both.
  *
  * Ends with "gw2 test inlinecall: passed". */
+#include <excpt.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,16 +56,28 @@
 typedef long long (*loop_fn)(volatile long long *counter, volatile LONG *stop);
 long long il_loop_above(volatile long long *counter, volatile LONG *stop);
 long long il_loop_below(volatile long long *counter, volatile LONG *stop);
-extern const unsigned char il_leaf_above[], il_leaf_below[], il_loop_above_top[], il_loop_below_top[];
-extern const unsigned char il_loop_above_ret[], il_loop_below_ret[];
+long long el_loop_pure(volatile long long *counter, volatile LONG *stop);
+extern const unsigned char il_leaf_above[], il_leaf_below[], el_leaf_pure[];
+extern const unsigned char il_loop_above_top[], il_loop_below_top[], el_loop_pure_top[];
+extern const unsigned char il_loop_above_ret[], il_loop_below_ret[], el_loop_pure_ret[];
 
 typedef int (*ex_fn)(const int *p, int value);
 int ex_b_above(const int *p, int value);
 int ex_b_below(const int *p, int value);
 extern const unsigned char ex_c_above[], ex_c_below[], ex_b_above_ret[], ex_b_below_ret[];
 extern const unsigned char ex_b_above_landing[], ex_b_below_landing[];
-/* the caller's stack pointer before its call, for the handler's catch */
+/* the caller's stack pointer before its call, for the handler's catch and SEH slot check */
 unsigned long long ex_b_rsp;
+
+typedef int (*safe_fn)(const int *p, int x);
+typedef int (*rop_fn)(int mode);
+int el_safe_caller(const int *p, int x);
+int el_rop_caller(int mode);
+int seh_caller(const int *p, int value);
+extern const unsigned char el_safe_pure_ret[], el_safe_ro_ret[], el_safe_ret8_ret[];
+extern const unsigned char el_rop_write_rsp_ret[], el_rop_write_ptr_ret[];
+extern const unsigned char ex_c_seh[], seh_caller_ret[], seh_caller_landing[];
+EXCEPTION_DISPOSITION seh_filter(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc);
 
 /* Each leaf and callee sits after a ret or before its caller's entry, where no unit decodes into it
  * through a fallthrough: compiled on its own, it is a unit of its own. The callers have more than 8
@@ -161,7 +192,153 @@ __asm__(".text\n"
         ".globl ex_c_above\n"
         "ex_c_above:\n"
         "  movl (%rcx), %eax\n"
-        "  ret\n");
+        "  ret\n"
+
+        /* pure register-only leaf for the third suspend loop (elided with its push kept) */
+        ".p2align 4\n"
+        ".globl el_leaf_pure\n"
+        "el_leaf_pure:\n"
+        "  leaq 1(%rax), %r8\n"
+        "  testl %r8d, %r8d\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl el_loop_pure\n"
+        "el_loop_pure:\n"
+        "  xorl %eax, %eax\n"
+        ".globl el_loop_pure_top\n"
+        "el_loop_pure_top:\n"
+        "  call el_leaf_pure\n"
+        ".globl el_loop_pure_ret\n"
+        "el_loop_pure_ret:\n"
+        "  movq %r8, %rax\n"
+        "  movq %rax, (%rcx)\n"
+        "  cmpl $0, (%rdx)\n"
+        "  je el_loop_pure_top\n"
+        "  ret\n"
+
+        /* safe leaves: pure register leaf, read-only leaf with cmp [mem], and pure ret $8 leaf */
+        ".p2align 4\n"
+        ".globl el_pure_leaf\n"
+        "el_pure_leaf:\n"
+        "  imull $3, %ecx, %eax\n"
+        "  addl $7, %eax\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl el_ro_leaf\n"
+        "el_ro_leaf:\n"
+        "  cmpl $0, (%rcx)\n"
+        "  je 1f\n"
+        "  addl (%rcx), %edx\n"
+        "1:\n"
+        "  movl %edx, %eax\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl el_ret8_leaf\n"
+        "el_ret8_leaf:\n"
+        "  leal 5(%rcx), %eax\n"
+        "  ret $8\n"
+
+        /* el_safe_caller(p, x): ((3*x + 7) + (*p ? *p : 0)) + 5, or -1 if rsp moved */
+        ".p2align 4\n"
+        ".globl el_safe_caller\n"
+        "el_safe_caller:\n"
+        "  movq %rsp, %r10\n"
+        "  movq %rcx, %r9\n"
+        "  movl %edx, %ecx\n"
+        "  call el_pure_leaf\n"
+        ".globl el_safe_pure_ret\n"
+        "el_safe_pure_ret:\n"
+        "  movq %r9, %rcx\n"
+        "  movl %eax, %edx\n"
+        "  call el_ro_leaf\n"
+        ".globl el_safe_ro_ret\n"
+        "el_safe_ro_ret:\n"
+        "  movl %eax, %ecx\n"
+        "  pushq $0x1234\n"
+        "  call el_ret8_leaf\n"
+        ".globl el_safe_ret8_ret\n"
+        "el_safe_ret8_ret:\n"
+        "  cmpq %r10, %rsp\n"
+        "  je 1f\n"
+        "  movl $-1, %eax\n"
+        "1:\n"
+        "  ret\n"
+
+        /* [rsp]-modifying callees: neither may be elided */
+        ".p2align 4\n"
+        ".globl el_write_rsp\n"
+        "el_write_rsp:\n"
+        "  movq %rdx, (%rsp)\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl el_write_ptr\n"
+        "el_write_ptr:\n"
+        "  movq %rdx, (%rcx)\n"
+        "  ret\n"
+
+        /* el_rop_caller(mode): 0 overwrites [rsp] directly -> 111; 1 aliases [rsp] via rcx -> 222; -1 if elided */
+        ".p2align 4\n"
+        ".globl el_rop_caller\n"
+        "el_rop_caller:\n"
+        "  testl %ecx, %ecx\n"
+        "  jne 1f\n"
+        "  leaq el_rop_alt_direct(%rip), %rdx\n"
+        "  call el_write_rsp\n"
+        ".globl el_rop_write_rsp_ret\n"
+        "el_rop_write_rsp_ret:\n"
+        "  movl $-1, %eax\n"
+        "  ret\n"
+        "1:\n"
+        "  leaq -8(%rsp), %rcx\n"
+        "  leaq el_rop_alt_ptr(%rip), %rdx\n"
+        "  call el_write_ptr\n"
+        ".globl el_rop_write_ptr_ret\n"
+        "el_rop_write_ptr_ret:\n"
+        "  movl $-1, %eax\n"
+        "  ret\n"
+        "el_rop_alt_direct:\n"
+        "  movl $111, %eax\n"
+        "  ret\n"
+        "el_rop_alt_ptr:\n"
+        "  movl $222, %eax\n"
+        "  ret\n"
+
+        /* real Windows x64 SEH unwind through an elided faulting leaf into its caller */
+        ".p2align 4\n"
+        ".globl ex_c_seh\n"
+        "ex_c_seh:\n"
+        "  movl (%rcx), %eax\n"
+        "  ret\n"
+
+        ".p2align 4\n"
+        ".globl seh_caller\n"
+        ".seh_proc seh_caller\n"
+        "seh_caller:\n"
+        "  pushq %rbx\n"
+        "  .seh_pushreg %rbx\n"
+        "  subq $0x20, %rsp\n"
+        "  .seh_stackalloc 0x20\n"
+        "  .seh_endprologue\n"
+        "  movl %edx, %ebx\n"
+        "  call ex_c_seh\n"
+        ".globl seh_caller_ret\n"
+        "seh_caller_ret:\n"
+        "  addl %ebx, %eax\n"
+        "  addq $0x20, %rsp\n"
+        "  popq %rbx\n"
+        "  ret\n"
+        ".globl seh_caller_landing\n"
+        "seh_caller_landing:\n"
+        "  addl %ebx, %eax\n"
+        "  addq $0x20, %rsp\n"
+        "  popq %rbx\n"
+        "  ret\n"
+        "  .seh_handler seh_filter, @except\n"
+        ".seh_endproc\n");
 
 static int failed;
 
@@ -177,6 +354,7 @@ struct loop
 static const struct loop loops[] = {
     {"above", il_loop_above, il_leaf_above, il_loop_above_ret, il_loop_above_top},
     {"below", il_loop_below, il_leaf_below, il_loop_below_ret, il_loop_below_top},
+    {"pure", el_loop_pure, el_leaf_pure, el_loop_pure_ret, el_loop_pure_top},
 };
 
 #define SUSPENDS 1000
@@ -314,12 +492,12 @@ struct caller
 {
     const char *name;
     ex_fn fn;
-    const unsigned char *callee, *landing;
+    const unsigned char *callee, *ret, *landing;
 };
 
 static const struct caller callers[] = {
-    {"above", ex_b_above, ex_c_above, ex_b_above_landing},
-    {"below", ex_b_below, ex_c_below, ex_b_below_landing},
+    {"above", ex_b_above, ex_c_above, ex_b_above_ret, ex_b_above_landing},
+    {"below", ex_b_below, ex_c_below, ex_b_below_ret, ex_b_below_landing},
 };
 
 #define ROUNDS 1000
@@ -327,7 +505,7 @@ static const struct caller callers[] = {
 
 static volatile LONG resume;
 static const struct caller *current;
-static volatile LONG faults, wrong_address;
+static volatile LONG faults, wrong_address, wrong_frame;
 
 static LONG CALLBACK handler(EXCEPTION_POINTERS *e)
 {
@@ -337,6 +515,11 @@ static LONG CALLBACK handler(EXCEPTION_POINTERS *e)
     if (e->ContextRecord->Rip != (DWORD64)current->callee || e->ExceptionRecord->ExceptionAddress != (void *)current->callee)
     {
         wrong_address++;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (e->ContextRecord->Rsp != ex_b_rsp - 8 || *(const DWORD64 *)(uintptr_t)e->ContextRecord->Rsp != (DWORD64)current->ret)
+    {
+        wrong_frame++;
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (resume)
@@ -359,7 +542,7 @@ static void exceptions(const struct caller *c, int resuming)
     static const int value = 1000;
     current = c;
     resume = resuming;
-    faults = wrong_address = 0;
+    faults = wrong_address = wrong_frame = 0;
     int good = 0;
     for (int i = 0; i < ROUNDS; i++)
     {
@@ -376,15 +559,99 @@ static void exceptions(const struct caller *c, int resuming)
         good++;
     }
     current = NULL;
-    if (wrong_address || (!failed && faults != ROUNDS))
+    if (wrong_address || wrong_frame || (!failed && faults != ROUNDS))
     {
-        printf("gw2 test inlinecall: %s %s FAILED: %ld faults, %ld of them not at the callee's load %p\n", mode, c->name, faults, wrong_address,
-               (const void *)c->callee);
+        printf("gw2 test inlinecall: %s %s FAILED: %ld faults, %ld wrong address, %ld wrong frame at %p\n", mode, c->name, faults,
+               wrong_address, wrong_frame, (const void *)c->callee);
         failed = 1;
         return;
     }
     if (!failed)
-        printf("gw2 test inlinecall: %s %s: %d rounds, %ld faults at the callee's load\n", mode, c->name, good, faults);
+        printf("gw2 test inlinecall: %s %s: %d rounds, %ld faults at the callee's load with caller return slot intact\n", mode, c->name,
+               good, faults);
+}
+
+/* ---- real Windows x64 SEH unwind through an elided faulting leaf ---- */
+
+#define SEH_CAUGHT 0x5E41
+static volatile LONG seh_unwinds, seh_wrong;
+
+EXCEPTION_DISPOSITION seh_filter(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)ctx;
+    /* ignore unwind phase flags (EXCEPTION_UNWINDING | EXIT_UNWIND | TARGET_UNWIND | COLLIDED_UNWIND = 0x66) */
+    if ((rec->ExceptionFlags & 0x66) || rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
+        return ExceptionContinueSearch;
+    seh_unwinds++;
+    if (rec->ExceptionAddress != (void *)ex_c_seh || dc->ControlPc != (DWORD64)seh_caller_ret)
+    {
+        seh_wrong++;
+        return ExceptionContinueSearch;
+    }
+    CONTEXT unwind_ctx;
+    RtlUnwindEx(frame, (void *)(uintptr_t)seh_caller_landing, rec, (void *)(uintptr_t)SEH_CAUGHT, &unwind_ctx,
+                dc->HistoryTable);
+    return ExceptionContinueSearch;
+}
+
+static void seh_unwind_case(void)
+{
+    static volatile ex_fn call_seh = seh_caller;
+    static const int value = 1000;
+    seh_unwinds = seh_wrong = 0;
+    int good = 0;
+    for (int i = 0; i < ROUNDS; i++)
+    {
+        int ok = call_seh(&value, i);
+        int bad = call_seh(NULL, i);
+        if (ok != value + i || bad != SEH_CAUGHT + i)
+        {
+            printf("gw2 test inlinecall: seh FAILED at %d: returned %d and %d, wanted %d and %d\n", i, ok, bad, value + i,
+                   SEH_CAUGHT + i);
+            failed = 1;
+            break;
+        }
+        good++;
+    }
+    if (seh_wrong || (!failed && seh_unwinds != ROUNDS))
+    {
+        printf("gw2 test inlinecall: seh FAILED: %ld unwinds, %ld wrong address/controlpc\n", seh_unwinds, seh_wrong);
+        failed = 1;
+        return;
+    }
+    if (!failed)
+        printf("gw2 test inlinecall: seh: %d rounds, %ld Windows x64 SEH unwinds through elided leaf\n", good, seh_unwinds);
+}
+
+/* ---- safe leaves and [rsp]-modifying callees ---- */
+
+static void ret_elide_cases(void)
+{
+    static volatile safe_fn call_safe = el_safe_caller;
+    static volatile rop_fn call_rop = el_rop_caller;
+    int nonzero = 100, zero = 0;
+    for (int i = 0; i < ROUNDS; i++)
+    {
+        int a = call_safe(&nonzero, i);
+        int b = call_safe(&zero, i);
+        int want_a = 3 * i + 7 + nonzero + 5;
+        int want_b = 3 * i + 7 + 5;
+        if (a != want_a || b != want_b)
+        {
+            printf("gw2 test inlinecall: elide safe FAILED at %d: returned %d and %d, wanted %d and %d\n", i, a, b, want_a, want_b);
+            failed = 1;
+            return;
+        }
+        int r0 = call_rop(0);
+        int r1 = call_rop(1);
+        if (r0 != 111 || r1 != 222)
+        {
+            printf("gw2 test inlinecall: elide rop FAILED at %d: returned %d and %d, wanted 111 and 222\n", i, r0, r1);
+            failed = 1;
+            return;
+        }
+    }
+    printf("gw2 test inlinecall: elide: %d rounds, safe leaves and [rsp] overwrites passed\n", ROUNDS);
 }
 
 int main(void)
@@ -404,8 +671,15 @@ int main(void)
     } sites[] = {
         {"loop-above", il_loop_above_ret},
         {"loop-below", il_loop_below_ret},
+        {"loop-pure", el_loop_pure_ret},
         {"catch-above", ex_b_above_ret},
         {"catch-below", ex_b_below_ret},
+        {"seh-catch", seh_caller_ret},
+        {"pure", el_safe_pure_ret},
+        {"ro", el_safe_ro_ret},
+        {"ret8", el_safe_ret8_ret},
+        {"write-rsp", el_rop_write_rsp_ret},
+        {"write-ptr", el_rop_write_ptr_ret},
     };
     for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++)
         printf("gw2 test inlinecall: site %s %llx %llx\n", sites[i].name, (unsigned long long)sites[i].ret,
@@ -424,6 +698,10 @@ int main(void)
     for (int resuming = 0; resuming < 2 && !failed; resuming++)
         for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]) && !failed; i++)
             exceptions(&callers[i], resuming);
+    if (!failed)
+        seh_unwind_case();
+    if (!failed)
+        ret_elide_cases();
     if (failed)
         return 1;
     printf("gw2 test inlinecall: passed\n");

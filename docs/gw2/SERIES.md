@@ -65,6 +65,7 @@ How to read the columns:
 | `memcpy-tail` | 1 | A non-overlapping `rep movsb` (`|dst - src| >= 32`) copies the 1 to 31 bytes left after its 32-byte loop with a 16/8/4/2/1 `tbz` ladder in both directions instead of falling through to the byte-by-byte loop. Overlapping copies (`|dst - src| < 32`) keep the byte loop (ADR 0020, jdrly/gw2-on-mac#393). It came after the head this table was written against | `FEX_MEMCPYTAIL` (off) | not in 0.2.1 | None yet. Its dev list row is `=1` | In #175's busy span `rep movsb` held 1.0% of the game thread's samples (1,124), 232 of them on the byte tail loop, and `0x1418eb290` is the one hot unit that emits it (89 to 121 body instructions, 108 to 140 full unit). On my M5 Max the 16/8/4/2/1 ladder measured 3.7x to 6.15x faster than the byte loop. No number from play | **decide.** Never a default. The open case is `memcpy`'s rows in a sampler session |
 | `bittest-fold` | 1 | Single-bit `test` with `jz` or `jnz` (8, 16, 32 and 64-bit) and constant-bit `bt` or `btc` with `jc` or `jnc` fold into one `tbz` or `tbnz` when NZCV is dead on both exits (ADR 0021, jdrly/gw2-on-mac#454). It came after the head this table was written against | `FEX_BITTESTFOLD` (off) | not in 0.2.1 | None yet. Its dev list row is for me to file | On the 3,109 units of #175's busy span with `#408` inlining on, 1,015,586 host instructions become 1,013,056 (-2,530, -0.25%), and without inlining 908,145 become 905,877 (-2,268, -0.25%), with zero `IRValidation` errors. No number from play | **decide.** Never a default. The open case is fps on and off |
 | `copy-prop` | 1 | Intra-block copy propagation rewrites loads of a copied fixed GPR or FPR to read its source, removes the copy store when a later full-width non-inserting write overwrites the destination without an intervening barrier, reverts rewrites whose copy store survived, and collapses one-source `VZip(VDup, VDup)` `shufps` broadcasts into a single `VDup` (ADR 0022, jdrly/gw2-on-mac#455). It came after the head this table was written against | `FEX_COPYPROP` (off) | not in 0.2.1 | None yet. Its dev list row is for me to file | On the 3,109 units of #175's busy span with the dev switches on, 896,728 host instructions drop to 893,300 (-3,428, 228 units smaller, 4 up by 2 each, 0 IRValidation errors). `0x14017ee70` drops from 328 to 264 (-64), turning every `movaps` + `shufps` broadcast into one `dup`. In the local prototype on my M5 Max, `0x14017ee70` ran 1.48x faster (73.50 ms to 49.53 ms over 82M iterations). No number from play | **decide.** Never a default. The open case is a session and fps on and off |
+| `inline-ret-elide` | 1 | On ARM64EC, a single-site inlined leaf proven by an audited handler whitelist not to write memory, modify `rsp` or suspend inside its body keeps the call's return-address push for faults and SEH unwind and skips the return-address pop, compare and miss exit (ADR 0023, jdrly/gw2-on-mac#456). It came after the head this table was written against | `FEX_INLINERETELIDE` (off) | not in 0.2.1 | None yet. Its dev list row is `=1` | On the 3,197 units of #175's busy-span harness with `FEX_INLINECALLS=256` and #175's 1,232 sites, 183 of 983 inlined calls elide, cutting 2,958 host instructions (-0.30%, 993,171 to 990,213), 52 of them in `0x140a87000`, with 0 IRValidation errors. No number from play | **decide.** Never a default. The open case is cycles a frame and fps on and off with `FEX_INLINECALLS` |
 | `kept-0.3.1-history` | 31 | athei's 10 commits of the 0.3.1 base and my 21 on them, reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 30 |
 | `engine-move-merges` | 2 | `4af914c59`, with `597e7ccbedd`'s tree, and `35f3f2d0c` (#21), with `8a969bc74`'s | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
 
@@ -79,7 +80,7 @@ Numbers like #25 are this fork's pull requests. The triage is my workspace's
   builds and for `set fex mine`. `block-lookups` is the one topic with a result from play.
 - **Open:** `code-buffer`, `tso-syscalls`, `avx-hide`, `return-lookup`, `guest-address-literal`,
   `exit-fpcr`, `branch-fold`, `return-site-suspend`, `abi-flags`, `lookup-cache-unmark`,
-  `exit-doorbell`, `inline-calls`, `memcpy-tail`, `bittest-fold` and `copy-prop`. None has a number from play.
+  `exit-doorbell`, `inline-calls`, `memcpy-tail`, `bittest-fold`, `copy-prop` and `inline-ret-elide`. None has a number from play.
 
 ### Dropped
 
@@ -274,6 +275,7 @@ inline-calls
 memcpy-tail
 bittest-fold
 copy-prop
+inline-ret-elide
 engine-pins
 ```
 
@@ -308,6 +310,7 @@ inline-calls Calls: Hot direct calls compile into their caller's unit, behind a 
 memcpy-tail MemCpy: A non-overlapping rep movsb finishes without a byte loop, behind a switch
 bittest-fold Branches: Single-bit tests and CF branches fold into tbz and tbnz, behind a switch
 copy-prop Copy propagation: Intra-block register copies and one-source shufps broadcasts fold, behind a switch
+inline-ret-elide Calls: Single-site safe inlined leaves elide the return check, behind a switch
 upstream-shufps SHUFPS: Upstream's one-source SHUFPS takes PSHUFD's path (FEX-Emu 604f018 and b5a4954)
 engine-pins Engine pins: The check against Mach9 0.4.0's engine, my disk cache version and the regenerated listings
 ```

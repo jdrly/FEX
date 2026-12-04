@@ -100,6 +100,439 @@ void OpDispatchBuilder::LEAOp(OpcodeArgs) {
 
 void OpDispatchBuilder::NOPOp(OpcodeArgs) {}
 
+// GW2 on Mac (jdrly/gw2-on-mac#456): classify single-site inlined callees for FEX_INLINERETELIDE.
+//
+// Soundness invariant (ARM64EC only):
+//   The callee has a single call site in the unit (Sites.size() == 1), at least one ret, no entry points or
+//   SuspendCheck polls inside its blocks, no backward unconditional jmp (which would emit EmitSuspendInterruptCheck
+//   inside the callee), and every instruction comes from an audited read-only whitelist with no LOCK prefix, no calls,
+//   no memory writes (including arbitrary pointer stores that could alias [rsp_at_entry]), and no writes to rsp.
+//   Restricted to HostTypeEnum::Arm64ec because Linux async signal delivery can interrupt any host PC and sigreturn
+//   back to the same host PC after modifying [rsp]; on ARM64EC, suspends are cooperative and faults/VEH resume enter
+//   the dispatcher to compile a fresh non-inlined unit at the resumed RIP.
+//   The call always keeps Push(ReturnRIP), preserving stack guard-page growth, stack-overflow faults, #UD/#DE/memory
+//   fault frames, Windows x64 SEH leaf unwinding, and FEX_SMCCHECKS=full validation exits. Each ret skips Pop, the
+//   return-address compare, and the miss exit, emitting rsp += 8 (+ imm) and _Jump(ReturnSite, true).
+void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedBlockInformation* Info) {
+  InlineInfo = Info;
+  InlineRetElideCallees.clear();
+
+  if (!Info || !CTX->Config.InlineRetElide() || !Is64BitMode ||
+      CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
+    return;
+  }
+
+  using OpFn = X86Tables::OpDispatchPtr;
+  auto InList = [](OpFn Fn, const auto& List) {
+    return std::find(List.begin(), List.end(), Fn) != List.end();
+  };
+
+  auto DestWritesRSP = [](const X86Tables::DecodedOperand& Op) {
+    return Op.IsGPR() && Op.Data.GPR.GPR == X86State::REG_RSP;
+  };
+
+  // Matches CreateJumpBlocks' IR emission order: blocks >= Entry first in ascending order, then blocks < Entry.
+  auto BlockOrderLess = [this](uint64_t A, uint64_t B) {
+    const bool ABelow = A < Entry;
+    const bool BBelow = B < Entry;
+    if (ABelow != BBelow) {
+      return !ABelow;
+    }
+    return A < B;
+  };
+
+  // Read-only flags-only ops (Dest may be memory; never writes memory or any GPR).
+  static constexpr std::array<OpFn, 11> ReadOnlyFlagsOps = {
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPOp, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPOp, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::CMPOp, 1, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::TESTOp, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::TESTOp, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::TESTOp, 1, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::BTOp, 0, BTAction::BTNone>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::BTOp, 1, BTAction::BTNone>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::UCOMISxOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::UCOMISxOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::PTestOp,
+  };
+
+  // Integer ops that only write Dest (when Dest is GPR) and/or implicit RAX/RDX/flags, and never write memory when
+  // Dest is not memory.
+  static constexpr std::array<OpFn, 63> ReadOnlyIntOps = {
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_ADD, IR::IROps::OP_ATOMICFETCHADD, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_ADD, IR::IROps::OP_ATOMICFETCHADD, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_OR, IR::IROps::OP_ATOMICFETCHOR, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_OR, IR::IROps::OP_ATOMICFETCHOR, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_ANDWITHFLAGS, IR::IROps::OP_ATOMICFETCHAND, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_ANDWITHFLAGS, IR::IROps::OP_ATOMICFETCHAND, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_SUB, IR::IROps::OP_ATOMICFETCHSUB, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_SUB, IR::IROps::OP_ATOMICFETCHSUB, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_XOR, IR::IROps::OP_ATOMICFETCHXOR, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ALUOp, IR::IROps::OP_XOR, IR::IROps::OP_ATOMICFETCHXOR, 0, true>,
+    &OpDispatchBuilder::SecondaryALUOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ADCOp, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ADCOp, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ADCOp, 1, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SBBOp, 0, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SBBOp, 0, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SBBOp, 1, false>,
+    &OpDispatchBuilder::ADXOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::MOVGPROp, 0>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::MOVGPROp, 1>,
+    &OpDispatchBuilder::MOVZXOp,
+    &OpDispatchBuilder::MOVSXOp,
+    &OpDispatchBuilder::MOVSXDOp,
+    &OpDispatchBuilder::MOVBEOp,
+    &OpDispatchBuilder::INCOp,
+    &OpDispatchBuilder::DECOp,
+    &OpDispatchBuilder::NEGOp,
+    &OpDispatchBuilder::NOTOp,
+    &OpDispatchBuilder::BSWAPOp,
+    &OpDispatchBuilder::CMOVOp,
+    &OpDispatchBuilder::SETccOp,
+    &OpDispatchBuilder::IMUL1SrcOp,
+    &OpDispatchBuilder::IMUL2SrcOp,
+    &OpDispatchBuilder::MULOp,
+    &OpDispatchBuilder::IMULOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RotateOp, true, true, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RotateOp, false, true, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RotateOp, true, true, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RotateOp, false, true, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RotateOp, true, false, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RotateOp, false, false, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RCLOp, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RCLOp, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RCROp, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RCROp, true>,
+    &OpDispatchBuilder::RCLOp1Bit,
+    &OpDispatchBuilder::RCROp1Bit,
+    &OpDispatchBuilder::RCROp8x1Bit,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RCLSmallerOp, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::RCRSmallerOp, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SHLImmediateOp, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SHLImmediateOp, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SHRImmediateOp, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SHRImmediateOp, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ASHROp, true, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ASHROp, true, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ASHROp, false, false>,
+    &OpDispatchBuilder::SHLOp,
+    &OpDispatchBuilder::SHROp,
+    &OpDispatchBuilder::SHLDImmediateOp,
+    &OpDispatchBuilder::SHLDOp,
+    &OpDispatchBuilder::SHRDImmediateOp,
+    &OpDispatchBuilder::SHRDOp,
+  };
+
+  static constexpr std::array<OpFn, 15> ReadOnlyMiscIntOps = {
+    &OpDispatchBuilder::LEAOp,
+    &OpDispatchBuilder::XCHGRAXOp,
+    &OpDispatchBuilder::DIVOp,
+    &OpDispatchBuilder::IDIVOp,
+    &OpDispatchBuilder::BSFOp,
+    &OpDispatchBuilder::BSROp,
+    &OpDispatchBuilder::TZCNT,
+    &OpDispatchBuilder::LZCNT,
+    &OpDispatchBuilder::PopcountOp,
+    &OpDispatchBuilder::CRC32,
+    &OpDispatchBuilder::CDQOp,
+    &OpDispatchBuilder::CQOOp,
+    &OpDispatchBuilder::SAHFOp,
+    &OpDispatchBuilder::LAHFOp,
+    &OpDispatchBuilder::FLAGControlOp,
+  };
+
+  // SSE / vector ops that only write Dest (XMM or GPR when Dest.IsGPR()) and never write memory when Dest.IsGPR().
+  static constexpr std::array<OpFn, 129> ReadOnlyVecDestOps = {
+    &OpDispatchBuilder::MOVVectorUnalignedOp,
+    &OpDispatchBuilder::MOVVectorAlignedOp,
+    &OpDispatchBuilder::MOVSSOp,
+    &OpDispatchBuilder::MOVSDOp,
+    &OpDispatchBuilder::MOVLPOp,
+    &OpDispatchBuilder::MOVHPDOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::MOVQOp, VectorOpType::SSE>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::MOVBetweenGPR_FPR, VectorOpType::SSE>,
+    &OpDispatchBuilder::MOVDDUPOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VMOVSLDUPOp, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VMOVSHDUPOp, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::MOVMSKOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::MOVMSKOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::MOVMSKOpOne,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PExtrOp, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PExtrOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PExtrOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PINSROp, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PINSROp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PINSROp, OpSize::i32Bit>,
+    &OpDispatchBuilder::InsertPSOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertCVTGPR_To_FPR, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertCVTGPR_To_FPR, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::CVTFPR_To_GPR, OpSize::i32Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::CVTFPR_To_GPR, OpSize::i32Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::CVTFPR_To_GPR, OpSize::i64Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::CVTFPR_To_GPR, OpSize::i64Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertScalar_CVT_Float_To_Float, OpSize::i64Bit, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertScalar_CVT_Float_To_Float, OpSize::i32Bit, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Float_To_Float, OpSize::i64Bit, OpSize::i32Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Float_To_Float, OpSize::i32Bit, OpSize::i64Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Int_To_Float, OpSize::i32Bit, false, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Int_To_Float, OpSize::i32Bit, true, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Float_To_Int, OpSize::i32Bit, false, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Float_To_Int, OpSize::i32Bit, true, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Float_To_Int, OpSize::i64Bit, false, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::Vector_CVT_Float_To_Int, OpSize::i64Bit, true, false>,
+    &OpDispatchBuilder::VectorXOROp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VAND, OpSize::i128Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VAND, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VOR, OpSize::i128Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VOR, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUROp, IR::OP_VANDN, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFADD, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFADD, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFMUL, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFMUL, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFSUB, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFSUB, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFMIN, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFMIN, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFDIV, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFDIV, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFMAX, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFMAX, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VADD, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VADD, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VADD, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VADD, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSUB, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSUB, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSUB, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSUB, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VMUL, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VMUL, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPEQ, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPEQ, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPEQ, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPEQ, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPGT, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPGT, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPGT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VCMPGT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSMIN, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSMIN, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSMIN, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSMAX, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSMAX, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VSMAX, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VUMIN, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VUMIN, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VUMIN, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VUMAX, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VUMAX, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VUMAX, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorUnaryOp, IR::OP_VFSQRT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorUnaryOp, IR::OP_VFSQRT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorUnaryOp, IR::OP_VFRSQRT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorUnaryOp, IR::OP_VFRECP, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorUnaryOp, IR::OP_VABS, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorUnaryOp, IR::OP_VABS, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorUnaryOp, IR::OP_VABS, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFADDSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFADDSCALARINSERT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFMULSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFMULSCALARINSERT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFSUBSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFSUBSCALARINSERT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFMINSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFMINSCALARINSERT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFDIVSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFDIVSCALARINSERT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFMAXSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarInsertALUOp, IR::OP_VFMAXSCALARINSERT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarUnaryInsertALUOp, IR::OP_VFSQRTSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarUnaryInsertALUOp, IR::OP_VFSQRTSCALARINSERT, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarUnaryInsertALUOp, IR::OP_VFRSQRTSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorScalarUnaryInsertALUOp, IR::OP_VFRECPSCALARINSERT, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SHUFOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::SHUFOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::PSHUFDOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSHUFWOp, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSHUFWOp, true>,
+    &OpDispatchBuilder::PSHUFBOp,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKLOp, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKLOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKLOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKLOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKHOp, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKHOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKHOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PUNPCKHOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VFCMPOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VFCMPOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertScalarFCMPOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertScalarFCMPOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorRound, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorRound, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertScalarRound, OpSize::i32Bit>,
+  };
+
+  static constexpr std::array<OpFn, 36> ReadOnlyVecExtraOps = {
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::InsertScalarRound, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PACKSSOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PACKSSOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PACKUSOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PACKUSOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRLDOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRLDOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRLDOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRAOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRAOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSLL, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSLL, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSLL, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRLI, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRLI, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRLI, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRAIOp, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSRAIOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSLLI, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSLLI, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PSLLI, OpSize::i64Bit>,
+    &OpDispatchBuilder::PSRLDQ,
+    &OpDispatchBuilder::PSLLDQ,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i8Bit, OpSize::i16Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i8Bit, OpSize::i32Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i8Bit, OpSize::i64Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i16Bit, OpSize::i32Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i16Bit, OpSize::i64Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i32Bit, OpSize::i64Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i8Bit, OpSize::i16Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i8Bit, OpSize::i32Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i8Bit, OpSize::i64Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i16Bit, OpSize::i32Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i16Bit, OpSize::i64Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ExtendVectorElements, OpSize::i32Bit, OpSize::i64Bit, false>,
+    &OpDispatchBuilder::PAlignrOp,
+  };
+
+  static constexpr std::array<OpFn, 14> ReadOnlyVecBlendMulOps = {
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorBlend, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorBlend, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorBlend, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorVariableBlend, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorVariableBlend, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorVariableBlend, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::DPPOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::DPPOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PMULLOp, OpSize::i32Bit, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PMULLOp, OpSize::i32Bit, true>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PMULHW, false>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PMULHW, true>,
+    &OpDispatchBuilder::PMADDWD,
+    &OpDispatchBuilder::PSADBW,
+  };
+
+  for (const auto& [Callee, Sites] : Info->InlinedCalls) {
+    if (Sites.size() != 1) {
+      continue;
+    }
+
+    bool Safe = true;
+    bool HasRet = false;
+
+    for (const auto& Block : Info->Blocks) {
+      if (Block.InlineOrigin != Callee) {
+        continue;
+      }
+      if (Block.BlockStatus != FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS || !Block.NumInstructions ||
+          Block.IsEntryPoint || Block.SuspendCheck) {
+        Safe = false;
+        break;
+      }
+
+      for (size_t i = 0; i < Block.NumInstructions; ++i) {
+        const auto& Inst = Block.DecodedInstructions[i];
+        if (!Inst.TableInfo || !Inst.TableInfo->OpcodeDispatcher.OpDispatch) {
+          Safe = false;
+          break;
+        }
+        const OpFn Fn = Inst.TableInfo->OpcodeDispatcher.OpDispatch;
+        const auto TFlags = Inst.TableInfo->Flags;
+
+        if (Fn == &OpDispatchBuilder::RETOp) {
+          if (Inst.OP == 0xC3 || (Inst.OP == 0xC2 && Inst.Src[0].IsLiteral())) {
+            HasRet = true;
+            continue;
+          }
+          Safe = false;
+          break;
+        }
+        if (Fn == &OpDispatchBuilder::NOPOp || Fn == &OpDispatchBuilder::CondJUMPOp) {
+          continue;
+        }
+        if (Fn == &OpDispatchBuilder::JUMPOp) {
+          if (!Inst.Src[0].IsLiteral()) {
+            Safe = false;
+            break;
+          }
+          const uint64_t Target = Inst.PC + Inst.InstSize + Inst.Src[0].Literal();
+          if (!BlockOrderLess(Block.Entry, Target)) {
+            // Backward unconditional Jump emits EmitSuspendInterruptCheck() inside the callee.
+            Safe = false;
+            break;
+          }
+          continue;
+        }
+        if (Fn == &OpDispatchBuilder::INTOp) {
+          if (Inst.OP == 0xCC || (Inst.OP == 0xCD && Inst.Src[0].IsLiteral() && Inst.Src[0].Literal() == 0x29)) {
+            continue;
+          }
+          Safe = false;
+          break;
+        }
+
+        if ((Inst.Flags & X86Tables::DecodeFlags::FLAG_LOCK) ||
+            (TFlags & (X86Tables::InstFlags::FLAGS_CALL | X86Tables::InstFlags::FLAGS_SETS_RIP |
+                       X86Tables::InstFlags::FLAGS_BLOCK_END | X86Tables::InstFlags::FLAGS_MEM_OFFSET))) {
+          Safe = false;
+          break;
+        }
+
+        // Read-only flags-only ops (Dest may be memory; never writes memory or any GPR).
+        if (InList(Fn, ReadOnlyFlagsOps)) {
+          continue;
+        }
+
+        // Reject FLAGS_DEBUG_MEM_ACCESS for everything else (push/pop/string/bts/btr/btc/clzero/etc.).
+        if (TFlags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
+          Safe = false;
+          break;
+        }
+
+        // All remaining whitelisted ops write only Dest (or implicit RAX/RDX/flags), so Dest must not be memory or RSP.
+        if (!(Inst.Dest.IsNone() || Inst.Dest.IsGPR()) || DestWritesRSP(Inst.Dest)) {
+          Safe = false;
+          break;
+        }
+
+        if (InList(Fn, ReadOnlyIntOps) || InList(Fn, ReadOnlyMiscIntOps) || InList(Fn, ReadOnlyVecDestOps) ||
+            InList(Fn, ReadOnlyVecExtraOps) || InList(Fn, ReadOnlyVecBlendMulOps)) {
+          continue;
+        }
+
+        Safe = false;
+        break;
+      }
+      if (!Safe) {
+        break;
+      }
+    }
+
+    if (Safe && HasRet) {
+      InlineRetElideCallees.insert(Callee);
+    }
+  }
+}
+
 // GW2 on Mac (jdrly/gw2-on-mac#408): a call whose callee the decoder compiled into this unit is a jump to it, after
 // the push of its return address. It doesn't touch the call-return stack, and it polls nothing: the header of a loop
 // that contains it does.
@@ -133,11 +566,29 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     return false;
   }
   const auto GPRSize = GetGPROpSize();
-  Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
-  Ref NewRIP = Pop(GPRSize, SP);
   uint64_t Extra = 0;
   if (Op->OP == 0xC2) {
     Extra = Op->Src[0].Literal();
+  }
+  // GW2 on Mac (jdrly/gw2-on-mac#456): ARM64EC single-site safe leaf proven not to write memory, modify rsp or suspend
+  // inside its body. Keep the call's Push; skip Pop, the return-address compare, and the miss exit; jump straight back
+  // without a backward-jump poll (FindLoopsWithInlinedCalls already polls every loop header holding an inlined call).
+  if (Sites->second.size() == 1 && InlineRetElideCallees.contains(InlineOrigin)) {
+    Ref SP = LoadGPRRegister(X86State::REG_RSP);
+    SP = Add(GPRSize, SP, IR::OpSizeToSize(GPRSize) + Extra);
+    StoreGPRRegister(X86State::REG_RSP, SP);
+    CalculateDeferredFlags();
+    BlockSetRIP = true;
+    ABIFlagsDeadAtExit = CTX->ABIFlagsDead(Op->PC, FEXCore::Config::CONFIG_ABIFLAGS_RET);
+    FlushRegisterCache();
+    InvalidateABIFlags();
+    _Jump(GetNewJumpBlock(Sites->second[0]), true);
+    return true;
+  }
+
+  Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
+  Ref NewRIP = Pop(GPRSize, SP);
+  if (Extra) {
     SP = Add(GPRSize, SP, Extra);
   }
   StoreGPRRegister(X86State::REG_RSP, SP);

@@ -408,6 +408,7 @@ public:
     FEX_CONFIG_OPT(InlineCalls, INLINECALLS);
     FEX_CONFIG_OPT(InlineCallSites, INLINECALLSITES);
     FEX_CONFIG_OPT(MemCpyTail, MEMCPYTAIL);
+    FEX_CONFIG_OPT(InlineRetElide, INLINERETELIDE);
   } Config;
 
   bool SoftwareRNGEnabled() const {

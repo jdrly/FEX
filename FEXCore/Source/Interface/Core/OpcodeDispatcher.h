@@ -128,13 +128,14 @@ public:
     return it->second.BlockEntry;
   }
 
-  // GW2 on Mac (jdrly/gw2-on-mac#408): the unit's inlined calls, and the callee whose code the block being dispatched
-  // is, 0 for the unit's own code
-  void SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedBlockInformation* Info) {
-    InlineInfo = Info;
-  }
+  // GW2 on Mac (jdrly/gw2-on-mac#408, #456): the unit's inlined calls, and the callee whose code the block being
+  // dispatched is, 0 for the unit's own code
+  void SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedBlockInformation* Info);
   void SetInlineOrigin(uint64_t Origin) {
     InlineOrigin = Origin;
+  }
+  bool IsInlineRetElided(uint64_t Callee) const {
+    return InlineRetElideCallees.contains(Callee);
   }
 
   void SetNewBlockIfChanged(uint64_t RIP) {
@@ -2685,6 +2686,10 @@ private:
   bool Multiblock {};
   const FEXCore::Frontend::Decoder::DecodedBlockInformation* InlineInfo {};
   uint64_t InlineOrigin {};
+  // FEX_INLINERETELIDE (jdrly/gw2-on-mac#456): ARM64EC single-site inlined leaves proven not to write memory, modify
+  // rsp or suspend inside their body. The call still pushes the return address (preserving stack guard faults, #UD and
+  // Windows x64 SEH unwinding), and each ret skips Pop, the compare and the miss exit.
+  fextl::set<uint64_t> InlineRetElideCallees;
   bool InlinedCall(const X86Tables::DecodedOp& Op, uint64_t Target);
   bool InlinedRet(const X86Tables::DecodedOp& Op);
   bool Is64BitMode {};

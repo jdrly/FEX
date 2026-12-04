@@ -102,6 +102,7 @@ private:
   uint64_t CurrentRIPParse {};
   bool ConsumingDisassembly {};
   bool KeepExit {};
+  bool KeepAll {};
   InstructionData CurrentStats {};
 
   ssize_t HeaderSize {-1};
@@ -161,12 +162,14 @@ bool CodeSizeValidation::ParseMessage(const char* Message) {
       CurrentStats.second.erase(CurrentStats.second.begin(), CurrentStats.second.begin() + HeaderSize);
     }
     // Find the first `udf #0x420f` and remove everything from that point onward.
-    auto EraseBegin = std::find(CurrentStats.second.begin(), CurrentStats.second.end(), "udf #0x420f");
-    if (KeepExit) {
-      // The other way round: keep only what follows the marker, the instruction's exit (jdrly/gw2-on-mac#343)
-      CurrentStats.second.erase(CurrentStats.second.begin(), EraseBegin == CurrentStats.second.end() ? EraseBegin : EraseBegin + 1);
-    } else {
-      CurrentStats.second.erase(EraseBegin, CurrentStats.second.end());
+    if (!KeepAll) {
+      auto EraseBegin = std::find(CurrentStats.second.begin(), CurrentStats.second.end(), "udf #0x420f");
+      if (KeepExit) {
+        // The other way round: keep only what follows the marker, the instruction's exit (jdrly/gw2-on-mac#343)
+        CurrentStats.second.erase(CurrentStats.second.begin(), EraseBegin == CurrentStats.second.end() ? EraseBegin : EraseBegin + 1);
+      } else {
+        CurrentStats.second.erase(EraseBegin, CurrentStats.second.end());
+      }
     }
     CurrentStats.first.HostCodeInstructions = CurrentStats.second.size();
     return false;
@@ -263,6 +266,36 @@ void CodeSizeValidation::CalculateBaseStats(FEXCore::Context::Context* CTX, FEXC
       }
       fextl::fmt::print("\n");
     }
+  }
+
+  // My fork's runner reports two inlined single-site leaves under ARM64EC with FEX_INLINECALLS set and
+  // FEX_INLINERETELIDE off, on and unset (jdrly/gw2-on-mac#456): a read-only leaf whose return check and miss exit
+  // elide while its call-site push stays, and a pointer-writing callee that must keep the full return check.
+  if (Is64Bit && getenv("FEX_INLINECALLS")) {
+    constexpr static struct {
+      const char* Name;
+      uint8_t Code[14];
+    } InlineProbes[] = {
+      // call +6; ret; int3*5; mov eax, [rcx]; ret
+      {"safe", {0xe8, 0x06, 0x00, 0x00, 0x00, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x8b, 0x01, 0xc3}},
+      // call +6; ret; int3*5; mov [rcx], eax; ret
+      {"write", {0xe8, 0x06, 0x00, 0x00, 0x00, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x89, 0x01, 0xc3}},
+    };
+    KeepAll = true;
+    for (const auto& Probe : InlineProbes) {
+      auto Stats = CompileAndGetStats(CTX, Thread, Probe.Code, sizeof(Probe.Code), 16);
+      // JIT.cpp ends every block with an 8-byte SYMBOL_LITERAL_EXITFUNCTION_LINKER pointer (two 32-bit words) whose
+      // host address changes across runs; drop those two trailing words so the emitted instructions compare cleanly.
+      if (Stats.second.size() >= 2) {
+        Stats.second.resize(Stats.second.size() - 2);
+      }
+      fextl::fmt::print("Inline ret {}: {} instructions:", Probe.Name, Stats.second.size());
+      for (const auto& Line : Stats.second) {
+        fextl::fmt::print(" [{}]", Line.c_str());
+      }
+      fextl::fmt::print("\n");
+    }
+    KeepAll = false;
   }
 
   SetupInfoDisabled = false;
@@ -646,6 +679,13 @@ int main(int argc, char** argv, char** const envp) {
   if (const char* CopyProp = getenv("FEX_COPYPROP")) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_COPYPROP, CopyProp);
   }
+  // and the inline ret-elide probes with these set (jdrly/gw2-on-mac#456)
+  if (const char* InlineCalls = getenv("FEX_INLINECALLS")) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS, InlineCalls);
+  }
+  if (const char* InlineRetElide = getenv("FEX_INLINERETELIDE")) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINERETELIDE, InlineRetElide);
+  }
 
   // Host feature override. Only supports overriding SVE width.
   enum HostFeatures {
@@ -824,6 +864,9 @@ int main(int argc, char** argv, char** const envp) {
   {
     auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
     HostFeatures.IsInstCountCI = true;
+    if (TestHeaderData->Bitness == 64 && getenv("FEX_INLINECALLS")) {
+      HostFeatures.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
+    }
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 
