@@ -11,7 +11,7 @@
       "AFP",
       "MOPS"
     ],
-    "BinaryCacheVersion": 68
+    "BinaryCacheVersion": 69
   },
   "Comment": [
     "jdrly/gw2-on-mac#454: the code of BitTestFold.json without FEX_BITTESTFOLD. None of the single-bit tests or bt",

@@ -1,0 +1,192 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "AFP",
+      "MOPS",
+      "TPIDRRO"
+    ],
+    "BinaryCacheVersion": 69
+  },
+  "Comment": [
+    "jdrly/gw2-on-mac#455: the code of CopyProp.json without FEX_COPYPROP. Every movaps+shufps broadcast",
+    "stays mov+dup+dup+zip1 and the dead GPR copy stays."
+  ],
+  "Instructions": {
+    "movaps + shufps 0x00 broadcast": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movaps xmm1, xmm0",
+        "shufps xmm1, xmm0, 0x00"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v16.16b",
+        "dup v2.4s, v17.s[0]",
+        "dup v3.4s, v16.s[0]",
+        "zip1 v17.2d, v2.2d, v3.2d"
+      ]
+    },
+    "movaps + shufps 0x55 broadcast": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movaps xmm1, xmm0",
+        "shufps xmm1, xmm0, 0x55"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v16.16b",
+        "dup v2.4s, v17.s[1]",
+        "dup v3.4s, v16.s[1]",
+        "zip1 v17.2d, v2.2d, v3.2d"
+      ]
+    },
+    "movaps + shufps 0xAA broadcast": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movaps xmm1, xmm0",
+        "shufps xmm1, xmm0, 0xAA"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v16.16b",
+        "dup v2.4s, v17.s[2]",
+        "dup v3.4s, v16.s[2]",
+        "zip1 v17.2d, v2.2d, v3.2d"
+      ]
+    },
+    "movaps + shufps 0xFF broadcast": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movaps xmm1, xmm0",
+        "shufps xmm1, xmm0, 0xFF"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v16.16b",
+        "dup v2.4s, v17.s[3]",
+        "dup v3.4s, v16.s[3]",
+        "zip1 v17.2d, v2.2d, v3.2d"
+      ]
+    },
+    "GPR copy chain overwritten": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov rbx, rax",
+        "add rcx, rbx",
+        "mov rbx, rdx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x6, x4",
+        "eor x27, x7, x6",
+        "adds x26, x7, x6",
+        "mov x7, x26",
+        "cfinv",
+        "mov x6, x5"
+      ]
+    },
+    "faulting load preserves copy store": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movaps xmm1, xmm0",
+        "movaps xmm2, [rdi]",
+        "shufps xmm1, xmm0, 0x55"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v16.16b",
+        "ldr q18, [x11]",
+        "dup v2.4s, v17.s[1]",
+        "dup v3.4s, v16.s[1]",
+        "zip1 v17.2d, v2.2d, v3.2d"
+      ]
+    },
+    "partial-width write preserves copy": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "mov rbx, rax",
+        "mov bl, cl",
+        "add rdx, rbx"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x6, x4",
+        "bfxil x6, x7, #0, #8",
+        "eor x27, x5, x6",
+        "adds x26, x5, x6",
+        "cfinv",
+        "mov x5, x26"
+      ]
+    },
+    "scalar insert preserves copy": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movaps xmm0, xmm6",
+        "mulss xmm0, xmm6"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v16.16b, v22.16b",
+        "fmul s0, s22, s22",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "xchg does not record stale alias": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "xchg rax, rbx",
+        "add rcx, rax"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x20, x6",
+        "mov x6, x4",
+        "mov x4, x20",
+        "eor x27, x7, x4",
+        "adds x26, x7, x4",
+        "cfinv",
+        "mov x7, x26"
+      ]
+    },
+    "rdpid preserves copy store": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 22,
+      "x86Insts": [
+        "mov rbx, rdi",
+        "rdpid rax",
+        "mov rbx, rsi"
+      ],
+      "ExpectedArm64ASM": [
+        "mov x6, x11",
+        "mrs x0, nzcv",
+        "str w0, [x28, #1032]",
+        "str x25, [x28, #176]",
+        "str x8, [x28, #64]",
+        "mov w0, #0x100",
+        "str x0, [x28, #1288]",
+        "sub sp, sp, #0x10 (16)",
+        "mov w8, #0xa8",
+        "mov x0, sp",
+        "add x1, sp, #0x4 (4)",
+        "svc #0x0",
+        "ldp w0, w1, [sp]",
+        "add sp, sp, #0x10 (16)",
+        "ldr x25, [x28, #176]",
+        "ldr w8, [x28, #1032]",
+        "msr nzcv, x8",
+        "ldr x8, [x28, #64]",
+        "str xzr, [x28, #1288]",
+        "orr x20, x0, x1, lsl #12",
+        "mov w4, w20",
+        "mov x6, x10"
+      ]
+    }
+  }
+}

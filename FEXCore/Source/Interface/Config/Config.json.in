@@ -936,6 +936,15 @@
           "A single-bit test and its jz or jnz, and a constant-bit bt and its jc or jnc, fold into one tbz or tbnz",
           "when the flags are dead after the jump."
         ]
+      },
+      "CopyProp": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Propagates intra-block register-to-register copies, drops a dead copy store before a full-width overwrite,",
+          "and collapses a one-source VZip of two identical VDupElements into a single VDupElement."
+        ]
       }
     }
   },

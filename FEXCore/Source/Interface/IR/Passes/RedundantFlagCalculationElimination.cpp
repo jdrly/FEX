@@ -9,6 +9,7 @@ $end_info$
 #include "Interface/IR/IREmitter.h"
 #include "Interface/IR/Passes.h"
 #include "Interface/IR/PassManager.h"
+#include "Interface/IR/RegisterAllocationData.h"
 
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/IR/IR.h>
@@ -164,10 +165,12 @@ private:
   CondClass X86ToArmFloatCond(CondClass X86);
   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+  void PropagateCopies(IREmitter* IREmit, IRListView& CurrentIR);
 
-  // GW2 on Mac (jdrly/gw2-on-mac#395, #454)
+  // GW2 on Mac (jdrly/gw2-on-mac#395, #454, #455)
   FEX_CONFIG_OPT(FoldBranchPastMarkers, FOLDBRANCHPASTMARKERS);
   FEX_CONFIG_OPT(BitTestFold, BITTESTFOLD);
+  FEX_CONFIG_OPT(CopyProp, COPYPROP);
 };
 
 unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond) {
@@ -930,6 +933,308 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
   if (CurrentIR.GetHeader()->ReadsParity) {
     OptimizeParity(IREmit, CurrentIR, CFG);
+  }
+
+  if (CopyProp()) {
+    PropagateCopies(IREmit, CurrentIR);
+  }
+}
+
+// GW2 on Mac (jdrly/gw2-on-mac#455): intra-block copy propagation, dead copy-store
+// elimination, and one-source VZip(VDupElement, VDupElement) broadcast collapse.
+//
+// Before RegisterAllocationPass, OP_LOADREGISTER's guest register lives in
+// IROp_LoadRegister::Class/Reg (Node->Reg is unpopulated), whereas OP_STOREREGISTER's
+// destination PhysicalRegister is written to Node->Reg at IR emission time (matching
+// RegisterAllocationPass::DecodeSRAReg). Any op that can fault, trap, call out, or
+// touch non-SRA state is a full barrier so neither dead-store removal nor copy
+// propagation nor VZip collapse crosses a fault or signal boundary.
+static PhysicalRegister DecodeLoadReg(const IROp_Header* H) {
+  const auto* L = H->C<IR::IROp_LoadRegister>();
+  if (L->Reg >= 32) {
+    return PhysicalRegister::Invalid();
+  }
+  if (L->Class == RegClass::FPR) {
+    return PhysicalRegister {RegClass::FPRFixed, static_cast<uint8_t>(L->Reg)};
+  }
+  if (L->Class == RegClass::GPR) {
+    return PhysicalRegister {RegClass::GPRFixed, static_cast<uint8_t>(L->Reg)};
+  }
+  return PhysicalRegister::Invalid();
+}
+
+static PhysicalRegister DecodeStoreReg(Ref N) {
+  const PhysicalRegister Reg(N);
+  const auto Class = Reg.AsRegClass();
+  if (Class == RegClass::GPRFixed || Class == RegClass::FPRFixed) {
+    return Reg;
+  }
+  return PhysicalRegister::Invalid();
+}
+
+static bool IsCopyPropBarrier(IROps Op) {
+  // Guest memory loads and host-syscall ops that IR.json does not mark HasSideEffects
+  // can still fault or expose guest register state on syscall return.
+  if (Op == OP_VBROADCASTFROMMEM || Op == OP_LOADMEMX87SVEOPTPREDICATE || Op == OP_PROCESSORID) {
+    return true;
+  }
+
+  if (!IR::HasSideEffects(Op)) {
+    return false;
+  }
+
+  // Pure register/flag updates and zero-code metadata markers cannot fault or
+  // observe guest registers. Every other HasSideEffects op is a full barrier.
+  switch (Op) {
+  case OP_STOREREGISTER:
+  case OP_STOREPF:
+  case OP_STOREAF:
+  case OP_GUESTOPCODE:
+  case OP_INVALIDATEFLAGS:
+  case OP_INLINECONSTANT:
+  case OP_INLINEENTRYPOINTOFFSET:
+  case OP_TESTNZ:
+  case OP_TESTZ:
+  case OP_SUBNZCV:
+  case OP_ADDNZCV:
+  case OP_ADCNZCV:
+  case OP_SBBNZCV:
+  case OP_CONDADDNZCV:
+  case OP_CONDSUBNZCV:
+  case OP_CMPPAIRZ:
+  case OP_RMIFNZCV:
+  case OP_CARRYINVERT:
+  case OP_AXFLAG:
+  case OP_ANDWITHFLAGS:
+  case OP_ADDWITHFLAGS:
+  case OP_SUBWITHFLAGS:
+  case OP_ADCWITHFLAGS:
+  case OP_ADCZEROWITHFLAGS:
+  case OP_SBBWITHFLAGS:
+  case OP_SHIFTFLAGS:
+  case OP_ROTATEFLAGS:
+  case OP_STORENZCV:
+  case OP_SETSMALLNZV: return false;
+  default: return true;
+  }
+}
+
+static bool IsPartialInsertOp(IROps Op) {
+  // Partial-width and scalar-insert ops preserve upper bits of their destination,
+  // so deleting an earlier copy store into that destination just forces the insert
+  // op (or RA when both inputs read the same source) to emit a copy of its own.
+  switch (Op) {
+  case OP_BFI:
+  case OP_BFXIL:
+  case OP_VINSELEMENT:
+  case OP_VINSGPR:
+  case OP_VFADDSCALARINSERT:
+  case OP_VFSUBSCALARINSERT:
+  case OP_VFMULSCALARINSERT:
+  case OP_VFDIVSCALARINSERT:
+  case OP_VFMINSCALARINSERT:
+  case OP_VFMAXSCALARINSERT:
+  case OP_VFSQRTSCALARINSERT:
+  case OP_VFRSQRTSCALARINSERT:
+  case OP_VFRECPSCALARINSERT:
+  case OP_VFTOFSCALARINSERT:
+  case OP_VSTOFVECTORINSERT:
+  case OP_VSTOFGPRINSERT:
+  case OP_VFTOISCALARINSERT:
+  case OP_VFCMPSCALARINSERT:
+  case OP_VFMLASCALARINSERT:
+  case OP_VFMLSSCALARINSERT:
+  case OP_VFNMLASCALARINSERT:
+  case OP_VFNMLSSCALARINSERT: return true;
+  default: return false;
+  }
+}
+
+void DeadFlagCalculationEliminination::PropagateCopies(IREmitter* IREmit, IRListView& CurrentIR) {
+  struct CopyInfo {
+    Ref StoreNode {};
+    uint32_t CopyId {};
+    uint8_t SrcRegRaw {};
+    uint8_t SrcIndex {};
+    OpSize Size {OpSize::iInvalid};
+  };
+
+  struct RewriteEntry {
+    Ref LoadNode;
+    uint32_t CopyId;
+    uint8_t OrigReg;
+  };
+
+  fextl::vector<uint32_t> LoadEpoch(CurrentIR.GetSSACount(), 0);
+  fextl::vector<bool> CopyEliminated;
+  fextl::vector<RewriteEntry> Rewrites;
+  uint32_t CurrentEpoch = 1;
+
+  for (auto [Block, _] : CurrentIR.GetBlocks()) {
+    auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    std::array<CopyInfo, 256> Copies {};
+    std::array<uint32_t, 256> RegEpoch {};
+    uint32_t BarrierEpoch = ++CurrentEpoch;
+    CopyEliminated.clear();
+    Rewrites.clear();
+
+    auto CurrentRegEpoch = [&](uint8_t RegRaw) -> uint32_t {
+      return std::max(RegEpoch[RegRaw], BarrierEpoch);
+    };
+
+    auto ClearAllCopies = [&]() {
+      for (auto& C : Copies) {
+        C.StoreNode = nullptr;
+      }
+    };
+
+    auto ClearCopiesTouching = [&](uint8_t RegRaw) {
+      Copies[RegRaw].StoreNode = nullptr;
+      for (auto& C : Copies) {
+        if (C.StoreNode && C.SrcRegRaw == RegRaw) {
+          C.StoreNode = nullptr;
+        }
+      }
+    };
+
+    auto It = CurrentIR.at(BlockIROp->Begin);
+    auto End = CurrentIR.at(BlockIROp->Last);
+    while (It != End) {
+      auto [Node, Hdr] = It();
+      auto NextIt = It;
+      ++NextIt;
+      const auto Op = Hdr->Op;
+
+      if (IsCopyPropBarrier(Op)) {
+        ClearAllCopies();
+        BarrierEpoch = ++CurrentEpoch;
+        It = NextIt;
+        continue;
+      }
+
+      // Rewrite OP_LOADREGISTER of a copied fixed register to read the source directly.
+      // On a size mismatch, drop the copy entry so the copy StoreRegister stays live.
+      if (Op == OP_LOADREGISTER) {
+        PhysicalRegister R = DecodeLoadReg(Hdr);
+        if (!R.IsInvalid()) {
+          if (Copies[R.Raw].StoreNode) {
+            if (Copies[R.Raw].Size == Hdr->Size) {
+              Rewrites.push_back({Node, Copies[R.Raw].CopyId, R.Reg});
+              Hdr->CW<IR::IROp_LoadRegister>()->Reg = Copies[R.Raw].SrcIndex;
+              R = PhysicalRegister {R.AsRegClass(), Copies[R.Raw].SrcIndex};
+            } else {
+              Copies[R.Raw].StoreNode = nullptr;
+            }
+          }
+          LoadEpoch[CurrentIR.GetID(Node).Value] = CurrentRegEpoch(R.Raw);
+        }
+        It = NextIt;
+        continue;
+      }
+
+      // Collapse VZip(i128, i64, VDupElement(i128, i32, S0, idx), VDupElement(i128, i32, S1, idx))
+      // into a single VDupElement when S0 and S1 hold the same vector value.
+      if (Op == OP_VZIP && Hdr->Size == OpSize::i128Bit && Hdr->ElementSize == OpSize::i64Bit) {
+        Ref N0 = CurrentIR.GetNode(Hdr->Args[0]);
+        Ref N1 = CurrentIR.GetNode(Hdr->Args[1]);
+        auto H0 = CurrentIR.GetOp<IR::IROp_Header>(Hdr->Args[0]);
+        auto H1 = CurrentIR.GetOp<IR::IROp_Header>(Hdr->Args[1]);
+        if (H0->Op == OP_VDUPELEMENT && H1->Op == OP_VDUPELEMENT && H0->Size == OpSize::i128Bit &&
+            H1->Size == OpSize::i128Bit && H0->ElementSize == OpSize::i32Bit && H1->ElementSize == OpSize::i32Bit) {
+          auto D0 = H0->C<IR::IROp_VDupElement>();
+          auto D1 = H1->C<IR::IROp_VDupElement>();
+          if (D0->Index == D1->Index) {
+            Ref S0 = CurrentIR.GetNode(D0->Vector);
+            Ref S1 = CurrentIR.GetNode(D1->Vector);
+            auto SH0 = CurrentIR.GetOp<IR::IROp_Header>(D0->Vector);
+            auto SH1 = CurrentIR.GetOp<IR::IROp_Header>(D1->Vector);
+            bool SameVec = (S0 == S1);
+            if (!SameVec && SH0->Op == OP_LOADREGISTER && SH1->Op == OP_LOADREGISTER && SH0->Size == SH1->Size) {
+              const PhysicalRegister R0 = DecodeLoadReg(SH0);
+              const PhysicalRegister R1 = DecodeLoadReg(SH1);
+              const uint32_t E0 = LoadEpoch[CurrentIR.GetID(S0).Value];
+              const uint32_t E1 = LoadEpoch[CurrentIR.GetID(S1).Value];
+              SameVec = !R0.IsInvalid() && R0.Raw == R1.Raw && E0 != 0 && E0 == E1;
+            }
+            if (SameVec && Node->GetUses() > 0) {
+              IREmit->ReplaceAllUsesWithRange(Node, N1, NextIt, End);
+              IREmit->Remove(Node);
+              if (N0->GetUses() == 0) {
+                IREmit->Remove(N0);
+                if (SH0->Op == OP_LOADREGISTER && S0->GetUses() == 0) {
+                  IREmit->Remove(S0);
+                }
+              }
+              It = NextIt;
+              continue;
+            }
+          }
+        }
+      }
+
+      if (Op == OP_STOREREGISTER) {
+        const PhysicalRegister Dst = DecodeStoreReg(Node);
+        if (Dst.IsInvalid()) {
+          ClearAllCopies();
+          BarrierEpoch = ++CurrentEpoch;
+          It = NextIt;
+          continue;
+        }
+
+        const uint8_t DstReg = Dst.Raw;
+        Ref ValNode = CurrentIR.GetNode(Hdr->Args[0]);
+        auto ValHdr = CurrentIR.GetOp<IR::IROp_Header>(Hdr->Args[0]);
+
+        // Overwriting DstReg with a full-width non-inserting value kills a prior copy store
+        // when no barrier or unmatched read intervened.
+        if (Copies[DstReg].StoreNode && Copies[DstReg].Size == Hdr->Size && Copies[DstReg].StoreNode->GetUses() == 0 &&
+            !IsPartialInsertOp(ValHdr->Op)) {
+          Ref OldStore = Copies[DstReg].StoreNode;
+          auto OldHdr = CurrentIR.GetOp<IR::IROp_Header>(OldStore);
+          Ref OldVal = CurrentIR.GetNode(OldHdr->Args[0]);
+          auto OldValHdr = CurrentIR.GetOp<IR::IROp_Header>(OldHdr->Args[0]);
+          CopyEliminated[Copies[DstReg].CopyId] = true;
+          IREmit->Remove(OldStore);
+          if (OldValHdr->Op == OP_LOADREGISTER && OldVal->GetUses() == 0) {
+            IREmit->Remove(OldVal);
+          }
+        }
+        ClearCopiesTouching(DstReg);
+        RegEpoch[DstReg] = ++CurrentEpoch;
+
+        // Record a new copy if this StoreRegister stores an up-to-date LoadRegister of a
+        // different fixed register with the same class and size.
+        if (ValHdr->Op == OP_LOADREGISTER && ValHdr->Size == Hdr->Size) {
+          const PhysicalRegister Src = DecodeLoadReg(ValHdr);
+          const uint32_t ValEpoch = LoadEpoch[CurrentIR.GetID(ValNode).Value];
+          if (!Src.IsInvalid() && Src.AsRegClass() == Dst.AsRegClass() && Src.Raw != DstReg &&
+              ValEpoch != 0 && ValEpoch == CurrentRegEpoch(Src.Raw)) {
+            const uint32_t CopyId = static_cast<uint32_t>(CopyEliminated.size());
+            CopyEliminated.push_back(false);
+            Copies[DstReg] = {Node, CopyId, Src.Raw, Src.Reg, Hdr->Size};
+          }
+        }
+      }
+
+      It = NextIt;
+    }
+
+    // Revert load rewrites whose copy StoreRegister survived, so two-address ops such as
+    // scalar-insert keep reading their tied destination instead of emitting a duplicate mov.
+    for (const auto& RW : Rewrites) {
+      if (!CopyEliminated[RW.CopyId] && RW.LoadNode->GetUses() > 0) {
+        CurrentIR.GetOp<IR::IROp_Header>(RW.LoadNode)->CW<IR::IROp_LoadRegister>()->Reg = RW.OrigReg;
+      }
+    }
+
+    // Clean up any 0-use OP_LOADREGISTER left in this block.
+    for (auto CIt = CurrentIR.at(BlockIROp->Begin); CIt != End;) {
+      auto [CNode, CHdr] = CIt();
+      ++CIt;
+      if (CHdr->Op == OP_LOADREGISTER && CNode->GetUses() == 0) {
+        IREmit->Remove(CNode);
+      }
+    }
   }
 }
 
