@@ -305,6 +305,20 @@ def structural_gate(mine, theirs, r):
     return f"structural, {len(differ)} of {len(ft)} functions differ from the engine's file"
 
 
+# Extra Mach-O imports my fork's unixlib adds over the engine's commit (patched compare only;
+# baseline stays strictly equal to the engine's imports).
+PATCHED_MACHO_EXTRA_IMPORTS = {
+    # jdrly/gw2-on-mac#410 (FEX_SUSPENDWITHOUTPOLL): SIGUSR1 wrapper and refcounted per-thread state.
+    "calloc": "/usr/lib/libSystem.B.dylib",
+    "free": "/usr/lib/libSystem.B.dylib",
+    "pthread_getspecific": "/usr/lib/libSystem.B.dylib",
+    "pthread_key_create": "/usr/lib/libSystem.B.dylib",
+    "pthread_key_delete": "/usr/lib/libSystem.B.dylib",
+    "pthread_setspecific": "/usr/lib/libSystem.B.dylib",
+    "sigaction": "/usr/lib/libSystem.B.dylib",
+}
+
+
 def macho_checks(mine, theirs, r, baseline, gate="strict"):
     r.check(mine.filetype == theirs.filetype == 6, "a dylib, as the engine's", "not a dylib like the engine's")
     r.check(mine.install_name == theirs.install_name, f"install name `{mine.install_name}`",
@@ -320,9 +334,22 @@ def macho_checks(mine, theirs, r, baseline, gate="strict"):
     if mine.imports == theirs.imports:
         r.ok(f"imports the engine's {len(theirs.imports)} symbols from the same libraries")
     else:
-        diff = {f"{n} ({mine.imports.get(n)} / {theirs.imports.get(n)})"
-                for n in set(mine.imports) | set(theirs.imports) if mine.imports.get(n) != theirs.imports.get(n)}
-        r.fail(f"imports differ (mine / the engine's): {listing(diff)}")
+        allowed_extra = {} if baseline else PATCHED_MACHO_EXTRA_IMPORTS
+        bad = set()
+        extra = []
+        for n in set(mine.imports) | set(theirs.imports):
+            ml, tl = mine.imports.get(n), theirs.imports.get(n)
+            if ml == tl:
+                continue
+            if tl is None and allowed_extra.get(n) == ml:
+                extra.append(n)
+            else:
+                bad.add(f"{n} ({ml} / {tl})")
+        if not bad:
+            r.ok(f"imports the engine's {len(theirs.imports)} symbols from the same libraries, plus "
+                 f"{len(extra)} allowed patched imports: {listing(extra)}")
+        else:
+            r.fail(f"imports differ (mine / the engine's): {listing(bad)}")
     if not baseline:
         return None
     if gate == "structural":

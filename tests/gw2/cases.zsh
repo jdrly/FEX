@@ -631,6 +631,21 @@ icacheon=FEX_INDIRECTCALLCACHE=1
 check indirectcache both 120 indirectcache.exe "$indirectcache"
 check indirectcache-on mine 120 indirectcache.exe "$indirectcache" $icacheon
 
+# jdrly/gw2-on-mac#410: FEX_SUSPENDWITHOUTPOLL, under which the ARM64EC JIT emits no doorbell poll
+# at block entries, backward jumps or inlined loop headers, and FEXUnixLib wraps Wine's SIGUSR1
+# handler to advance interrupted JIT threads out-of-line to the next guest basic-block boundary.
+# suspfree.exe runs 1,000 suspends each on call-free conditional-je, unconditional-jmp, lock xaddq,
+# rep movsb and cpuid tight loops, plus 200 live GetThreadContext calls and SetThreadContext Rip
+# redirection. suspfree-noatomics forces LL/SC instead of LSE on Apple Silicon. Without the switch
+# only the jmp-loop and its SetThreadContext case run (stock FEX emits no poll in a call-free
+# conditional loop).
+suspfree='gw2 test suspfree: passed'
+suspfreeon=FEX_SUSPENDWITHOUTPOLL=1
+check suspfree both 60 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=jmp-only
+check suspfree-on mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon
+check suspfree-on-noatomics mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon FEX_HOSTFEATURES=disableatomics
+check suspfree-on-engine-like mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon $lookupsoff
+
 # The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again
 # under a set of my switches runs once under each:
 #   dev          each of my on-or-off switches on: both lookups (#161, #162), the return
@@ -722,3 +737,27 @@ check memcpytail-inline mine 60 memcpytail.exe "$memcpytail" $inlineset
 check bittestfold-inline mine 60 bittestfold.exe "$bittestfold" $inlineset
 check copyprop-inline mine 60 copyprop.exe "$copyprop" $inlineset
 check indirectcache-inline mine 120 indirectcache.exe "$indirectcache" $inlineset
+
+# The poll-free suspend set (jdrly/gw2-on-mac#410), under mine only: the dev set with
+# FEX_SUSPENDWITHOUTPOLL=1, plus FEX_INLINECALLS=64 and FEX_INLINERETELIDE=1 on the inline cases.
+# Runs suspfree.exe (all seven cases including call-free conditional, lock, rep movsb and cpuid
+# loops), callloop.exe (with GW2_CALLLOOP_EXPECT=any covering direct and indirect call loops at any
+# safe boundary), indirectcache.exe, and the core interaction programs (smoke, faults, single-step,
+# native exits, inline calls, memcpytail, folded branches, bit-test fold, copy propagation).
+suspfreeset=($dev $suspfreeon)
+check smoke-default-suspfree mine 40 fex.exe "$smoke" $suspfreeset
+check suspfree-dev mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeset
+check suspfree-inline mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $inlineset $suspfreeon
+check callloop-suspfree mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=any $suspfreeset
+check entryfault-suspfree mine 120 entryfault.exe "$entryfault" $suspfreeset
+check singlestep-suspfree mine 60 singlestep.exe 'gw2 test singlestep: passed' $suspfreeset
+check exitbell-suspfree mine 90 exitbell.exe "$exitbell" $suspfreeset
+check foldbranch-suspfree mine 60 foldbranch.exe "$foldbranch" $suspfreeset
+check retlookup-suspfree mine 60 retlookup.exe "$retlookup" $suspfreeset
+check ripaddr-suspfree mine 60 ripaddr.exe "$ripaddr" $suspfreeset
+check abiflags-suspfree mine 60 abiflags.exe "$abiflags" $suspfreeset
+check inlinecall-suspfree mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $inlineset $suspfreeon
+check memcpytail-suspfree mine 60 memcpytail.exe "$memcpytail" $suspfreeset
+check bittestfold-suspfree mine 60 bittestfold.exe "$bittestfold" $suspfreeset
+check copyprop-suspfree mine 60 copyprop.exe "$copyprop" $suspfreeset
+check indirectcache-suspfree mine 120 indirectcache.exe "$indirectcache" $suspfreeset

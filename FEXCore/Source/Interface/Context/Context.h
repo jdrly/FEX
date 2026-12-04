@@ -284,6 +284,15 @@ public:
     return MonoBackpatcherBlock;
   }
 
+  void SetSuspendWithoutPollActive(bool Active) override {
+    SuspendWithoutPollActive = Active;
+  }
+  bool IsSuspendWithoutPollActive() const override {
+    return SuspendWithoutPollActive;
+  }
+  void SetCodeBufferRangeCallback(void (*OnAlloc)(uint64_t Begin, uint64_t End), void (*OnFree)(uint64_t Begin, uint64_t End)) override;
+  bool LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, SuspendBlockInfo& Out) override;
+
   // Manual debugging tooling which is useful for developers.
   struct TrackingEmpty {
     // RIP stepping handling
@@ -414,7 +423,12 @@ public:
     FEX_CONFIG_OPT(MemCpyTail, MEMCPYTAIL);
     FEX_CONFIG_OPT(InlineRetElide, INLINERETELIDE);
     FEX_CONFIG_OPT(IndirectCallCache, INDIRECTCALLCACHE);
+    FEX_CONFIG_OPT(SuspendWithoutPoll, SUSPENDWITHOUTPOLL);
   } Config;
+
+  bool SuspendWithoutPollActive {};
+  void (*CodeBufferAllocCallback)(uint64_t Begin, uint64_t End) {};
+  void (*CodeBufferFreeCallback)(uint64_t Begin, uint64_t End) {};
 
   bool SoftwareRNGEnabled() const {
     return Config.SoftwareRNG() && HostRNGAvailable;

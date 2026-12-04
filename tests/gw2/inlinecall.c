@@ -43,7 +43,9 @@
  *
  * GW2_INLINECALL_EXPECT=inlined (with FEX_INLINECALLS at 8 or more): every suspend at the loop's top.
  * GW2_INLINECALL_EXPECT=off: every suspend at the leaf's entry or after the call.
- * The catch, resume and elide cases check the same in both.
+ * GW2_INLINECALL_EXPECT=any (with FEX_SUSPENDWITHOUTPOLL=1): every suspend at the loop's top,
+ * the leaf's entry or after the call, checking the compare's flags at the top and leaf.
+ * The catch, resume and elide cases check the same in all three.
  *
  * Ends with "gw2 test inlinecall: passed". */
 #include <excpt.h>
@@ -395,7 +397,14 @@ static DWORD WINAPI suspender(void *arg)
     }
 }
 
-static void suspend_loop(const struct loop *l, int inlined)
+enum expect_mode
+{
+    EXPECT_OFF,
+    EXPECT_INLINED,
+    EXPECT_ANY,
+};
+
+static void suspend_loop(const struct loop *l, enum expect_mode mode)
 {
     counter = 0;
     stop = 0;
@@ -441,8 +450,10 @@ static void suspend_loop(const struct loop *l, int inlined)
         at_top += top;
         at_leaf += leaf;
         at_ret += ret;
-        if (!(inlined ? top : leaf || ret) || (long long)seen.Rax != memory || seen.Rcx != (DWORD64)&counter ||
-            seen.Rdx != (DWORD64)&stop || (inlined && (seen.EFlags & ARITH_FLAGS) != CMP_EQUAL_FLAGS))
+        int rip_ok = mode == EXPECT_INLINED ? top : mode == EXPECT_ANY ? (top || leaf || ret) : (leaf || ret);
+        int check_flags = mode == EXPECT_INLINED || (mode == EXPECT_ANY && (top || leaf));
+        if (!rip_ok || (long long)seen.Rax != memory || seen.Rcx != (DWORD64)&counter ||
+            seen.Rdx != (DWORD64)&stop || (check_flags && (seen.EFlags & ARITH_FLAGS) != CMP_EQUAL_FLAGS))
         {
             printf("gw2 test inlinecall: suspend %s FAILED at %d: rip %p (top %p, leaf %p, after the call %p), rax %lld, counter %lld, "
                    "rcx %p, rdx %p, eflags %#lx\n",
@@ -657,12 +668,18 @@ static void ret_elide_cases(void)
 int main(void)
 {
     const char *expect = getenv("GW2_INLINECALL_EXPECT");
-    if (!expect || (strcmp(expect, "inlined") && strcmp(expect, "off")))
+    enum expect_mode mode;
+    if (expect && !strcmp(expect, "inlined"))
+        mode = EXPECT_INLINED;
+    else if (expect && !strcmp(expect, "off"))
+        mode = EXPECT_OFF;
+    else if (expect && !strcmp(expect, "any"))
+        mode = EXPECT_ANY;
+    else
     {
-        printf("gw2 test inlinecall: FAILED: GW2_INLINECALL_EXPECT has to be inlined or off\n");
+        printf("gw2 test inlinecall: FAILED: GW2_INLINECALL_EXPECT has to be inlined, off or any\n");
         return 1;
     }
-    int inlined = !strcmp(expect, "inlined");
     const unsigned char *base = (const unsigned char *)GetModuleHandleW(NULL);
     const struct
     {
@@ -694,7 +711,7 @@ int main(void)
         return 1;
     }
     for (size_t i = 0; i < sizeof(loops) / sizeof(loops[0]) && !failed; i++)
-        suspend_loop(&loops[i], inlined);
+        suspend_loop(&loops[i], mode);
     for (int resuming = 0; resuming < 2 && !failed; resuming++)
         for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]) && !failed; i++)
             exceptions(&callers[i], resuming);

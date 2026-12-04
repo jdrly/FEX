@@ -234,6 +234,25 @@ public:
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoDetected() = 0;
 
   FEX_DEFAULT_VISIBILITY virtual void MarkMonoBackpatcherBlock(uint64_t BlockEntry) = 0;
+
+  // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): metadata decoded from a JIT block's tail for out-of-line stepping
+  // to the next safe guest boundary.
+  struct SuspendBlockInfo {
+    uint64_t BlockBegin {};
+    uint64_t CodeBegin {};
+    uint64_t CodeOnlyEnd {};
+    uint64_t SubblocksEnd {};
+    uint64_t JumpThunksBegin {};
+    bool IsAtSafePoint {};
+    fextl::vector<uint64_t> SafePoints;
+  };
+
+  FEX_DEFAULT_VISIBILITY virtual void SetSuspendWithoutPollActive(bool Active) = 0;
+  FEX_DEFAULT_VISIBILITY virtual bool IsSuspendWithoutPollActive() const = 0;
+  FEX_DEFAULT_VISIBILITY virtual void
+  SetCodeBufferRangeCallback(void (*OnAlloc)(uint64_t Begin, uint64_t End), void (*OnFree)(uint64_t Begin, uint64_t End)) = 0;
+  FEX_DEFAULT_VISIBILITY virtual bool
+  LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, SuspendBlockInfo& Out) = 0;
 private:
 };
 } // namespace FEXCore::Context

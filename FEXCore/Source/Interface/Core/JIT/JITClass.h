@@ -168,6 +168,14 @@ private:
   bool X87StackMapLastUnknown {};
   bool X87StackMapReduced {};
 
+  // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): sorted 4-byte instruction offsets of safe guest basic-block
+  // boundaries in the unit being emitted, serialized into JITCodeTail when active.
+  fextl::vector<uint32_t> SuspendSafePoints;
+  FEXCore::Core::DebugData* CurrentDebugData {};
+  bool CurrentBlockIsGuestBlock {};
+  int32_t CurrentBlockGuestEntryOffset {};
+  void RecordSuspendSafePoint(int32_t GuestEntryOffset, bool PushGuestOpcode);
+
   FEXCore::Context::ContextImpl* CTX {};
   const FEXCore::IR::IRListView* IR {};
   uint64_t Entry {};
@@ -756,6 +764,7 @@ private:
                   ARMEmitter::Register Divisor);
 
   void EmitSuspendInterruptCheck(bool PollDoorbell = true);
+  void EmitHelperReturnSuspendCheck();
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool PollDoorbell);
 

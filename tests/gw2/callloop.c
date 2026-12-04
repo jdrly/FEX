@@ -20,9 +20,11 @@
  * each resume the counter has to move on. At the end the thread returns its register, which has to
  * equal the counter.
  *
- * GW2_CALLLOOP_EXPECT=leaf (with the switch): every suspend is at the leaf's entry.
+ * GW2_CALLLOOP_EXPECT=leaf (with FEX_SKIPRETURNSITESUSPENDCHECK): every suspend is at the leaf's entry.
  * GW2_CALLLOOP_EXPECT=both (without it): every suspend is at the leaf's entry or after the call,
  * and each place has some. That shows the test can tell the two apart.
+ * GW2_CALLLOOP_EXPECT=any (with FEX_SUSPENDWITHOUTPOLL): every suspend is at the leaf's entry,
+ * the loop's top, or after the call, without requiring every place to be hit.
  *
  * Prints a line per loop and ends with "gw2 test callloop: passed". */
 #include <stdio.h>
@@ -33,13 +35,14 @@
 typedef long long (*loop_fn)(volatile long long *counter, volatile LONG *stop, void *leaf);
 long long cl_direct(volatile long long *counter, volatile LONG *stop, void *leaf);
 long long cl_indirect(volatile long long *counter, volatile LONG *stop, void *leaf);
-extern const unsigned char cl_leaf[], cl_direct_ret[], cl_indirect_ret[];
+extern const unsigned char cl_leaf[], cl_direct_loop[], cl_direct_ret[], cl_indirect_loop[], cl_indirect_ret[];
 
 /* cl_leaf sits after a ret, where no unit decodes into it, so it is a unit of its own */
 __asm__(".text\n"
         ".globl cl_direct\n"
         "cl_direct:\n"
         "  xorl %eax, %eax\n"
+        ".globl cl_direct_loop\n"
         "cl_direct_loop:\n"
         "  call cl_leaf\n"
         ".globl cl_direct_ret\n"
@@ -51,6 +54,7 @@ __asm__(".text\n"
         ".globl cl_indirect\n"
         "cl_indirect:\n"
         "  xorl %eax, %eax\n"
+        ".globl cl_indirect_loop\n"
         "cl_indirect_loop:\n"
         "  call *%r8\n"
         ".globl cl_indirect_ret\n"
@@ -70,12 +74,13 @@ struct loop
 {
     const char *name;
     loop_fn fn;
+    const unsigned char *loop_top;
     const unsigned char *ret;
 };
 
 static const struct loop loops[] = {
-    {"direct", cl_direct, cl_direct_ret},
-    {"indirect", cl_indirect, cl_indirect_ret},
+    {"direct", cl_direct, cl_direct_loop, cl_direct_ret},
+    {"indirect", cl_indirect, cl_indirect_loop, cl_indirect_ret},
 };
 
 #define SUSPENDS 1000
@@ -172,13 +177,20 @@ static void end_loop(const struct loop *l, HANDLE t)
     }
 }
 
-static void suspend_loop(const struct loop *l, int leaf_only)
+enum expect_mode
+{
+    EXPECT_LEAF,
+    EXPECT_BOTH,
+    EXPECT_ANY,
+};
+
+static void suspend_loop(const struct loop *l, enum expect_mode mode)
 {
     HANDLE t = start_loop(l);
     if (!t)
         return;
     ULONGLONG longest = 0;
-    int at_leaf = 0, at_ret = 0;
+    int at_leaf = 0, at_ret = 0, at_top = 0;
     for (int i = 1; i <= SUSPENDS; i++)
     {
         ULONGLONG start = GetTickCount64();
@@ -197,16 +209,20 @@ static void suspend_loop(const struct loop *l, int leaf_only)
         }
         long long memory = counter;
         long long reg = (long long)seen.Rax;
-        int leaf = seen.Rip == (DWORD64)cl_leaf, ret = seen.Rip == (DWORD64)l->ret;
+        int leaf = seen.Rip == (DWORD64)cl_leaf;
+        int ret = seen.Rip == (DWORD64)l->ret;
+        int top = seen.Rip == (DWORD64)l->loop_top;
         at_leaf += leaf;
         at_ret += ret;
-        if (!(leaf || (ret && !leaf_only)) || reg != memory || seen.Rcx != (DWORD64)&counter || seen.Rdx != (DWORD64)&stop ||
+        at_top += top;
+        int rip_ok = leaf || (ret && mode != EXPECT_LEAF) || (top && mode == EXPECT_ANY);
+        if (!rip_ok || reg != memory || seen.Rcx != (DWORD64)&counter || seen.Rdx != (DWORD64)&stop ||
             seen.R8 != (DWORD64)cl_leaf)
         {
-            printf("gw2 test callloop: %s FAILED at %d: rip %p (leaf %p, after the call %p), rax %lld, counter %lld, rcx %p, "
+            printf("gw2 test callloop: %s FAILED at %d: rip %p (leaf %p, top %p, after the call %p), rax %lld, counter %lld, rcx %p, "
                    "rdx %p, r8 %p\n",
-                   l->name, i, (void *)seen.Rip, (const void *)cl_leaf, (const void *)l->ret, reg, memory, (void *)seen.Rcx,
-                   (void *)seen.Rdx, (void *)seen.R8);
+                   l->name, i, (void *)seen.Rip, (const void *)cl_leaf, (const void *)l->loop_top, (const void *)l->ret, reg, memory,
+                   (void *)seen.Rcx, (void *)seen.Rdx, (void *)seen.R8);
             failed = 1;
             ResumeThread(t);
             return;
@@ -232,10 +248,10 @@ static void suspend_loop(const struct loop *l, int leaf_only)
     end_loop(l, t);
     if (failed)
         return;
-    printf("gw2 test callloop: %s suspended %d times, %d at the leaf's entry and %d after the call, counter %lld, longest "
-           "suspend %llu ms\n",
-           l->name, SUSPENDS, at_leaf, at_ret, counter, longest);
-    if (!leaf_only && (at_leaf == 0 || at_ret == 0))
+    printf("gw2 test callloop: %s suspended %d times, %d at the leaf's entry, %d at the loop top and %d after the call, counter %lld, "
+           "longest suspend %llu ms\n",
+           l->name, SUSPENDS, at_leaf, at_top, at_ret, counter, longest);
+    if (mode == EXPECT_BOTH && (at_leaf == 0 || at_ret == 0))
     {
         printf("gw2 test callloop: %s FAILED: without the switch both places have to poll\n", l->name);
         failed = 1;
@@ -245,12 +261,18 @@ static void suspend_loop(const struct loop *l, int leaf_only)
 int main(void)
 {
     const char *expect = getenv("GW2_CALLLOOP_EXPECT");
-    if (!expect || (strcmp(expect, "leaf") && strcmp(expect, "both")))
+    enum expect_mode mode;
+    if (expect && !strcmp(expect, "leaf"))
+        mode = EXPECT_LEAF;
+    else if (expect && !strcmp(expect, "both"))
+        mode = EXPECT_BOTH;
+    else if (expect && !strcmp(expect, "any"))
+        mode = EXPECT_ANY;
+    else
     {
-        printf("gw2 test callloop: FAILED: GW2_CALLLOOP_EXPECT has to be leaf or both\n");
+        printf("gw2 test callloop: FAILED: GW2_CALLLOOP_EXPECT has to be leaf, both or any\n");
         return 1;
     }
-    int leaf_only = !strcmp(expect, "leaf");
     request = CreateEventW(NULL, FALSE, FALSE, NULL);
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!request || !done || !CreateThread(NULL, 0, suspender, NULL, 0, NULL))
@@ -259,7 +281,7 @@ int main(void)
         return 1;
     }
     for (size_t i = 0; i < sizeof(loops) / sizeof(loops[0]) && !failed; i++)
-        suspend_loop(&loops[i], leaf_only);
+        suspend_loop(&loops[i], mode);
     if (failed)
         return 1;
     printf("gw2 test callloop: passed\n");

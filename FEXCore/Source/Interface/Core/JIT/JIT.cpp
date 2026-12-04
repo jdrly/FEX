@@ -506,6 +506,8 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
 #endif
       break;
     }
+
+    EmitHelperReturnSuspendCheck();
   }
 }
 
@@ -1008,6 +1010,10 @@ void Arm64JITCore::EmitSuspendInterruptCheck(bool PollDoorbell) {
   }
 
 #ifdef _WIN32
+  if (CTX->IsSuspendWithoutPollActive()) {
+    return;
+  }
+
   static constexpr uint16_t SuspendMagic {0xCAFE};
 
   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
@@ -1016,6 +1022,42 @@ void Arm64JITCore::EmitSuspendInterruptCheck(bool PollDoorbell) {
   brk(SuspendMagic);
   (void)Bind(&l_NoSuspend);
 #endif
+}
+
+void Arm64JITCore::EmitHelperReturnSuspendCheck() {
+#ifdef _WIN32
+  if (!CTX->IsSuspendWithoutPollActive()) {
+    return;
+  }
+
+  // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): if SIGUSR1 rang SuspendDoorbell while executing a
+  // returning C++ host helper or dispatcher ABI thunk outside the JIT CodeBuffer, trap immediately on
+  // return so ResetToConsistentStateImpl advances to the next safe guest boundary instead of stranding
+  // the suspend request in a poll-free loop.
+  static constexpr uint16_t HelperRetSuspendMagic {0xCAF3};
+  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+  ARMEmitter::ForwardLabel l_NoSuspend;
+  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
+  brk(HelperRetSuspendMagic);
+  (void)Bind(&l_NoSuspend);
+#endif
+}
+
+void Arm64JITCore::RecordSuspendSafePoint(int32_t GuestEntryOffset, bool PushGuestOpcode) {
+  if (!CTX->IsSuspendWithoutPollActive()) {
+    return;
+  }
+  const ptrdiff_t HostByteOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
+  const uint32_t InstOffset = static_cast<uint32_t>(static_cast<uint64_t>(HostByteOffset) >> 2);
+  if (SuspendSafePoints.empty() || SuspendSafePoints.back() != InstOffset) {
+    SuspendSafePoints.push_back(InstOffset);
+  }
+  if (PushGuestOpcode && CurrentDebugData) {
+    auto& Opcodes = CurrentDebugData->GuestOpcodes;
+    if (Opcodes.empty() || Opcodes.back().HostEntryOffset != HostByteOffset || Opcodes.back().GuestEntryOffset != GuestEntryOffset) {
+      Opcodes.push_back({GuestEntryOffset, HostByteOffset});
+    }
+  }
 }
 
 void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool PollDoorbell) {
@@ -1130,6 +1172,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   X87StackMapLast = {};
   X87StackMapLastUnknown = false;
   X87StackMapReduced = false;
+  SuspendSafePoints.clear();
+  CurrentDebugData = DebugData;
+  CurrentBlockIsGuestBlock = false;
+  CurrentBlockGuestEntryOffset = 0;
   // A restart inside a block with X87PC ops skips the reset at the end of that block.
   X87PCCopyStart = nullptr;
 
@@ -1230,6 +1276,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         BindOrRestart(&IsReturnTarget->second);
         CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+        RecordSuspendSafePoint(BlockIROp->GuestEntryOffset, false);
 
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !ReturnSite);
       }
@@ -1242,11 +1289,16 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       PendingTargetLabel = nullptr;
 
       BindOrRestart(Target);
+      CurrentBlockIsGuestBlock = BlockIROp->GuestBlock;
+      CurrentBlockGuestEntryOffset = BlockIROp->GuestEntryOffset;
+      if (BlockIROp->GuestBlock) {
+        RecordSuspendSafePoint(BlockIROp->GuestEntryOffset, true);
+      }
 
       // GW2 on Mac (jdrly/gw2-on-mac#408): the header of a loop that contains an inlined call, whose callee's entry no
       // longer polls. It polls wherever the block is entered from, with a RIP entry of its own for the suspend's
       // context, even where the entry point above polled already.
-      if (BlockIROp->SuspendCheck) {
+      if (BlockIROp->SuspendCheck && !CTX->IsSuspendWithoutPollActive()) {
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
         EmitSuspendInterruptCheck();
       }
@@ -1319,6 +1371,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         if (EmitX87PCCopy != X87PCCopy::Precision53 && HasStartOpcode) {
           DebugData->GuestOpcodes.push_back({StartOpcode, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
         }
+        if (BlockIROp->GuestBlock) {
+          RecordSuspendSafePoint(BlockIROp->GuestEntryOffset, true);
+        }
       }
 
       for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
@@ -1389,6 +1444,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
   PendingTargetLabel = nullptr;
 
+  const uint64_t SubblocksEndOffset = static_cast<uint64_t>(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+
   // Out of the way of the blocks, as they are rarely taken.
   EmitX87PCWideBinops();
 
@@ -1423,6 +1480,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   if (!PendingReturnLookups.empty()) {
     DebugData->GuestOpcodes.push_back({UnitLastGuestOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
   }
+
+  // Start of stub regions that interleave executable instructions with literal metadata (PendingIndirectSites
+  // and PendingJumpThunks); StartSuspendXOL scans forward to each stub's terminating branch so it never crosses
+  // into IndirectArmData or ExitFunctionLinkData.
+  const uint64_t JumpThunksBeginOffset = static_cast<uint64_t>(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
 
   // GW2 on Mac (jdrly/gw2-on-mac#394): out-of-line L1 lookups, arm stubs, metadata and jump thunks for
   // FEX_INDIRECTCALLCACHE. Placed before PendingJumpThunks so the site's ldr and cbnz stay within +/-1 MB.
@@ -1535,6 +1597,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
   }
 
+  const uint64_t ExecCodeEndOffset = static_cast<uint64_t>(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+
   BindOrRestart(&PendingExitLinkLabel);
   PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
 
@@ -1622,6 +1686,19 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     JITRIPEntriesLocation += X87StackMapData.size();
   }
 
+  if (CTX->IsSuspendWithoutPollActive()) {
+    JITBlockTail.HasSuspendSafePoints = true;
+    JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, ExecCodeEndOffset >> 2);
+    JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, SubblocksEndOffset >> 2);
+    JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, JumpThunksBeginOffset >> 2);
+    JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, SuspendSafePoints.size());
+    uint32_t PrevOffset = 0;
+    for (uint32_t InstOffset : SuspendSafePoints) {
+      JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, InstOffset - PrevOffset);
+      PrevOffset = InstOffset;
+    }
+  }
+
   SetCursorOffset(JITRIPEntriesLocation - CodeData.BlockBegin);
   // Make sure code is 16B aligned on the tail.
   // Can't use Align16B here as vl64pair can cause non-4byte alignment.
@@ -1664,14 +1741,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
   }
 
-  if (EntryHeaderLookup) {
-    // Before the block can be reached: a fault in it looks it up by host PC
+  if (TrackBlockStarts) {
+    // Before the block can be reached: a fault or suspend in it looks it up by host PC
     CurrentCodeBuffer->RegisterBlock(CodeData.BlockBegin);
   }
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
 
   ClearICache(CodeBegin, CodeOnlySize);
+  CurrentDebugData = nullptr;
 
 #ifdef VIXL_DISASSEMBLER
   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {

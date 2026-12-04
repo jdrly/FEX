@@ -369,3 +369,10 @@ ExitFunctionECSkipFPCRFrameDoorbell:
 
 EXIT_FUNCTION_COUNTED ExitFunctionECCountedFrameDoorbell, ExitFunctionECFrameDoorbell
 EXIT_FUNCTION_COUNTED ExitFunctionECCountedSkipFPCRFrameDoorbell, ExitFunctionECSkipFPCRFrameDoorbell
+
+  // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): FEXUnixLib's SIGUSR1 handler redirects a thread interrupted in JIT
+  // code here without clobbering any register or flag. Wine delivers the brk to ResetToConsistentStateImpl, which
+  // either suspends immediately (at a safe point) or runs the tail of the basic block out of line.
+.global SuspendRedirectStub
+SuspendRedirectStub:
+  brk #0xCAF0

@@ -4979,6 +4979,7 @@ DEF_OP(F64FPREM) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(F64FPREM1) {
@@ -4994,6 +4995,7 @@ DEF_OP(F64FPREM1) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(F64SIN) {
@@ -5007,6 +5009,7 @@ DEF_OP(F64SIN) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(F64COS) {
@@ -5020,6 +5023,7 @@ DEF_OP(F64COS) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(F64TAN) {
@@ -5033,6 +5037,7 @@ DEF_OP(F64TAN) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 // Src1=y(ST1), Src2=x(ST0). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
@@ -5049,6 +5054,7 @@ DEF_OP(F64ATAN) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 // Src=x(ST0), Src2=y(ST1). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
@@ -5065,6 +5071,7 @@ DEF_OP(F64FYL2X) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 // Src=x(ST0), Src2=y(ST1). Marshal into VTMP1/VTMP2 and dispatch the shared handler.
@@ -5081,6 +5088,7 @@ DEF_OP(F64FYL2XP1) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(F64SCALE) {
@@ -5096,6 +5104,7 @@ DEF_OP(F64SCALE) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(F64F2XM1) {
@@ -5109,6 +5118,7 @@ DEF_OP(F64F2XM1) {
   blr(TMP1);
   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
   fmov(Dst.D(), VTMP1.D());
+  EmitHelperReturnSuspendCheck();
 }
 
 // The X87PC ops: EmitJITCode emits a block that has them once for each
@@ -5171,6 +5181,9 @@ DEF_OP(X87PCCheckLiveIns) {
     // the block jumping to itself can skip it.
     BindOrRestart(X87PCAfterCheckLabel);
     X87PCCopyStart = X87PCAfterCheckLabel;
+    if (CurrentBlockIsGuestBlock) {
+      RecordSuspendSafePoint(CurrentBlockGuestEntryOffset, true);
+    }
   }
 }
 
