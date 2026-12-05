@@ -1257,6 +1257,16 @@ void Decoder::BranchTargetInMultiblockRange() {
     TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
     break;
   }
+  case 0xE0 ... 0xE3: // LOOPNE, LOOPE, LOOP, JrCXZ
+    // With APFLG, every unit exit writes PF/AF back into NZCV, so a loop split
+    // into units at its LOOP/JrCXZ pays that on each iteration. Keep it inside the
+    // multiblock and mark any loop header it closes as a suspend check.
+    if (!CTX->HostFeatures.SupportsAPFLG) {
+      return;
+    }
+    HasMultiblockLoopOp = true;
+    TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
+    break;
   case 0xE9:
   case 0xEB: // Both are unconditional JMP instructions
     TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
@@ -1537,14 +1547,20 @@ void Decoder::CheckInlinedCallees() {
   }
 }
 
-// The callee's entry polled the suspend doorbell, and an inlined call doesn't. So a loop that contains an inlined call
-// polls at its header: the target of each back edge, from a depth-first walk of the unit's blocks, whose loop holds a
-// block that ends in an inlined call. Every cycle has a back edge, and its loop, the blocks that reach the edge's source
-// without passing its target, holds the whole cycle. The ret of a callee with several calls in the unit is taken to go
-// back to each of their return sites, which can only add a poll.
-void Decoder::FindLoopsWithInlinedCalls() {
+// The callee's entry polled the suspend doorbell, and an inlined call doesn't. Under APFLG, LOOP/JrCXZ also stays
+// inside the multiblock instead of polling on unit re-entry. So any loop containing an inlined call or an APFLG
+// LOOP/JrCXZ polls at its header (and keeps flags live there for GetThreadContext under FEX_SUSPENDWITHOUTPOLL):
+// the target of each back edge, from a depth-first walk of the unit's blocks, whose loop holds such a block. Every
+// cycle has a back edge, and its loop, the blocks that reach the edge's source without passing its target, holds the
+// whole cycle. The ret of a callee with several calls in the unit is taken to go back to each of their return sites,
+// which can only add a poll.
+void Decoder::FindLoopsNeedingSuspendCheck() {
   auto& Blocks = BlockInfo.Blocks;
   const size_t Count = Blocks.size();
+  const bool Is32Bit = GetGPROpSize() == IR::OpSize::i32Bit;
+  auto MaskRIP = [&](uint64_t Address) -> uint64_t {
+    return Is32Bit ? (Address & 0xFFFFFFFFU) : Address;
+  };
   auto Index = [&](uint64_t Address) -> std::optional<size_t> {
     auto It = std::lower_bound(Blocks.begin(), Blocks.end(), Address, [](const auto& a, uint64_t Address) { return a.Entry < Address; });
     if (It == Blocks.end() || It->Entry != Address) {
@@ -1554,11 +1570,11 @@ void Decoder::FindLoopsWithInlinedCalls() {
   };
 
   fextl::vector<fextl::vector<size_t>> Succs(Count), Preds(Count);
-  fextl::vector<bool> InlinedCall(Count);
+  fextl::vector<bool> NeedsLoopPoll(Count);
   for (size_t i = 0; i < Count; ++i) {
     const auto& Block = Blocks[i];
     auto Add = [&](uint64_t Address) {
-      if (auto j = Index(Address)) {
+      if (auto j = Index(MaskRIP(Address))) {
         Succs[i].push_back(*j);
         Preds[*j].push_back(i);
       }
@@ -1573,7 +1589,7 @@ void Decoder::FindLoopsWithInlinedCalls() {
       Add(End);
     } else if (Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
       if (auto Site = BlockInfo.InlinedCallSites.find(End); Site != BlockInfo.InlinedCallSites.end() && Last.OP == 0xE8) {
-        InlinedCall[i] = true;
+        NeedsLoopPoll[i] = true;
         Add(Site->second);
       } else {
         Add(End);
@@ -1590,10 +1606,27 @@ void Decoder::FindLoopsWithInlinedCalls() {
         break;
       case 0xE9:
       case 0xEB: Add(End + Last.Src[0].Literal()); break;
+      case 0xE0 ... 0xE3:
+        if (CTX->HostFeatures.SupportsAPFLG) {
+          NeedsLoopPoll[i] = true;
+          if (CTX->IsSuspendWithoutPollActive()) {
+            // Under FEX_SUSPENDWITHOUTPOLL, every internal GuestBlock entry is a suspend safe point.
+            // Previously LOOP/JrCXZ exited the unit so both successors kept all flags live for
+            // GetThreadContext; mark both internal successors so DFE preserves flags across it.
+            if (auto Taken = Index(MaskRIP(End + Last.Src[0].Literal()))) {
+              Blocks[*Taken].SuspendCheck = true;
+            }
+            if (auto Fallthrough = Index(MaskRIP(End))) {
+              Blocks[*Fallthrough].SuspendCheck = true;
+            }
+          }
+        }
+        Add(End + Last.Src[0].Literal());
+        Add(End);
+        break;
       case 0x70 ... 0x7F:
       case 0x80 ... 0x8F:
-      case 0xE0 ... 0xE3:
-        // A conditional branch, a loop or jrcxz goes to its target or on
+        // A conditional branch goes to its target or on
         Add(End + Last.Src[0].Literal());
         Add(End);
         break;
@@ -1646,19 +1679,19 @@ void Decoder::FindLoopsWithInlinedCalls() {
     }
     std::fill(InLoop.begin(), InLoop.end(), false);
     InLoop[Header] = true;
-    bool HasInlinedCall = InlinedCall[Header];
+    bool NeedsPoll = NeedsLoopPoll[Header];
     Work.assign(1, Source);
-    while (!Work.empty() && !HasInlinedCall) {
+    while (!Work.empty() && !NeedsPoll) {
       const size_t Node = Work.back();
       Work.pop_back();
       if (InLoop[Node]) {
         continue;
       }
       InLoop[Node] = true;
-      HasInlinedCall = InlinedCall[Node];
+      NeedsPoll = NeedsLoopPoll[Node];
       Work.insert(Work.end(), Preds[Node].begin(), Preds[Node].end());
     }
-    Blocks[Header].SuspendCheck = HasInlinedCall;
+    Blocks[Header].SuspendCheck = NeedsPoll;
   }
 }
 
@@ -2127,7 +2160,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     return;
   }
 
-  if (InlineEnabled && !BlockInfo.InlinedCalls.empty()) {
+  const bool HasInlinedCalls = InlineEnabled && !BlockInfo.InlinedCalls.empty();
+  if (HasInlinedCalls) {
     CheckInlinedCallees();
     if (InlineRetry) {
       // Decode again without the callees that don't qualify. Each round rejects at least one more, and after a few the
@@ -2145,7 +2179,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
     for (auto& Block : BlockInfo.Blocks) {
       Block.InlineOrigin = BlockOriginOf(Block.Entry);
     }
-    FindLoopsWithInlinedCalls();
+  }
+  if (HasInlinedCalls || HasMultiblockLoopOp) {
+    FindLoopsNeedingSuspendCheck();
   }
 
   BlockInfo.TotalInstructionCount = TotalInstructions;
@@ -2201,6 +2237,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   InlineRejected.clear();
   InlineRetry = false;
   InlineRetries = 0;
+  HasMultiblockLoopOp = false;
 
   TotalInstructions = 0;
 

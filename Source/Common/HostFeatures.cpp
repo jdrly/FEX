@@ -331,6 +331,60 @@ static void SetFPCR(uint64_t Value) {
 
 #endif
 
+#if defined(ARCHITECTURE_arm64) && !defined(VIXL_SIMULATOR)
+bool ProbeHardwareAPFLG() {
+  // Verify that the current thread's CPU mode updates NZCV bit 26 (x86 PF) and bit 27 (x86 AF)
+  // on 32-bit flag-setting arithmetic for all four (PF, AF) combinations, preserves them across
+  // msr/mrs nzcv, and preserves them across RMIF (which the JIT relies on for 8/16-bit flags).
+  constexpr uint64_t Mask = (1ULL << 26) | (1ULL << 27);
+  auto CheckAdd = [](uint32_t A, uint32_t B, uint64_t Expected) -> bool {
+    uint64_t NZCV {};
+    uint32_t Tmp {};
+    __asm volatile(
+      "msr nzcv, xzr\n\t"
+      "adds %w[Tmp], %w[A], %w[B]\n\t"
+      "mrs %[NZCV], nzcv\n\t"
+      : [Tmp] "=&r"(Tmp), [NZCV] "=&r"(NZCV)
+      : [A] "r"(A), [B] "r"(B)
+      : "cc");
+    return (NZCV & Mask) == Expected;
+  };
+
+  if (!CheckAdd(0x0FU, 0x01U, 1ULL << 27)) { // 0x10: PF=0, AF=1
+    return false;
+  }
+  if (!CheckAdd(0x0FU, 0x03U, (1ULL << 26) | (1ULL << 27))) { // 0x12: PF=1, AF=1
+    return false;
+  }
+  if (!CheckAdd(0x00U, 0x03U, 1ULL << 26)) { // 0x03: PF=1, AF=0
+    return false;
+  }
+  if (!CheckAdd(0x00U, 0x01U, 0ULL)) { // 0x01: PF=0, AF=0
+    return false;
+  }
+
+  uint64_t AfterMSR {};
+  uint64_t AfterRMIF {};
+  uint64_t AfterClear {};
+  __asm volatile(
+    "msr nzcv, %[Bits]\n\t"
+    "mrs %[AfterMSR], nzcv\n\t"
+    ".word 0xba0007ef\n\t" // rmif xzr, #0, #0xf
+    "mrs %[AfterRMIF], nzcv\n\t"
+    "msr nzcv, xzr\n\t"
+    "mrs %[AfterClear], nzcv\n\t"
+    : [AfterMSR] "=&r"(AfterMSR), [AfterRMIF] "=&r"(AfterRMIF), [AfterClear] "=&r"(AfterClear)
+    : [Bits] "r"(Mask)
+    : "cc");
+
+  return (AfterMSR & Mask) == Mask && (AfterRMIF & Mask) == Mask && (AfterClear & Mask) == 0;
+}
+#else
+bool ProbeHardwareAPFLG() {
+  return false;
+}
+#endif
+
 static void OverrideFeatures(FEXCore::HostFeatures* Features, uint64_t ForceSVEWidth) {
   // Override features if the user has specifically called for it.
   FEX_CONFIG_OPT(HostFeatures, HOSTFEATURES);
@@ -379,10 +433,16 @@ static void OverrideFeatures(FEXCore::HostFeatures* Features, uint64_t ForceSVEW
   ENABLE_DISABLE_OPTION(SupportsDotProd, DOTPROD, DOTPROD);
   ENABLE_DISABLE_OPTION(SupportsBF16, BF16, BF16);
   ENABLE_DISABLE_OPTION(SupportsCPUIndexInTPIDRRO, TPIDRRO, TPIDRRO);
+  GET_SINGLE_OPTION(APFLG, APFLG);
   GET_SINGLE_OPTION(Crypto, CRYPTO);
 
 #undef ENABLE_DISABLE_OPTION
 #undef GET_SINGLE_OPTION
+
+  if (DisableAPFLG) {
+    Features->SupportsAPFLG = false;
+  }
+  (void)EnableAPFLG;
 
   if (EnableCrypto) {
     Features->SupportsAES = true;
@@ -601,6 +661,19 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
 
   HandleErrata(&HostFeatures, MIDR);
   OverrideFeatures(&HostFeatures, ForceSVEWidth());
+
+#ifndef _WIN32
+  // APFLG is opt-in via FEX_HOSTFEATURES=enableapflg and requires hardware verification.
+  // Windows frontends probe after HardwareTSO::Init() so thread_set_x86_64_compat(1) is active.
+  {
+    FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
+    const bool EnableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::ENABLEAPFLG) != 0;
+    const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
+    if (EnableAPFLG && !DisableAPFLG && HostFeatures.SupportsFlagM && ProbeHardwareAPFLG()) {
+      HostFeatures.SupportsAPFLG = true;
+    }
+  }
+#endif
 
   // RPRES only increases the precision of FRECPE and FRSQRTE when FPCR.AH is set, which FEX only does with AFP.
   // Likewise BFCVTN only ignores the rounding mode, rounding to nearest even, and flushes denormal inputs to zero, as

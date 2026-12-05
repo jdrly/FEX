@@ -2,16 +2,60 @@
 
 #include "Common/CPUInfo.h"
 
+#include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/fextl/fmt.h>
 
+#include <atomic>
 #include <windows.h>
 
 #include "CPUFeatures.h"
 #include "FEXUnixLib.h"
+#include "HardwareTSO.h"
 
 namespace {
+
+struct WineAPFLGExceptionProbeState {
+  uintptr_t FaultPc {};
+  uintptr_t ResumePc {};
+  uintptr_t FailPc {};
+  uint32_t ExpectedBits {};
+  bool Handled {};
+  uint32_t CapturedCpsr {};
+};
+
+// Use a Win32 TLS slot backed directly by TEB->TlsSlots rather than C++ thread_local:
+// FEX's Windows DLLs link with -nostdlib/-nostartfiles and no IMAGE_TLS_DIRECTORY (_tls_used),
+// so implicit .tls accesses through TEB->ThreadLocalStoragePointer are uninitialized.
+std::atomic<DWORD> ActiveAPFLGProbeTlsSlot {TLS_OUT_OF_INDEXES};
+
+DWORD GetOrAllocAPFLGProbeTlsSlot() {
+  DWORD Slot = ActiveAPFLGProbeTlsSlot.load(std::memory_order_acquire);
+  if (Slot != TLS_OUT_OF_INDEXES) {
+    return Slot;
+  }
+
+  const DWORD NewSlot = TlsAlloc();
+  if (NewSlot == TLS_OUT_OF_INDEXES) {
+    return TLS_OUT_OF_INDEXES;
+  }
+
+  DWORD Expected = TLS_OUT_OF_INDEXES;
+  if (!ActiveAPFLGProbeTlsSlot.compare_exchange_strong(Expected, NewSlot, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    TlsFree(NewSlot);
+    return Expected;
+  }
+
+  return NewSlot;
+}
+
+struct ScopedAPFLGProbeSlot {
+  DWORD Slot;
+  ~ScopedAPFLGProbeSlot() {
+    TlsSetValue(Slot, nullptr);
+  }
+};
 
 HKEY OpenProcessorKey(uint32_t Idx) {
   HKEY Out;
@@ -108,7 +152,145 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
   // arm64ec supports synchronous faults without a double-fault dance.
   HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
 
+  HostFeatures.SupportsAPFLG = false;
+
   return HostFeatures;
+}
+
+void CPUFeatures::ProbeAPFLG(bool IsWine, FEXCore::HostFeatures& HostFeatures, bool (*CheckWineAPFLGCPSR)()) {
+  HostFeatures.SupportsAPFLG = false;
+
+  FEX_CONFIG_OPT(HostFeaturesOpt, HOSTFEATURES);
+  const bool EnableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::ENABLEAPFLG) != 0;
+  const bool DisableAPFLG = (HostFeaturesOpt() & FEXCore::Config::HostFeatures::DISABLEAPFLG) != 0;
+  if (!EnableAPFLG || DisableAPFLG) {
+    return;
+  }
+
+  if (!IsWine || !HostFeatures.SupportsFlagM || !CheckWineAPFLGCPSR) {
+    LogMan::Msg::IFmt("FEX: APFLG requested but host prerequisites (Wine, FlagM) are missing; leaving APFLG off");
+    return;
+  }
+
+  if (!HostFeatures.SupportsHardwareTSO || !FEX::Windows::HardwareTSO::PerThread()) {
+    LogMan::Msg::IFmt("FEX: APFLG requested but per-thread hardware TSO is inactive; leaving APFLG off");
+    return;
+  }
+
+  FEXUnixLib_CheckAPFLGHostArgs HostArgs {};
+  if (!FEX::Windows::UnixLib::CheckAPFLGHost(HostArgs)) {
+    LogMan::Msg::IFmt("FEX: APFLG requested but host virtualization check failed; leaving APFLG off");
+    return;
+  }
+  if (HostArgs.InVM && !HostArgs.AllowInVM) {
+    LogMan::Msg::IFmt("FEX: APFLG requested in a virtual machine (kern.hv_vmm_present!=0), where Virtualization.framework does not preserve NZCV[27:26]; leaving APFLG off");
+    return;
+  }
+
+  struct ProbeContext {
+    bool (*CheckWine)();
+    bool HardwareOK {};
+    bool WineOK {};
+  };
+
+  ProbeContext ProbeCtx {.CheckWine = CheckWineAPFLGCPSR};
+  const bool ProbePassed = FEX::Windows::HardwareTSO::RunWhileEnabled(
+    [](void* UserData) -> bool {
+      auto* Ctx = static_cast<ProbeContext*>(UserData);
+      Ctx->HardwareOK = FEX::ProbeHardwareAPFLG();
+      if (!Ctx->HardwareOK) {
+        return false;
+      }
+      Ctx->WineOK = Ctx->CheckWine();
+      return Ctx->WineOK;
+    },
+    &ProbeCtx);
+
+  if (ProbePassed) {
+    HostFeatures.SupportsAPFLG = true;
+    LogMan::Msg::IFmt("FEX: Using Apple hardware PF/AF (APFLG)");
+  } else if (!ProbeCtx.HardwareOK) {
+    LogMan::Msg::IFmt("FEX: APFLG requested but hardware NZCV PF/AF probe failed; leaving APFLG off");
+  } else {
+    LogMan::Msg::IFmt("FEX: Wine does not preserve APFLG NZCV bits across context recovery; leaving APFLG off");
+  }
+}
+
+bool CPUFeatures::HandleAPFLGProbeException(const EXCEPTION_RECORD* Exception, ARM64_NT_CONTEXT* NativeContext,
+                                            NTSTATUS (*ContinueFn)(ARM64_NT_CONTEXT*, BOOLEAN)) {
+  const DWORD Slot = ActiveAPFLGProbeTlsSlot.load(std::memory_order_acquire);
+  if (Slot == TLS_OUT_OF_INDEXES || !Exception || !NativeContext || !ContinueFn) {
+    return false;
+  }
+
+  auto* Probe = static_cast<WineAPFLGExceptionProbeState*>(TlsGetValue(Slot));
+  if (!Probe) {
+    return false;
+  }
+
+  if (Exception->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION || Probe->FaultPc == 0 || Probe->ResumePc == 0 || Probe->FailPc == 0 ||
+      NativeContext->Pc != Probe->FaultPc) {
+    return false;
+  }
+
+  Probe->CapturedCpsr = NativeContext->Cpsr;
+  Probe->Handled = true;
+  NativeContext->Cpsr |= Probe->ExpectedBits;
+  NativeContext->Pc = Probe->ResumePc;
+
+  __asm volatile("msr nzcv, xzr" ::: "cc");
+  ContinueFn(NativeContext, FALSE);
+
+  // If ContinueFn returned an error instead of transferring control with the probe bits
+  // set in Cpsr, clear the probe bits and redirect to the probe failure label so the
+  // probe returns false cleanly rather than letting the synthetic SIGILL escape.
+  Probe->Handled = false;
+  NativeContext->Cpsr &= ~Probe->ExpectedBits;
+  NativeContext->Pc = Probe->FailPc;
+  ContinueFn(NativeContext, FALSE);
+  ERROR_AND_DIE_FMT("FEX: Failed to resume after Wine APFLG CPSR probe exception");
+}
+
+__attribute__((noinline)) bool CPUFeatures::ProbeWineAPFLGExceptionRoundTrip() {
+  const DWORD Slot = GetOrAllocAPFLGProbeTlsSlot();
+  if (Slot == TLS_OUT_OF_INDEXES || TlsGetValue(Slot) != nullptr) {
+    return false;
+  }
+
+  static constexpr uint32_t APFLGBits = (1U << 26) | (1U << 27);
+  WineAPFLGExceptionProbeState Probe {
+    .ExpectedBits = APFLGBits,
+  };
+  if (!TlsSetValue(Slot, &Probe)) {
+    return false;
+  }
+  ScopedAPFLGProbeSlot Guard {Slot};
+
+  uint64_t OutNZCV = 0;
+  uint64_t Resumed = 0;
+  asm volatile(
+    "adr x9, 1f\n\t"
+    "str x9, %[FaultPc]\n\t"
+    "adr x9, 2f\n\t"
+    "str x9, %[ResumePc]\n\t"
+    "adr x9, 4f\n\t"
+    "str x9, %[FailPc]\n\t"
+    "msr nzcv, %x[Bits]\n\t"
+    "1:\n\t"
+    "udf #0\n\t"
+    "4:\n\t"
+    "mov %x[Resumed], #0\n\t"
+    "mov %x[Out], #0\n\t"
+    "b 3f\n\t"
+    "2:\n\t"
+    "mrs %x[Out], nzcv\n\t"
+    "mov %x[Resumed], #1\n\t"
+    "3:\n\t"
+    : [FaultPc] "=m"(Probe.FaultPc), [ResumePc] "=m"(Probe.ResumePc), [FailPc] "=m"(Probe.FailPc), [Out] "=&r"(OutNZCV), [Resumed] "=&r"(Resumed)
+    : [Bits] "r"(static_cast<uint64_t>(APFLGBits))
+    : "x9", "cc", "memory");
+
+  return Probe.Handled && Resumed == 1 && (Probe.CapturedCpsr & APFLGBits) == APFLGBits && (OutNZCV & APFLGBits) == APFLGBits;
 }
 
 CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {

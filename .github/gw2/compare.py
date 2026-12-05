@@ -316,6 +316,8 @@ PATCHED_MACHO_EXTRA_IMPORTS = {
     "pthread_key_delete": "/usr/lib/libSystem.B.dylib",
     "pthread_setspecific": "/usr/lib/libSystem.B.dylib",
     "sigaction": "/usr/lib/libSystem.B.dylib",
+    # jdrly/gw2-on-mac#397 (FEX_HOSTFEATURES=enableapflg): kern.hv_vmm_present check so macOS VMs stay on software PF/AF.
+    "sysctlbyname": "/usr/lib/libSystem.B.dylib",
 }
 
 

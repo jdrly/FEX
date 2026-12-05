@@ -694,4 +694,5 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
                        uint64_t MIDR);
 FEXCore::HostFeatures FetchHostFeatures(bool Is64BitMode);
 FEX::CPUFeatures GetCPUFeaturesFromIDRegisters();
+bool ProbeHardwareAPFLG();
 } // namespace FEX

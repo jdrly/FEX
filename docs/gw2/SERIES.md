@@ -68,6 +68,7 @@ How to read the columns:
 | `inline-ret-elide` | 1 | On ARM64EC, a single-site inlined leaf proven by an audited handler whitelist not to write memory, modify `rsp` or suspend inside its body keeps the call's return-address push for faults and SEH unwind and skips the return-address pop, compare and miss exit (ADR 0023, jdrly/gw2-on-mac#456). It came after the head this table was written against | `FEX_INLINERETELIDE` (off) | not in 0.2.1 | None yet. Its dev list row is `=1` | On the 3,197 units of #175's busy-span harness with `FEX_INLINECALLS=256` and #175's 1,232 sites, 183 of 983 inlined calls elide, cutting 2,958 host instructions (-0.30%, 993,171 to 990,213), 52 of them in `0x140a87000`, with 0 IRValidation errors. No number from play | **decide.** Never a default. The open case is cycles a frame and fps on and off with `FEX_INLINECALLS` |
 | `indirect-call-cache` | 1 | An indirect call or non-indexed memory indirect jump emits a pre-emitted guarded direct call (6 instructions) or jump (4 instructions) with `Record->GuestRIP` initialized to `~0ULL`, arming once via `ExitFunctionArm` (`b arm` to `nop` at `LookupLabel`, CMODX-safe) and linking via a dedicated `ExitFunctionLinkIndirect` (`BL <-> BL`, `B <-> B`, `B <-> NOP` far thunk). ARM64EC targets keep `GuestRIP = ~0ULL` and patch `b arm` to `nop` so misses fall straight into the out-of-line L1 lookup (ADR 0024, jdrly/gw2-on-mac#394). It came after the head this table was written against | `FEX_INDIRECTCALLCACHE` (off) | not in 0.2.1 | None yet. Its dev list row is `=1` | In #175's busy span indirect lookups held 1.39% of the game thread's samples (93% to their site's most common target, 91% to the first seen; bound 0.55 to 1.2%). Across the 3,109 hot units, 5,302 calls drop from 11 to 6 inline instructions and 87 memory jumps from 9 to 4. No number from play | **decide.** Never a default. The open case is cycles a frame, fps and `icsites.py` lookup share on and off |
 | `suspend-no-poll` | 1 | On ARM64EC, omits every JIT suspend doorbell poll (block entries, backward jumps, and inlined loop headers). `FEXUnixLib` wraps Wine's `SIGUSR1` handler to redirect interrupted JIT threads to a private per-thread out-of-line relocator that finishes the current basic block to the next recorded guest safe point without mutating shared JIT code (ADR 0025, jdrly/gw2-on-mac#410). It came after the head this table was written against | `FEX_SUSPENDWITHOUTPOLL` (off) | not in 0.2.1 | None yet. Its dev list row is for me to file | Removes all remaining block-entry, backward-jump, and inlined-loop-header polls on ARM64EC while allowing call-free conditional loops to suspend. Verified across all 3,109 hot GW2 units with 0 IRValidation errors and 55,962/55,962 relocations passing (including with `FEX_INDIRECTCALLCACHE` and `FEX_INLINERETELIDE`). No number from play yet | **decide.** Never a default. The open case is cycles a frame at equal draws in play |
+| `apple-apflg` | 1 | Keeps x86 PF and AF in Apple Silicon hardware NZCV bits 26 and 27 when `FEX_HOSTFEATURES=enableapflg` is set and the runtime bare-metal (`kern.hv_vmm_present=0`) + hardware + Wine CPSR probe passes (under `HardwareTSO::RunWhileEnabled`), and reclaims `REG_PF` (`r9`) and `REG_AF` (`r24`) for ARM64EC dynamic RA (6 to 8 GPRs), parking `REPE`/`REPNE CMPS` operands in `CPUState::CmpsLoopOperands[2]` inside existing tail padding (ADR 0026, jdrly/gw2-on-mac#397, ported from `aurora-silicon/fex` PR #6 and PR #22). It came after the head this table was written against | FEX's own `FEX_HOSTFEATURES` with `enableapflg` / `disableapflg` (off) | not in 0.2.1 | None yet. Needs `jdrly/wine#66` (`WINE_HEAT_APFLG=1`, `0xfe20fc30`) to activate in play | Stage 1 confirmed exact x86 PF/AF in NZCV bits 26 and 27 on my M5 Max under `thread_set_x86_64_compat(1)`, and a bare-metal preemption probe passed 20/20 100 ms spins, 32/32 threads over 48 thread-seconds, and 100/100 `SIGUSR1` deliveries with zero flips (Virtualization.framework VMs fail closed via `kern.hv_vmm_present`). Across all 3,109 hot GW2 units with `IRValidation` on: 0 asserts and 0 errors, -3,822 host words (-0.40%) on default switches and -10,804 (-0.69%; code-only -10,809, -0.74%) on dev.6 switches before the ARM64EC 6-to-8 GPR RA reclaim. No number from play yet | **decide.** Never a default. The open case is cycles a frame and fps in play with `WINE_HEAT_APFLG=1` |
 | `kept-0.3.1-history` | 31 | athei's 10 commits of the 0.3.1 base and my 21 on them, reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 30 |
 | `engine-move-merges` | 2 | `4af914c59`, with `597e7ccbedd`'s tree, and `35f3f2d0c` (#21), with `8a969bc74`'s | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
 
@@ -83,7 +84,7 @@ Numbers like #25 are this fork's pull requests. The triage is my workspace's
 - **Open:** `code-buffer`, `tso-syscalls`, `avx-hide`, `return-lookup`, `guest-address-literal`,
   `exit-fpcr`, `branch-fold`, `return-site-suspend`, `abi-flags`, `lookup-cache-unmark`,
   `exit-doorbell`, `inline-calls`, `memcpy-tail`, `bittest-fold`, `copy-prop`, `inline-ret-elide`,
-  `indirect-call-cache` and `suspend-no-poll`. None has a number from play.
+  `indirect-call-cache`, `suspend-no-poll` and `apple-apflg`. None has a number from play.
 
 ### Dropped
 
@@ -281,6 +282,7 @@ copy-prop
 inline-ret-elide
 indirect-call-cache
 suspend-no-poll
+apple-apflg
 engine-pins
 ```
 
@@ -318,6 +320,7 @@ copy-prop Copy propagation: Intra-block register copies and one-source shufps br
 inline-ret-elide Calls: Single-site safe inlined leaves elide the return check, behind a switch
 indirect-call-cache Indirect calls: An indirect call or memory jump arms once into a guarded direct branch, behind a switch
 suspend-no-poll Suspend: A thread suspends without a poll at every block entry, behind a switch
+apple-apflg Flags: Apple hardware PF/AF in NZCV and two reclaimed ARM64EC GPRs, behind a switch
 upstream-shufps SHUFPS: Upstream's one-source SHUFPS takes PSHUFD's path (FEX-Emu 604f018 and b5a4954)
 engine-pins Engine pins: The check against Mach9 0.4.0's engine, my disk cache version and the regenerated listings
 ```

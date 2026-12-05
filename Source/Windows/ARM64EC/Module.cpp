@@ -1062,6 +1062,8 @@ static void* ExitFunctionCounted = &ExitFunctionECCounted;
 static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530,
               "Module.S: ExitFunctionECSkipFPCRFrameDoorbell finds the doorbell at x28 + 0x530");
 
+FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "\"#NtContinueNative\"")
+
 NTSTATUS ProcessInit() {
   if (!InitSyscalls()) {
     return STATUS_NOT_SUPPORTED;
@@ -1103,6 +1105,7 @@ NTSTATUS ProcessInit() {
     auto HostFeatures =
       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec, FEX::Windows::UnixLib::GetPID());
     HostFeatures.SupportsHardwareTSO = FEX::Windows::HardwareTSO::Init();
+    FEX::Windows::CPUFeatures::ProbeAPFLG(IsWine, HostFeatures, ProbeWineAPFLGCPSR);
 
     FEX_CONFIG_OPT(ExitFPCRCheck, EXITFPCRCHECK);
     if (ExitFPCRCheck() == FEXCore::Config::CONFIG_EXITFPCRCHECK_AFP && !HostFeatures.SupportsAFP) {
@@ -1693,6 +1696,11 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 }
 
 NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+  if (FEX::Windows::CPUFeatures::HandleAPFLGProbeException(
+        Exception, NativeContext, [](ARM64_NT_CONTEXT* Context, BOOLEAN Alert) { return NtContinueNative(Context, Alert); })) {
+    return STATUS_SUCCESS;
+  }
+
   bool Cont {};
   {
     // The tracker can allocate with IntervalsLock held, see ResetToConsistentStateImpl
