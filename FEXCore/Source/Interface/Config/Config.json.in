@@ -112,7 +112,9 @@
           "ENABLEBF16": "enablebf16",
           "DISABLEBF16": "disablebf16",
           "ENABLETPIDRRO": "enabletpidrro",
-          "DISABLETPIDRRO": "disabletpidrro"
+          "DISABLETPIDRRO": "disabletpidrro",
+          "ENABLEAPFLG": "enableapflg",
+          "DISABLEAPFLG": "disableapflg"
         },
         "Desc": [
           "Allows controlling of the CPU features in the JIT.",
@@ -138,6 +140,7 @@
           "\t{enable,disable}3dnow: Will force enable or disable 3DNow! even if the host doesn't support it",
           "\t{enable,disable}sse4a: Will force enable or disable SSE4a even if the host doesn't support it",
           "\t{enable,disable}mops: Will force enable or disable FEAT_MOPS even if the host doesn't support it",
+          "\t{enable,disable}apflg: Opt into Apple's hardware x86 PF/AF in NZCV bits 26 and 27 when the host probe succeeds",
           "\t{enable,disable}i8mm: Will force enable or disable i8mm even if the host doesn't support it",
           "\t{enable,disable}dotprod: Will force enable or disable dotprod even if the host doesn't support it",
           "\t{enable,disable}bf16: Will force enable or disable bf16 even if the host doesn't support it",

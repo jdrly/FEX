@@ -548,10 +548,12 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
     // Packed in to the same bit locations as RFLAG_NZCV_LOC.
     Packed_NZCV = PSTATE;
 
-    // If we were in the JIT then PF and AF are in registers.
-    // Move them to the CPUState frame now.
-    Frame->State.pf_raw = HostGPRs[CPU::REG_PF.Idx()];
-    Frame->State.af_raw = HostGPRs[CPU::REG_AF.Idx()];
+    if (!HostFeatures.SupportsAPFLG) {
+      // If we were in the JIT then PF and AF are in registers.
+      // Move them to the CPUState frame now.
+      Frame->State.pf_raw = HostGPRs[CPU::REG_PF.Idx()];
+      Frame->State.af_raw = HostGPRs[CPU::REG_AF.Idx()];
+    }
   } else {
     // If we were not in the JIT then the NZCV state is stored in the CPUState RFLAG_NZCV_LOC.
     // SF/ZF/CF/OF are packed in a 32-bit value in RFLAG_NZCV_LOC.
@@ -572,15 +574,23 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
   EFLAGS |= ZF << X86State::RFLAG_ZF_RAW_LOC;
   EFLAGS |= SF << X86State::RFLAG_SF_RAW_LOC;
 
-  // PF calculation is deferred, calculate it now.
-  // Popcount the 8-bit flag and then extract the lower bit.
-  uint32_t PFByte = Frame->State.pf_raw & 0xff;
-  uint32_t PF = std::popcount(PFByte ^ 1) & 1;
-  EFLAGS |= PF << X86State::RFLAG_PF_RAW_LOC;
+  uint32_t PF, AF;
+  if (HostFeatures.SupportsAPFLG) {
+    // Apple APFLG: PF and AF are in NZCV bits 26 and 27, which the kernel also
+    // reports in PSTATE.
+    PF = (Packed_NZCV >> IR::OpDispatchBuilder::APFLG_PF_BIT) & 1;
+    AF = (Packed_NZCV >> IR::OpDispatchBuilder::APFLG_AF_BIT) & 1;
+  } else {
+    // PF calculation is deferred, calculate it now.
+    // Popcount the 8-bit flag and then extract the lower bit.
+    uint32_t PFByte = Frame->State.pf_raw & 0xff;
+    PF = std::popcount(PFByte ^ 1) & 1;
 
-  // AF calculation is deferred, calculate it now.
-  // XOR with PF byte and extract bit 4.
-  uint32_t AF = ((Frame->State.af_raw ^ PFByte) & (1 << 4)) ? 1 : 0;
+    // AF calculation is deferred, calculate it now.
+    // XOR with PF byte and extract bit 4.
+    AF = ((Frame->State.af_raw ^ PFByte) & (1 << 4)) ? 1 : 0;
+  }
+  EFLAGS |= PF << X86State::RFLAG_PF_RAW_LOC;
   EFLAGS |= AF << X86State::RFLAG_AF_RAW_LOC;
 
   uint8_t TFByte = Frame->State.flags[X86State::RFLAG_TF_RAW_LOC];
@@ -678,6 +688,11 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
   Packed_NZCV |= (EFLAGS & (1U << X86State::RFLAG_CF_RAW_LOC)) ? 0 : 1U << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_CF_RAW_LOC);
   Packed_NZCV |= (EFLAGS & (1U << X86State::RFLAG_ZF_RAW_LOC)) ? 1U << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_ZF_RAW_LOC) : 0;
   Packed_NZCV |= (EFLAGS & (1U << X86State::RFLAG_SF_RAW_LOC)) ? 1U << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_SF_RAW_LOC) : 0;
+  if (HostFeatures.SupportsAPFLG) {
+    // Apple APFLG: PF and AF live in NZCV bits 26 and 27.
+    Packed_NZCV |= (EFLAGS & (1U << X86State::RFLAG_PF_RAW_LOC)) ? 1U << IR::OpDispatchBuilder::APFLG_PF_BIT : 0;
+    Packed_NZCV |= (EFLAGS & (1U << X86State::RFLAG_AF_RAW_LOC)) ? 1U << IR::OpDispatchBuilder::APFLG_AF_BIT : 0;
+  }
   memcpy(&Frame->State.flags[X86State::RFLAG_NZCV_LOC], &Packed_NZCV, sizeof(Packed_NZCV));
 
   // Reserved, Read-As-1, Write-as-1
@@ -997,14 +1012,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // SMC, rebuilds the state with ReconstructThreadState (or SpillSRA on
         // Linux) from the SRA registers and the context, and DF is only in the
         // context once this flush has written it back.
-        Thread->OpDispatcher->FlushRegisterCache(true);
-
         // A decode error, a fetch fault at the first byte and an instruction past the 15-byte length limit have InstSize 0,
         // as the length isn't known, which leaves no range to validate. A partial fetch fault keeps the bytes it could read.
         const bool ValidatesCode = (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) && DecodedInfo->InstSize;
+        const bool SideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
+
+        // Pending APFLG PF/AF may stay out of NZCV across an instruction that
+        // cannot fault or leave the block; anything else sees them in NZCV.
+        Thread->OpDispatcher->FlushRegisterCache(true, false, !(!TableInfo || ValidatesCode || SideEffects));
 
         // A fault in ValidateCode is the instruction's fetch fault, which needs its RIP, see IsCodeValidationRead
-        if (ExtendedDebugInfo || ValidatesCode || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+        if (ExtendedDebugInfo || ValidatesCode || SideEffects) {
           Thread->OpDispatcher->_GuestOpcode(static_cast<int32_t>(InstAddress - GuestRIP));
         }
 

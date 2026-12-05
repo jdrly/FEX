@@ -333,6 +333,27 @@ void CodeSizeValidation::CalculateBaseStats(FEXCore::Context::Context* CTX, FEXC
       }
       fextl::fmt::print("\n");
     }
+
+    // My fork's runner reports two APFLG probes with FEX_HOSTFEATURES=disableapflg, enableapflg and unset
+    // (jdrly/gw2-on-mac#397): add eax, edx + setp al drops software parity (cnt) and raw PF/AF stores under APFLG,
+    // and add eax, -31 + lahf checks the negative-immediate AF path.
+    constexpr static struct {
+      const char* Name;
+      uint8_t Code[6];
+      size_t Size;
+      int32_t MaxInst;
+    } APFLGProbes[] = {
+      {"add-setp", {0x01, 0xd0, 0x0f, 0x9a, 0xc0}, 5, 2}, // add eax, edx; setp al
+      {"neg-imm", {0x83, 0xc0, 0xe1, 0x9f}, 4, 2},        // add eax, -31; lahf
+    };
+    for (const auto& Probe : APFLGProbes) {
+      auto Stats = CompileAndGetStats(CTX, Thread, Probe.Code, Probe.Size, Probe.MaxInst);
+      fextl::fmt::print("APFLG {}: {} instructions:", Probe.Name, Stats.second.size());
+      for (const auto& Line : Stats.second) {
+        fextl::fmt::print(" [{}]", Line.c_str());
+      }
+      fextl::fmt::print("\n");
+    }
   }
 
   SetupInfoDisabled = false;
@@ -897,6 +918,16 @@ int main(int argc, char** argv, char** const envp) {
   // Always enable preserve_all abi.
   HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEPRESERVEALLABI);
 
+  // Capture APFLG opt-in from FEX_HOSTFEATURES directly: this tool does not load environment variables into
+  // FEXCore::Config (jdrly/gw2-on-mac#397). CodeSizeValidation only compiles and disassembles code; it never executes it.
+  bool EnvEnableAPFLG = false;
+  bool EnvDisableAPFLG = false;
+  if (const char* EnvHostFeatures = getenv("FEX_HOSTFEATURES")) {
+    const std::string_view View {EnvHostFeatures};
+    EnvEnableAPFLG = View.find("enableapflg") != std::string_view::npos;
+    EnvDisableAPFLG = View.find("disableapflg") != std::string_view::npos;
+  }
+
   FEXCore::Config::Set(FEXCore::Config::CONFIG_HOSTFEATURES, fextl::fmt::format("{}", HostFeatureControl));
   FEXCore::Config::Set(FEXCore::Config::CONFIG_FORCESVEWIDTH, fextl::fmt::format("{}", SVEWidth));
 
@@ -905,6 +936,9 @@ int main(int argc, char** argv, char** const envp) {
   {
     auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
     HostFeatures.IsInstCountCI = true;
+    if (EnvEnableAPFLG && !EnvDisableAPFLG && HostFeatures.SupportsFlagM) {
+      HostFeatures.SupportsAPFLG = true;
+    }
     if (TestHeaderData->Bitness == 64 && getenv("FEX_INLINECALLS")) {
       HostFeatures.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
     }

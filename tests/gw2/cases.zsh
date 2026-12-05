@@ -718,6 +718,82 @@ check copyprop-engine-like mine 60 copyprop.exe "$copyprop" $enginelike
 check indirectcache-dev mine 120 indirectcache.exe "$indirectcache" $dev
 check indirectcache-engine-like mine 120 indirectcache.exe "$indirectcache" $enginelike
 
+# Apple hardware PF/AF (jdrly/gw2-on-mac#397): apflg.exe tests negative-immediate AF, narrow 8/16-bit
+# flags, shifts, adcx/adox loop passthrough, ucomiss, repe/repne cmps, popfq, VEH fault recovery,
+# a 50ms no-suspend pure spin, and thread suspend/resume (with the infinite pure LOOP self-loop gated
+# on GW2_APFLG_LOOP_INFINITE=1). Bare-metal Apple Silicon preserves NZCV[27:26] across preemptions,
+# whereas macOS Virtualization.framework (xcode-27 CI VMs, kern.hv_vmm_present=1) corrupts bits 27:26
+# on vCPU exits (~1/150ms), so ProbeAPFLG refuses APFLG in a VM unless FEX_GW2_TEST_APFLG_IN_VM=1 is
+# set. Under stock Mach9 Wine (cpsr_user_mask 0xf620fc30), even past the VM gate the Wine CPSR probe
+# fails closed. Under GW2_APFLG_WINE (my FEX + jdrly/wine's ntdll.so #463 + WINE_HEAT_APFLG=1):
+# - apflg-vm-refuse verifies default VM refusal and full software fallback (including spin + suspend);
+# - apflg_active_check sets FEX_GW2_TEST_APFLG_IN_VM=1 and GW2_APFLG_SKIP_SPIN=1 so live Apple
+#   hardware APFLG activates and exercises all 8 deterministic hardware suites without VM-exit flakes.
+apflg='gw2 test apflg: passed'
+apflgon=(FEX_HOSTFEATURES=enableapflg)
+apflg_in_vm=0
+if [[ $(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 0) == 1 ]]; then
+  apflg_in_vm=1
+fi
+apflg_vm_refuse_check() {
+  local label=apflg-vm-refuse
+  (( apflg_in_vm )) || return 0
+  [[ $which == mine && -n ${GW2_APFLG_WINE:-} ]] || return 0
+  in_lane $label apflg.exe || return 0
+  local aprefix=$work/mine-apflg
+  mkdir -p "$aprefix"
+  begin_case $label
+  if ! "$here/run.zsh" "$GW2_APFLG_WINE" "$aprefix" "$label" 90 "$apflg" "$tests/apflg.exe" \
+    WINE_HEAT_APFLG=1 WINE_HEAT_EXE=apflg.exe $apflgon FEX_SILENTLOG=0 WINEDEBUG=; then
+    failed+=1
+    return 0
+  fi
+  if [[ -f $aprefix/$label.log ]] && \
+     tr -d '\r' <"$aprefix/$label.log" | grep -F 'FEX: APFLG requested in a virtual machine' >/dev/null && \
+     ! tr -d '\r' <"$aprefix/$label.log" | grep -F 'FEX: Using Apple hardware PF/AF (APFLG)' >/dev/null; then
+    print "ok    $label: APFLG refused in VM and fell back cleanly"
+  else
+    print "FAIL  $label: expected VM refusal log without APFLG activation in $aprefix/$label.log"
+    failed+=1
+  fi
+}
+apflg_active_check() {
+  local label=$1
+  shift
+  [[ $which == mine && -n ${GW2_APFLG_WINE:-} ]] || return 0
+  in_lane $label apflg.exe || return 0
+  local aprefix=$work/mine-apflg
+  local -a vm_env=()
+  if (( apflg_in_vm )); then
+    vm_env=(FEX_GW2_TEST_APFLG_IN_VM=1 GW2_APFLG_SKIP_SPIN=1)
+  else
+    vm_env=(GW2_APFLG_LOOP_INFINITE=1)
+  fi
+  mkdir -p "$aprefix"
+  begin_case $label
+  if ! "$here/run.zsh" "$GW2_APFLG_WINE" "$aprefix" "$label" 90 "$apflg" "$tests/apflg.exe" \
+    WINE_HEAT_APFLG=1 WINE_HEAT_EXE=apflg.exe $vm_env \
+    $apflgon FEX_SILENTLOG=0 WINEDEBUG= "$@"; then
+    failed+=1
+    return 0
+  fi
+  if [[ -f $aprefix/$label.log ]] && tr -d '\r' <"$aprefix/$label.log" | grep -F 'FEX: Using Apple hardware PF/AF (APFLG)' >/dev/null; then
+    print "ok    $label: APFLG activated on Apple hardware"
+  else
+    print "FAIL  $label: expected 'FEX: Using Apple hardware PF/AF (APFLG)' in $aprefix/$label.log"
+    failed+=1
+  fi
+}
+check apflg-default both 90 apflg.exe "$apflg"
+check apflg-on mine 90 apflg.exe "$apflg" $apflgon
+check apflg-log mine 90 apflg.exe "$apflg" FEX_GW2_TEST_APFLG_IN_VM=1 $apflgon FEX_SILENTLOG=0 WINEDEBUG=
+if [[ $which == mine ]]; then report apflg-fallback-stock-wine apflg-log '*FEX: Wine does not preserve APFLG NZCV bits*'; fi
+apflg_vm_refuse_check
+apflg_active_check apflg-active
+check apflg-dev mine 90 apflg.exe "$apflg" $dev $apflgon
+apflg_active_check apflg-active-dev $dev
+check apflg-engine-like mine 90 apflg.exe "$apflg" $enginelike
+
 # The inline set (jdrly/gw2-on-mac#408, #456), under mine only: the dev set with FEX_INLINECALLS=64,
 # FEX_INLINERETELIDE=1 and no list, so every direct call to a callee that qualifies inlines and safe
 # single-site leaves elide their return check, in these programs and in the CRT code under them. The
@@ -737,6 +813,8 @@ check memcpytail-inline mine 60 memcpytail.exe "$memcpytail" $inlineset
 check bittestfold-inline mine 60 bittestfold.exe "$bittestfold" $inlineset
 check copyprop-inline mine 60 copyprop.exe "$copyprop" $inlineset
 check indirectcache-inline mine 120 indirectcache.exe "$indirectcache" $inlineset
+check apflg-inline mine 90 apflg.exe "$apflg" $inlineset $apflgon
+apflg_active_check apflg-active-inline $inlineset
 
 # The poll-free suspend set (jdrly/gw2-on-mac#410), under mine only: the dev set with
 # FEX_SUSPENDWITHOUTPOLL=1, plus FEX_INLINECALLS=64 and FEX_INLINERETELIDE=1 on the inline cases.
@@ -761,3 +839,5 @@ check memcpytail-suspfree mine 60 memcpytail.exe "$memcpytail" $suspfreeset
 check bittestfold-suspfree mine 60 bittestfold.exe "$bittestfold" $suspfreeset
 check copyprop-suspfree mine 60 copyprop.exe "$copyprop" $suspfreeset
 check indirectcache-suspfree mine 120 indirectcache.exe "$indirectcache" $suspfreeset
+check apflg-suspfree mine 90 apflg.exe "$apflg" GW2_APFLG_LOOP_INFINITE=1 $suspfreeset $apflgon
+apflg_active_check apflg-active-suspfree $suspfreeset

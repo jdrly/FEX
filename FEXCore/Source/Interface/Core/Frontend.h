@@ -139,7 +139,7 @@ private:
   bool TryInlineCall(uint64_t Target, uint64_t ReturnRIP);
   void RejectInline(uint64_t Origin);
   void CheckInlinedCallees();
-  void FindLoopsWithInlinedCalls();
+  void FindLoopsNeedingSuspendCheck();
   uint64_t BlockOriginOf(uint64_t BlockEntry) const {
     auto It = BlockOrigin.find(BlockEntry);
     return It == BlockOrigin.end() ? 0 : It->second;
@@ -157,6 +157,8 @@ private:
   uint64_t InlineRejectedFor {~0ULL};
   bool InlineRetry {};
   uint32_t InlineRetries {};
+  // Whether this unit decoded a LOOP/JrCXZ into multiblock range under APFLG (jdrly/gw2-on-mac#397)
+  bool HasMultiblockLoopOp {};
 
   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
   void PruneInlinedBranchDataMasks();

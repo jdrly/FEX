@@ -108,4 +108,21 @@ void EnsureOff(FEXCore::Core::CpuStateFrame* Frame) {
   CountSwitch(Frame);
   CallTrap(0);
 }
+
+bool RunWhileEnabled(bool (*Fn)(void*), void* UserData) {
+  if (!PerThread() || !Fn) {
+    return false;
+  }
+
+  if (CallTrap(1) != 0) {
+    return false;
+  }
+
+  const bool Result = Fn(UserData);
+  if (CallTrap(0) != 0) {
+    return false;
+  }
+
+  return Result;
+}
 } // namespace FEX::Windows::HardwareTSO

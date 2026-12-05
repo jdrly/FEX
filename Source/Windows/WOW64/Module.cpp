@@ -855,6 +855,8 @@ public:
   }
 };
 
+FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "NtContinue")
+
 void BTCpuProcessInit() {
   FEX::Windows::InitCRTProcess();
   FEX::Windows::SetupThreadHandlers();
@@ -890,6 +892,7 @@ void BTCpuProcessInit() {
     auto HostFeatures =
       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64, FEX::Windows::UnixLib::GetPID());
     HostFeatures.SupportsHardwareTSO = FEX::Windows::HardwareTSO::Init();
+    FEX::Windows::CPUFeatures::ProbeAPFLG(IsWine, HostFeatures, ProbeWineAPFLGCPSR);
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }
 
@@ -1388,6 +1391,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
 }
 
 NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
+  if (Ptrs &&
+      FEX::Windows::CPUFeatures::HandleAPFLGProbeException(
+        Ptrs->ExceptionRecord, Ptrs->ContextRecord, [](ARM64_NT_CONTEXT* Context, BOOLEAN Alert) { return NtContinue(Context, Alert); })) {
+    return STATUS_SUCCESS;
+  }
+
   if (BTCpuResetToConsistentStateImpl(Ptrs)) {
     // Resuming JIT code does not pass through LockJITContext.
     if (auto Thread = GetTLS().ThreadState(); Thread && IsAddressInJit(Ptrs->ContextRecord->Pc)) {

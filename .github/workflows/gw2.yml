@@ -75,8 +75,11 @@
 #   inlined leaves under HostType=Arm64ec and asserts that FEX_INLINERETELIDE=1 drops the return
 #   check and miss exit on the safe leaf while keeping the push and leaving the writer unchanged.
 #   FEXCore's API tests check the lookup cache's unmark-before-free order (LookupCache.cpp,
-#   jdrly/gw2-on-mac#406) and FEX_SUSPENDWITHOUTPOLL's ARM64 out-of-line relocator and safe-point
-#   tail decoding (SuspendWithoutPoll.cpp, jdrly/gw2-on-mac#410).
+#   jdrly/gw2-on-mac#406), FEX_SUSPENDWITHOUTPOLL's ARM64 out-of-line relocator and safe-point
+#   tail decoding (SuspendWithoutPoll.cpp, jdrly/gw2-on-mac#410), and Apple APFLG flag state and
+#   codegen (APFLG.cpp, jdrly/gw2-on-mac#397). CodeSizeValidation also checks
+#   FEX_HOSTFEATURES=enableapflg drops software parity folding on add+setp while unset matches
+#   disableapflg.
 #   FEX_SKIPRETURNSITESUSPENDCHECK (jdrly/gw2-on-mac#389) and FEX_SUSPENDWITHOUTPOLL
 #   (jdrly/gw2-on-mac#410) change JIT polling only on Windows: on Linux the asm passes run with
 #   them off.
@@ -170,6 +173,9 @@ env:
   # athei/mach9's v0.4.0, and its smoke/fex.c there, for the test stage
   MACH9_COMMIT: cc71942acedec93aa48c98fcdba73ddf0f383399
   FEX_SMOKE_SHA256: 42352991f5867f9c401d12a7352c7fd3579cd35815843379b88c0d2985ca59ac
+  # jdrly/wine's ntdll.so with WINE_HEAT_APFLG=1 (jdrly/gw2-on-mac#463), for positive APFLG activation tests (#397)
+  WINE_APFLG_COMMIT: 22561746866d5bc7a09e8a7fb75d83c14a6eaeda
+  WINE_APFLG_SHA256: baacec6703fd56f1d04e2f029d3742903fb2bb71a324302c17252d55b2ae1229
   CORE_RUNNER: &core_runner ubuntu-24.04-arm
 
 defaults:
@@ -513,7 +519,7 @@ jobs:
           names = lambda d: {"FEX_" + n.upper() for group in d["Options"].values() for n in group}
           head = json.load(open(f"{src}/{path}"))
           old = json.loads(subprocess.run(["git", "-C", src, "show", f"{base}:{path}"], check=True, capture_output=True).stdout)
-          print(" ".join(sorted(names(head) - names(old)) + ["FEX_HOSTFEATURES=disableavx"]))' "$SRC" "$BASE_COMMIT")
+          print(" ".join(sorted(names(head) - names(old)) + ["FEX_HOSTFEATURES=disableavx", "FEX_HOSTFEATURES=enableapflg"]))' "$SRC" "$BASE_COMMIT")
           format=$(sed -n 's/^ *static constexpr uint16_t FormatVersion = \([0-9]*\);$/\1/p' "$SRC/FEXCore/Source/Interface/Core/DiskCache.h")
           [[ -n $format ]] || { echo "::error::no FormatVersion in DiskCache.h"; exit 1; }
           {
@@ -596,6 +602,17 @@ jobs:
           # a second copy of mine for the long cases' lane: run.zsh tells a run's processes by the
           # engine they run from, so two lanes need two
           cp -Rc "$m" "$RUNNER_TEMP/engine-mine-long"
+          # a third copy of mine with jdrly/wine's ntdll.so (WINE_HEAT_APFLG=1, jdrly/gw2-on-mac#463)
+          # so apflg.exe exercises live Apple hardware PF/AF activation, not just software fallback
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wine-ntdll.tar.xz" \
+            "https://github.com/jdrly/wine/releases/download/arm64-builds/ntdll-arm64-$WINE_APFLG_COMMIT.tar.xz"
+          echo "$WINE_APFLG_SHA256  $RUNNER_TEMP/wine-ntdll.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/wine-ntdll"
+          tar -xf "$RUNNER_TEMP/wine-ntdll.tar.xz" -C "$RUNNER_TEMP/wine-ntdll" ntdll.so
+          cp -Rc "$m" "$RUNNER_TEMP/engine-mine-apflg"
+          install -m 755 "$RUNNER_TEMP/wine-ntdll/ntdll.so" "$RUNNER_TEMP/engine-mine-apflg/wine/lib/wine/aarch64-unix/ntdll.so"
+          xattr -drs com.apple.quarantine "$RUNNER_TEMP/engine-mine-apflg"
+          shasum -a 256 "$RUNNER_TEMP/engine-mine-apflg/wine/lib/wine/aarch64-unix/ntdll.so"
       - name: Tests on the engine
         id: engine-tests
         if: ${{ !cancelled() && steps.engines.outcome == 'success' && steps.tested.outputs.green != '1' && steps.tested.outputs.docs != '1' }}
@@ -604,7 +621,8 @@ jobs:
           status=0
           # stage <lane> <copy of my engine>: engine.zsh with that copy, in that lane (none: every case)
           stage() {
-            GW2_LANE=$1 "$SRC/tests/gw2/engine.zsh" "$RUNNER_TEMP/engine-own/wine" "$RUNNER_TEMP/$2/wine" "$RUNNER_TEMP/tests" \
+            GW2_LANE=$1 GW2_APFLG_WINE=$RUNNER_TEMP/engine-mine-apflg/wine \
+              "$SRC/tests/gw2/engine.zsh" "$RUNNER_TEMP/engine-own/wine" "$RUNNER_TEMP/$2/wine" "$RUNNER_TEMP/tests" \
               "$RUNNER_TEMP/engine-tests" "$BASE_VERSION" "$mine"
           }
           if grep -q GW2_LANE "$SRC/tests/gw2/engine.zsh"; then
@@ -710,7 +728,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DENABLE_ASSERTIONS=True \
             -DENABLE_VIXL_DISASSEMBLER=True -DBUILD_TESTING=True -DBUILD_THUNKS=False -DBUILD_FEXCONFIG=False
           cmake --build build --target TestHarnessRunner CodeSizeValidation asm_files 32bit_asm_files instcountci_test_files \
-            FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll
+            FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG
           ccache --show-stats
       - name: Save ccache
         if: ${{ !cancelled() }}
@@ -791,9 +809,12 @@ jobs:
           git diff --name-only -- unittests/InstructionCountCI | sed 's/^/instcountci-numbers /' >"$out/instcountci-numbers.failed"
           # after the diff: this run writes the new numbers files too
           suite instcountci-lookup-off 'InstCountCI/.*\.instcountci$' FEX_ENTRYHEADERLOOKUP=0
-          # FEXCore API tests: lookup cache unmark-before-free (jdrly/gw2-on-mac#406) and
-          # FEX_SUSPENDWITHOUTPOLL relocator + safe-point metadata (jdrly/gw2-on-mac#410)
-          suite apitests '\.(LookupCache|SuspendWithoutPoll)\.FEXCore_Tests$'
+          # FEXCore API tests: lookup cache unmark-before-free (jdrly/gw2-on-mac#406),
+          # FEX_SUSPENDWITHOUTPOLL relocator + safe-point metadata (jdrly/gw2-on-mac#410), and
+          # Apple APFLG flag state + codegen (jdrly/gw2-on-mac#397)
+          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG)\.FEXCore_Tests$'
+          # Verify FEX_HOSTFEATURES=enableapflg gracefully falls back on non-Apple Linux arm64
+          suite asm-apflg-fallback 'Flags/(AF_negative_imm|APFLG_loop_passthrough|APFLG_repe_cmps)\.asm$' FEX_HOSTFEATURES=disablesve,disableafp,enableapflg
           LC_ALL=C sort "$out"/*.failed >"$out/failures"
           # a block's entry, from CodeSizeValidation's NOP block, with FEX_ENTRYHEADERLOOKUP off, on
           # and unset, which has to be on
@@ -933,6 +954,36 @@ jobs:
           done
           if [[ ! -s $out/icache-0 ]] || ! cmp -s "$out/icache-0" "$out/icache-unset"; then
             echo "::error::FEX_INDIRECTCALLCACHE unset has to emit the probes as at 0"
+            status=1
+          fi
+          # two APFLG probes, from CodeSizeValidation on FlagM/Primary (APFLG requires FlagM), with
+          # FEX_HOSTFEATURES=disableapflg, enableapflg and unset (jdrly/gw2-on-mac#397). Unset has to
+          # match disableapflg, and enableapflg has to drop software parity folding and shorten add-setp.
+          for v in disableapflg enableapflg unset; do
+            if [[ $v == unset ]]; then vars=(-u FEX_HOSTFEATURES); else vars=("FEX_HOSTFEATURES=$v"); fi
+            rc=0
+            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/FlagM/Primary.json.instcountci \
+              >"$out/apflg-all-$v" 2>&1 || rc=$?
+            grep -E '^APFLG (add-setp|neg-imm): ' "$out/apflg-all-$v" >"$out/apflg-$v" || true
+            sed "s/^/FEX_HOSTFEATURES=$v: /" "$out/apflg-$v" | tee -a "$out/totals"
+            if (( rc >= 128 )); then
+              echo "::error::CodeSizeValidation ended with $rc with FEX_HOSTFEATURES=$v"
+              tail -n 20 "$out/apflg-all-$v"
+              status=1
+            fi
+          done
+          if [[ ! -s $out/apflg-disableapflg ]] || ! cmp -s "$out/apflg-disableapflg" "$out/apflg-unset"; then
+            echo "::error::FEX_HOSTFEATURES unset has to emit the APFLG probes as with disableapflg"
+            status=1
+          fi
+          apflg_off=$(sed -n 's/^APFLG add-setp: \([0-9]*\) .*/\1/p' "$out/apflg-disableapflg")
+          apflg_on=$(sed -n 's/^APFLG add-setp: \([0-9]*\) .*/\1/p' "$out/apflg-enableapflg")
+          apflg_off_line=$(grep '^APFLG add-setp: ' "$out/apflg-disableapflg" || true)
+          apflg_on_line=$(grep '^APFLG add-setp: ' "$out/apflg-enableapflg" || true)
+          if [[ -z $apflg_off || -z $apflg_on ]] || (( apflg_on == 0 || apflg_on >= apflg_off )) \
+             || [[ $apflg_off_line != *"lsr #4"* ]] || [[ $apflg_on_line == *"lsr #4"* ]] \
+             || [[ $apflg_on_line != *"#26, #1"* ]]; then
+            echo "::error::FEX_HOSTFEATURES=enableapflg has to shorten add-setp and read PF from NZCV bit 26: off=${apflg_off:-none}, on=${apflg_on:-none}"
             status=1
           fi
           exit "$status"
