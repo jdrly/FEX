@@ -159,12 +159,44 @@ places them all, so each topic is one commit.
 That is 15 topics: 14 of the table's, and `options`, which holds `Config.json.in` and `Context.h`.
 Every switch is declared there one under the other, so without it leaving one switch topic out
 conflicts in every later one. It also holds two lines of `Context.h` that aren't declarations
-(`SyncCurrentBlock` and the entry locks' array). `engine-pins` is last, as `AGENTS.md` asks of the
-disk cache bump, with every `FormatVersion` change and listing of the series in it. `counters`
+(`SyncCurrentBlock` and the entry locks' array). In that 2026-11-26 build, `engine-pins` is last, as
+`AGENTS.md` asks of the disk cache bump, with every `FormatVersion` change and listing of the series
+in it. `counters`
 takes slices from 2 commits: #26's lines are all under `.github` and `docs`. Each series commit's
 message names its topic in `Series-Topic:` and lists the `gw2-on-mac` commits it is made of.
 
 Onto athei's `macos-patched` at `cfcbb86469d`, the tip of 2026-11-25, all 15 apply clean.
+
+On 2026-12-06, with the 16 commits after `9085ab554` mapped through `d8fab21bfaa` (`FormatVersion`
+73), the series builds into 32 commits for 31 topics. `engine-pins` (the `FormatVersion` bump) is
+28th, and four commits follow it in round 2: `singlestep-fix` part 2 (`9085ab554`, which runs after
+`return-lookup`), `indirect-call-cache`, `suspend-no-poll` and `apple-apflg`. Onto Mach9 v0.6.0's
+FEX commit `7cfbcc683c8` (`7cfbcc683c86a9f239e076437afb44e89a1e3903`), 25 commits apply clean,
+`upstream-shufps` is empty because v0.6.0 carries FEX-Emu `604f018` and `b5a4954`, and 6 conflict:
+
+- `ci`: 9 upstream workflow files I deleted and upstream changed.
+- `block-lookups`: `Source/Tools/CodeSizeValidation/Main.cpp` (1 hunk).
+- `avx-hide`: `Source/Windows/Common/CPUFeatures.cpp` (1 hunk). v0.6.0 carries upstream `834c976`
+  (`SupportsAVXInst`) and drops `HostFeatures.SupportsAVX = HostType == Arm64ec` because WOW64
+  gained AVX support. `Source/Common/HostFeatures.cpp` still sets `SupportsAES256` before
+  `OverrideFeatures` applies `disableavx`, so `avx-hide`'s resolution still has to clear
+  `SupportsAES256` when `!HostFeatures.SupportsAVX()`. The earlier FEX-2611.1 base (`83d5b75d4`)
+  moved `SupportsAVX` into `ProcessFeatures.SupportsAVX` instead. Today the workspace check
+  `avx-field` flags only `SupportsAVXInst`. Flagging `ProcessFeatures.SupportsAVX` as well is
+  tracked in jdrly/gw2-on-mac#405.
+- `engine-pins`: `FEXCore/Source/Interface/Core/DiskCache.h` (base 59 against mine 73) and the
+  `unittests/InstructionCountCI/` listings.
+- `suspend-no-poll`: `FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp` (1 hunk) and
+  `FEXCore/Source/Interface/Core/JIT/BranchOps.cpp` (1 hunk).
+- `apple-apflg`: `FEXCore/include/FEXCore/Core/HostFeatures.h` (1 hunk) and
+  `Source/Common/HostFeatures.cpp` (1 hunk).
+
+The replay checks onto `7cfbcc683c8` report four results: `avx-field` flags `SupportsAVXInst`,
+`disk-cache` flags `DiskCache.h`, left in conflict (base 59, mine 73), `profiler-clock` is ok
+(`QueryPerformanceCounter` stays in `Profiler.cpp`), and `contract` flags
+`FEXCore/include/FEXCore/Core/CoreState.h` (`CoreFlags` replaces `_pad1` in `CPUState` and
+`JITPointers` changes after `SuspendDoorbell`, so `GW2Contract.h`'s offsets and
+`offsetof(CpuStateFrame, SuspendDoorbell)` stay put).
 
 ## Machine blocks
 
@@ -237,6 +269,22 @@ a4aa2cd5a595033b47796dd65351fc1b3ff899da return-lookup
 3e0bd23b8c01ee2783c282931363b2f2d12cc093 counters
 3863eae771282ae33add637166d4ee9a81a1ed5f suspend-fix
 9085ab554ece21175466940e7e9c199469ab9b7d singlestep-fix
+0db2675ee9dcd363ad8642a48366185146dc125c upstream-shufps
+c990d7eeaa000e6411de10e76d851b9a99c8dc7c guest-address-literal
+1319fff81d895d811ea4273c2cba9ac0466eb76c exit-fpcr
+3f2c96ce6087d93f9260002e8979ceea70585e79 branch-fold
+467926713f884110ae601f5b422ba6d6365c5b1b return-site-suspend
+67c408b04247db0432f285cd237642aa2583c0ef abi-flags
+25d1cdf8647dcda3e98c6186e0c89095cd6cc5c9 lookup-cache-unmark
+74ed19b7d8b438e93e70eea72c0bf946b4c46f5f exit-doorbell
+f39e65aea27531b6487709055747f5ea43a8cac1 inline-calls
+56ce5d73e3bdb39a91c22a3dbae733b583202aa9 memcpy-tail
+cb52de185249f8cbbb6f8c2e078d2b2008ac2539 bittest-fold
+0fb06835d146e17523702d2598fe24636ce8224f copy-prop
+08219fc39c37a41870e55a626c369dd91b604ed8 inline-ret-elide
+a7b8d6fde18acb0dd56b47748ec89c3eee2619b6 indirect-call-cache
+dc66ec4a38ea31ecd733915b644a9d363f005e32 suspend-no-poll
+d8fab21bfaab831b7e66a8440614a4c8f7bbe2a3 apple-apflg
 ```
 
 ```series-rules
