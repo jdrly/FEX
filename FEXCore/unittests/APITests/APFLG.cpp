@@ -73,13 +73,16 @@ struct CompiledSnippet {
 };
 
 CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t* Code, size_t Size, bool EnableDevSwitches,
-                                  bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr) {
+                                  bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr, const char* TightCAS = nullptr) {
   FEXCore::Config::Initialize();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "500");
 
+  if (TightCAS) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_TIGHT_CAS, TightCAS);
+  }
   if (Fallthrough) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS_FALLTHROUGH, Fallthrough);
   }
@@ -449,5 +452,32 @@ TEST_CASE("ARM64EC - a single-site inlined leaf falls through in both directions
     CHECK(SharedOn.SafePointOffsets == SharedOff.SafePointOffsets);
     CHECK(Branches(SharedOn) == Branches(SharedOff));
     CHECK(SharedOn.SubblockWords == SharedOff.SubblockWords);
+  }
+}
+
+TEST_CASE("APFLG - LSE lock cmpxchg instruction counts") {
+  for (bool APFLG : {false, true}) {
+    const auto Features = MakeBaseFeatures(APFLG);
+    auto Count = [&](std::vector<uint8_t> Code, const char* TightCAS) {
+      Code.push_back(0xC3);
+      const auto Block = CompileGuestBytes(Features, Code.data(), Code.size(), false, true, nullptr, TightCAS);
+      if (Code.size() > 1) {
+        REQUIRE(ContainsMnemonic(Block.Disasm, "casal"));
+      }
+      return Block.SubblockWords;
+    };
+    const auto ReturnOnly = Count({}, nullptr);
+    auto Check = [&](const std::vector<uint8_t>& CAS, size_t Saved, size_t Expected = 0) {
+      const auto Off = Count(CAS, nullptr);
+      const auto On = Count(CAS, "1");
+      CHECK(Off == On + Saved);
+      if (Expected) {
+        CHECK(On == ReturnOnly + Expected);
+      }
+    };
+    Check({0xF0, 0x0F, 0xB0, 0x19}, 3);
+    Check({0xF0, 0x66, 0x0F, 0xB1, 0x19}, 3);
+    Check({0xF0, 0x0F, 0xB1, 0x19}, 3, APFLG ? 4 : 5);
+    Check({0xF0, 0x48, 0x0F, 0xB1, 0x19}, 0);
   }
 }

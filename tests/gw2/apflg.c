@@ -482,6 +482,56 @@ static uint32_t ref_pf(uint8_t v)
     return (bits & 1) == 0 ? PF_BIT : 0;
 }
 
+static void test_tight_cas(void)
+{
+    for (unsigned bits = 8; bits <= 64; bits *= 2)
+    {
+        const uint64_t sign = 1ULL << (bits - 1);
+        const uint64_t mask = sign * 2 - 1;
+        const uint64_t dirty = 0xdeadbeefcafeba00ULL & ~mask;
+        const uint64_t desired = 0xfedcba9876543210ULL;
+        uint64_t mem;
+        const uint64_t addr = (uintptr_t)&mem;
+        const uint64_t inputs[][2] = {
+            {dirty | sign, sign}, {dirty | sign, 1}, {dirty, mask}, {dirty, 1}, {addr, addr}, {addr, 1},
+        };
+        for (unsigned i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i)
+        {
+            const uint64_t before = inputs[i][0];
+            const uint64_t old = inputs[i][1] | (0x123456789abcdef0ULL & ~mask);
+            const uint64_t a = before & mask, b = old & mask, diff = (a - b) & mask;
+            const uint64_t flags = (a < b) | ref_pf(diff) | ((a ^ b ^ diff) & AF_BIT) |
+                (a == b ? 0x40 : 0) | (diff & sign ? 0x80 : 0) | ((a ^ b) & (a ^ diff) & sign ? 0x800 : 0);
+            const uint64_t result = a == b ? before : (bits == 32 ? b : (before & ~mask) | b);
+            uint64_t acc, got;
+#define CAS_CASE(src, ptr, value) do { \
+    mem = old; \
+    acc = before; \
+    __asm__ volatile("lock cmpxchg %%" src ", (%%" ptr ")\n\tpushfq\n\tpopq %1" \
+                     : "+&a"(acc), "=d"(got), "+m"(mem) : "c"(addr), "b"(desired) : "cc"); \
+    check_eq("cmpxchg " src " flags", got & ARITH_FLAGS, flags); \
+    check_eq("cmpxchg " src " rax", acc, result); \
+    check_eq("cmpxchg " src " memory", mem, a == b ? (old & ~mask) | ((value) & mask) : old); \
+} while (0)
+#define CAS_WIDTH(breg, creg, areg) do { \
+    CAS_CASE(breg, "rcx", desired); \
+    CAS_CASE(creg, "rcx", addr); \
+    CAS_CASE(areg, "rcx", before); \
+    if (before == addr) CAS_CASE(areg, "rax", before); \
+} while (0)
+            switch (bits)
+            {
+            case 8: CAS_WIDTH("bl", "cl", "al"); break;
+            case 16: CAS_WIDTH("bx", "cx", "ax"); break;
+            case 32: CAS_WIDTH("ebx", "ecx", "eax"); break;
+            case 64: CAS_WIDTH("rbx", "rcx", "rax"); break;
+            }
+#undef CAS_WIDTH
+#undef CAS_CASE
+        }
+    }
+}
+
 static void test_negimm(void)
 {
     uint64_t r64 = 0;
@@ -881,6 +931,14 @@ static void test_suspend(void)
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (getenv("GW2_APFLG_TIGHT_CAS"))
+    {
+        test_tight_cas();
+        if (failed)
+            return 1;
+        printf("gw2 test apflg: passed\n");
+        return 0;
+    }
     if (getenv("GW2_APFLG_INLINE_FLAGS"))
     {
         uint64_t (*volatile call)(uint8_t) = ap_inline_flags;
