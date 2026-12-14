@@ -37,7 +37,7 @@ typeset -A targets=(wow64 wow64fex arm64ec arm64ecfex unixlib 'wow64fex_unixlib 
 # the other gw2-on-mac builds. FEX enables no CMake PCH (cmake_minimum_required 3.14, no
 # target_precompile_headers), so CMAKE_DISABLE_PRECOMPILE_HEADERS is unnecessary and Mach9's
 # configure flags stay untouched.
-export MACOSX_DEPLOYMENT_TARGET=26.4
+export MACOSX_DEPLOYMENT_TARGET=27.0
 path+=("$MINGW_DIR/bin")
 if ccache=$(command -v ccache); then
   export CCACHE_DIR="${CCACHE_DIR:-${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache}"
@@ -86,7 +86,7 @@ configure() {
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=26.4 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
     -DCMAKE_INSTALL_LIBDIR=lib/wine/aarch64-unix \
     "${launcher[@]}"
 }

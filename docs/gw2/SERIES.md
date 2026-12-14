@@ -11,7 +11,8 @@ its replay on 0.4.0 reproduced tree `247855ff6cb4`. I kept the old line reachabl
 parent. For the next replay I start at `7cfbcc683c8` and skip the old line in the machine blocks.
 
 - I kept only the GW2 workflow and changed its eight engine pins. The contract test moves
-  `callret_sp` past `CoreFlags` now that the pad is gone. The shared ccache stays as in #48.
+  `callret_sp` past `CoreFlags` now that the pad is gone. I set the macOS deployment target to
+  27.0 to match both engine libraries. The shared ccache stays as in #48.
 - I kept the parser and SVE2.1 controls alongside my block probes. The engine includes
   `upstream-shufps`, so I dropped that empty topic and kept my separate copy propagation pass.
 - Windows now tests `SupportsAVX()` after the overrides. Hiding AVX also hides VAES and leaves
@@ -23,6 +24,8 @@ parent. For the next replay I start at `7cfbcc683c8` and skip the old line in th
   The separate floating-point hash still tracks AFP, RPRES and BF16.
 - I kept the engine's 113 listings and my 11 option probes. My final cache bump sets all 124
   listings and `FormatVersion` to 74, above the engine's 59 and my previous 73.
+- In run 49201787043 all instruction counts passed. I replaced the 0.4.0 reference with the
+  three x87 listings the runner rewrote (ADR 0003). I carry no assembly or count failures.
 
 ## Historical inventory for 0.4.0
 
