@@ -54,6 +54,10 @@ struct FEX_PACKED ExitFunctionLinkData {
   int64_t CallerOffset;
 };
 
+struct FEX_PACKED IndirectArmData {
+  int32_t LookupOffset;
+};
+
 struct CustomIRResult {
   void* Creator;
   void* Data;
@@ -150,6 +154,7 @@ public:
 
   bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) override;
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
+  void SyncCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
 
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
@@ -253,6 +258,24 @@ public:
 
   void RemoveForceTSOInformation(uint64_t Address, uint64_t Size) override;
 
+  void SetABIFlagsRange(uint64_t Begin, uint64_t End) override {
+    ABIFlagsBegin = Begin;
+    ABIFlagsEnd = End;
+  }
+
+  // Whether FEX_ABIFLAGS makes the flags dead at a call or a return (Exit: CONFIG_ABIFLAGS_RET or _CALL) at guest PC
+  bool ABIFlagsDead(uint64_t PC, uint8_t Exit) const {
+    return (Config.ABIFlags() & Exit) && PC >= ABIFlagsBegin && PC < ABIFlagsEnd;
+  }
+
+  void LoadInlineCallSites(uint64_t ImageBase, uint64_t ImageSize) override;
+
+  // Whether FEX_INLINECALLS may inline the direct call that returns to ReturnRIP: with FEX_INLINECALLSITES only a listed
+  // one, with no list any. LoadInlineCallSites runs before the first compile, so the set doesn't change under a reader.
+  bool InlineCallSite(uint64_t ReturnRIP) const {
+    return Config.InlineCallSites().empty() || InlineCallSiteSet.contains(ReturnRIP);
+  }
+
   void MarkMonoDetected() override {
     MonoDetected = true;
   }
@@ -261,6 +284,15 @@ public:
   std::atomic<uint64_t>& GetMonoBackPatcherBlock() {
     return MonoBackpatcherBlock;
   }
+
+  void SetSuspendWithoutPollActive(bool Active) override {
+    SuspendWithoutPollActive = Active;
+  }
+  bool IsSuspendWithoutPollActive() const override {
+    return SuspendWithoutPollActive;
+  }
+  void SetCodeBufferRangeCallback(void (*OnAlloc)(uint64_t Begin, uint64_t End), void (*OnFree)(uint64_t Begin, uint64_t End)) override;
+  bool LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, SuspendBlockInfo& Out) override;
 
   // Manual debugging tooling which is useful for developers.
   struct TrackingEmpty {
@@ -383,7 +415,21 @@ public:
     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+    FEX_CONFIG_OPT(ReturnLookupOutOfLine, RETURNLOOKUPOUTOFLINE);
+    FEX_CONFIG_OPT(GuestAddressLiterals, GUESTADDRESSLITERALS);
+    FEX_CONFIG_OPT(SkipReturnSiteSuspendCheck, SKIPRETURNSITESUSPENDCHECK);
+    FEX_CONFIG_OPT(ABIFlags, ABIFLAGS);
+    FEX_CONFIG_OPT(InlineCalls, INLINECALLS);
+    FEX_CONFIG_OPT(InlineCallSites, INLINECALLSITES);
+    FEX_CONFIG_OPT(MemCpyTail, MEMCPYTAIL);
+    FEX_CONFIG_OPT(InlineRetElide, INLINERETELIDE);
+    FEX_CONFIG_OPT(IndirectCallCache, INDIRECTCALLCACHE);
+    FEX_CONFIG_OPT(SuspendWithoutPoll, SUSPENDWITHOUTPOLL);
   } Config;
+
+  bool SuspendWithoutPollActive {};
+  void (*CodeBufferAllocCallback)(uint64_t Begin, uint64_t End) {};
+  void (*CodeBufferFreeCallback)(uint64_t Begin, uint64_t End) {};
 
   bool SoftwareRNGEnabled() const {
     return Config.SoftwareRNG() && HostRNGAvailable;
@@ -523,6 +569,9 @@ private:
     void* Data;
   };
   fextl::unordered_map<uint64_t, CustomIRHandlerEntry> CustomIRHandlers;
+  uint64_t ABIFlagsBegin {};
+  uint64_t ABIFlagsEnd {};
+  fextl::set<uint64_t> InlineCallSiteSet;
   IntervalList<uint64_t> ForceTSOValidRanges; // The ranges for which ForceTSOInstructions has populated data
   fextl::set<uint64_t> ForceTSOInstructions;
 
