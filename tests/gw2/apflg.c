@@ -30,6 +30,7 @@
 #define PFAF_MASK (PF_BIT | AF_BIT)
 
 /* Win64 x86_64 assembly helpers. Each returns the masked arithmetic flags or packed test output. */
+uint64_t ap_inline_flags(uint8_t a);
 uint64_t ap_add64_neg31(uint64_t a, uint64_t *out_res);
 uint64_t ap_sub32_neg31(uint32_t a, uint32_t *out_res);
 uint64_t ap_add64_neg1(uint64_t a, uint64_t *out_res);
@@ -58,6 +59,18 @@ void ap_suspend_loop_worker_asm(uint64_t init_flags, volatile LONG *ready, volat
 extern const unsigned char ap_veh_fault_insn[];
 
 __asm__(".text\n"
+        ".globl ap_inline_flags\n"
+        "ap_inline_flags:\n"
+        "  stc\n"
+        "  call ap_inline_leaf\n"
+        "  pushfq\n"
+        "  popq %rax\n"
+        "  andq $0x8d5, %rax\n"
+        "  ret\n"
+        "ap_inline_leaf:\n"
+        "  adcb $0, %cl\n"
+        "  ret\n"
+
         /* uint64_t ap_add64_neg31(rcx=a, rdx=out_res) */
         ".globl ap_add64_neg31\n"
         "ap_add64_neg31:\n"
@@ -868,6 +881,12 @@ static void test_suspend(void)
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (getenv("GW2_APFLG_INLINE_FLAGS"))
+    {
+        uint64_t (*volatile call)(uint8_t) = ap_inline_flags;
+        check_eq("inline carry, zero, parity and auxiliary carry", call(0xff), 0x55);
+        check_eq("inline overflow and sign", call(0x7f), 0x890);
+    }
     test_negimm();
     test_narrow();
     test_shifts();

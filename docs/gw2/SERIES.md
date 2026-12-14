@@ -4,6 +4,18 @@
 - Base: athei/FEX `7cfbcc683c86a9f239e076437afb44e89a1e3903`, Mach9 v0.7.0
   (`FEX-2610-392-g7cfbcc6`).
 
+## After Mach9 v0.7.0
+
+For jdrly/gw2-on-mac#518 I extend `inline-ret-elide` (ADR 0023) with
+`FEX_INLINECALLS_FALLTHROUGH=1`, off by default. With `FEX_INLINECALLS` and
+`FEX_INLINERETELIDE=1` on ARM64EC I move a proven one-block leaf just before the call's
+continuation in the IR list. The decoder closes the callee to outside edges, the proof admits
+one call site, and the block ends in its only return. The caller already precedes its
+continuation in guest order. I skip entry-point continuations, shared leaves and multi-block
+callees. The JIT can drop both branches while keeping the push, stack adjustment, flags and
+guest block boundaries. I keep decoder order for loop analysis and invalidation. Inlining
+stays disabled with the disk cache. I raise the format and all 124 listings to 75.
+
 ## Mach9 v0.7.0, 2026-12-14
 
 I rebuilt the 32 commits of my 0.4.0 series through `adf45136d` (#48). Both the series and

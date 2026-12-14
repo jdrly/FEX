@@ -75,6 +75,7 @@ typedef int (*safe_fn)(const int *p, int x);
 typedef int (*rop_fn)(int mode);
 int el_safe_caller(const int *p, int x);
 int el_rop_caller(int mode);
+int el_shared_caller(int x);
 int seh_caller(const int *p, int value);
 extern const unsigned char el_safe_pure_ret[], el_safe_ro_ret[], el_safe_ret8_ret[];
 extern const unsigned char el_rop_write_rsp_ret[], el_rop_write_ptr_ret[];
@@ -267,6 +268,17 @@ __asm__(".text\n"
         "  je 1f\n"
         "  movl $-1, %eax\n"
         "1:\n"
+        "  ret\n"
+
+        ".globl el_shared_caller\n"
+        "el_shared_caller:\n"
+        "  movl %ecx, %eax\n"
+        "  call el_shared_leaf\n"
+        "  addl %eax, %eax\n"
+        "  call el_shared_leaf\n"
+        "  ret\n"
+        "el_shared_leaf:\n"
+        "  incl %eax\n"
         "  ret\n"
 
         /* [rsp]-modifying callees: neither may be elided */
@@ -639,6 +651,7 @@ static void seh_unwind_case(void)
 static void ret_elide_cases(void)
 {
     static volatile safe_fn call_safe = el_safe_caller;
+    static volatile rop_fn call_shared = el_shared_caller;
     static volatile rop_fn call_rop = el_rop_caller;
     int nonzero = 100, zero = 0;
     for (int i = 0; i < ROUNDS; i++)
@@ -650,6 +663,13 @@ static void ret_elide_cases(void)
         if (a != want_a || b != want_b)
         {
             printf("gw2 test inlinecall: elide safe FAILED at %d: returned %d and %d, wanted %d and %d\n", i, a, b, want_a, want_b);
+            failed = 1;
+            return;
+        }
+        int shared = call_shared(i);
+        if (shared != 2 * i + 3)
+        {
+            printf("gw2 test inlinecall: shared leaf FAILED at %d: returned %d\n", i, shared);
             failed = 1;
             return;
         }
