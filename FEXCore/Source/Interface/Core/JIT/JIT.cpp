@@ -627,6 +627,205 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   return HostCode;
 }
 
+static constexpr size_t IndirectThunkSize = 0x14;
+static constexpr uint64_t IndirectUnarmedGuestRIP = ~0ULL;
+
+static void DirectBlockDelinkerIndirect(FEXCore::Context::ExitFunctionLinkData* Record, bool Call) {
+  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - IndirectThunkSize;
+  uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
+  auto BranchOffset = static_cast<int64_t>(JumpThunkStartAddress / 4) - static_cast<int64_t>(CallerAddress / 4);
+
+  // Replace the patched callsite with a branch back to the indirect jump thunk (BL <-> BL or B <-> B, CMODX-safe).
+  uint32_t BranchInst = 0;
+  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+  if (Call) {
+    BranchEmit.bl(BranchOffset);
+  } else {
+    BranchEmit.b(BranchOffset);
+  }
+
+  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::release);
+  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+}
+
+static void IndirectSiteFarDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
+  uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - IndirectThunkSize;
+  uint32_t BranchInst = 0;
+  ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+  // Restore branch +3 instructions (skipping ldr + br) to jump to the linker block (NOP -> B, CMODX-safe).
+  BranchEmit.b(0x3);
+
+  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::release);
+  ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+}
+
+uint64_t Arm64JITCore::ExitFunctionLinkIndirect(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
+  auto Thread = Frame->Thread;
+  const bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+  const uint64_t GuestRip = std::atomic_ref<uint64_t>(Record->GuestRIP).load(std::memory_order::acquire);
+  uintptr_t HostCode {};
+
+  if (TFSet || GuestRip == 0 || GuestRip == IndirectUnarmedGuestRIP) {
+    Frame->State.rip = GuestRip;
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+#ifdef ARCHITECTURE_arm64ec
+  if (GuestRip < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(GuestRip)) {
+    Frame->State.rip = GuestRip;
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+#endif
+
+  {
+    auto lk_inval =
+      GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+    HostCode = Thread->LookupCache->FindBlock(Thread, GuestRip);
+  }
+  if (!HostCode) {
+    auto CodeBuffer = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+    HostCode = static_cast<Context::ContextImpl*>(Thread->CTX)->CompileBlock(Frame, GuestRip, 0);
+    if (Thread->LookupCache->Shared != CodeBuffer->LookupCache.get()) {
+      return HostCode;
+    }
+  }
+
+  const uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - IndirectThunkSize;
+  const uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
+  const int64_t BranchOffset = static_cast<int64_t>(HostCode / 4) - static_cast<int64_t>(CallerAddress / 4);
+
+  uint32_t ExpectedKnownCallMarkerInst = 0;
+  ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
+  ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
+
+  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+  auto lk = Thread->LookupCache->AcquireWriteLock();
+
+  // Verify the target block wasn't invalidated between lookup/compile and acquiring the write lock.
+  const auto BlockIt = Thread->LookupCache->Shared->BlockList.find(GuestRip);
+  if (BlockIt == Thread->LookupCache->Shared->BlockList.end() || BlockIt->second.HostCode != HostCode) {
+    Frame->State.rip = GuestRip;
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
+  // Only patch and register links for sites inside this thread's active code buffer so a retired
+  // signal-handler buffer can never register a dangling delinker in the current LookupCache.
+  const auto& CurrentBuf = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+  const uintptr_t BufBase = reinterpret_cast<uintptr_t>(CurrentBuf->GetBufferBase());
+  const uintptr_t BufEnd = BufBase + CurrentBuf->UsableSize();
+  if (CallerAddress < BufBase + 0x8 || CallerAddress + 4 > BufEnd || JumpThunkStartAddress < BufBase ||
+      reinterpret_cast<uintptr_t>(Record) + sizeof(FEXCore::Context::ExitFunctionLinkData) > BufEnd) {
+    return HostCode;
+  }
+
+  FEXCore::Allocator::ScopedJITWrite JITWrite;
+
+  const uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+  const uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
+  if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
+    uint32_t BranchInst = 0;
+    ARMEmitter::Emitter BranchEmit(reinterpret_cast<uint8_t*>(&BranchInst), 4);
+
+    if (KnownCallMarkerInst == ExpectedKnownCallMarkerInst) {
+      BranchEmit.bl(BranchOffset);
+      Thread->LookupCache->AddBlockLink(
+        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Rec) { DirectBlockDelinkerIndirect(Rec, true); }, lk);
+    } else {
+      BranchEmit.b(BranchOffset);
+      Thread->LookupCache->AddBlockLink(
+        GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Rec) { DirectBlockDelinkerIndirect(Rec, false); }, lk);
+    }
+
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::release);
+    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+  } else {
+    // Far target: publish Record->HostCode and patch the thunk's leading `b +12` to `nop` (B -> NOP, CMODX-safe).
+    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+#ifdef ARCHITECTURE_arm64
+    asm volatile("dsb ish" ::: "memory");
+#endif
+
+    uint32_t NopInst = 0;
+    ARMEmitter::Emitter NopEmit(reinterpret_cast<uint8_t*>(&NopInst), 4);
+    NopEmit.nop();
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(NopInst, std::memory_order::release);
+    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+
+    Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectSiteFarDelinker, lk);
+  }
+
+  return HostCode;
+}
+
+uint64_t ExitFunctionLinkIndirect(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
+  return Arm64JITCore::ExitFunctionLinkIndirect(Frame, Record);
+}
+
+uint64_t Arm64JITCore::ExitFunctionArm(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::IndirectArmData* ArmData) {
+  auto Thread = Frame->Thread;
+  const uint64_t TargetRIP = Frame->State.rip;
+  const bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+
+  // Never arm while single-stepping or for a null/sentinel target; let the dispatcher handle it.
+  if (TFSet || TargetRIP == 0 || TargetRIP == IndirectUnarmedGuestRIP) {
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
+  const uintptr_t ArmDataAddr = reinterpret_cast<uintptr_t>(ArmData);
+  const uintptr_t LookupAddress = ArmDataAddr + static_cast<intptr_t>(ArmData->LookupOffset);
+  auto* Record = reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(ArmDataAddr + sizeof(FEXCore::Context::IndirectArmData) + IndirectThunkSize);
+
+  bool IsECCode = false;
+#ifdef ARCHITECTURE_arm64ec
+  if (TargetRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(TargetRIP)) {
+    IsECCode = true;
+  }
+#endif
+
+  // Guard the LookupCache lock with the code invalidation mutex, same lock order as ExitFunctionLink.
+  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+  auto lk = Thread->LookupCache->AcquireWriteLock();
+
+  // Only patch sites in this thread's active code buffer so Thread->LookupCache's write lock
+  // is guaranteed to match the buffer's GuestToHostMap (not a retired signal-handler buffer).
+  const auto& CurrentBuf = static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
+  const uintptr_t BufBase = reinterpret_cast<uintptr_t>(CurrentBuf->GetBufferBase());
+  const uintptr_t BufEnd = BufBase + CurrentBuf->UsableSize();
+  if (LookupAddress < BufBase || LookupAddress + 4 > BufEnd || ArmDataAddr < BufBase ||
+      reinterpret_cast<uintptr_t>(Record) + sizeof(FEXCore::Context::ExitFunctionLinkData) > BufEnd) {
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
+  uint32_t NopInst = 0;
+  {
+    ARMEmitter::Emitter NopEmit(reinterpret_cast<uint8_t*>(&NopInst), 4);
+    NopEmit.nop();
+  }
+
+  const uint32_t CurrentInst = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(LookupAddress)).load(std::memory_order::acquire);
+  if (CurrentInst != NopInst) {
+    FEXCore::Allocator::ScopedJITWrite JITWrite;
+
+    if (!IsECCode) {
+      // Publish Record->GuestRIP before exposing the fallthrough `nop` to other threads.
+      std::atomic_ref<uint64_t>(Record->GuestRIP).store(TargetRIP, std::memory_order::seq_cst);
+#ifdef ARCHITECTURE_arm64
+      asm volatile("dsb ish" ::: "memory");
+#endif
+    }
+    // Patch LookupLabel from `b ArmLabel` to `nop` (ARMv8 CMODX-safe B -> NOP).
+    // For ARM64EC targets Record->GuestRIP stays at IndirectUnarmedGuestRIP (~0ULL), so the guard
+    // always misses cleanly into the L1 lookup without ever calling C++ again.
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(LookupAddress)).store(NopInst, std::memory_order::release);
+    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(LookupAddress), 4);
+  }
+
+  return Frame->Pointers.DispatcherLoopTop;
+}
+
+uint64_t ExitFunctionArm(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::IndirectArmData* ArmData) {
+  return Arm64JITCore::ExitFunctionArm(Frame, ArmData);
+}
+
 void Arm64JITCore::Op_NoOp(const IR::IROp_Header* IROp, IR::Ref Node) {}
 
 Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
@@ -885,6 +1084,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   this->DebugData = DebugData;
   this->IR = IR;
   RequiresFarARM64Jumps = false;
+  EmitCheckTF = CheckTF;
   SSANodeMultiplier = 24;
 
   // Prepare restart via long jump in case branch encoding fails.
@@ -911,6 +1111,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
   PendingReturnLookups.clear();
+  PendingIndirectSites.clear();
+  PendingExitLinkLabel = {};
+  PendingExitArmLabel = {};
+  PendingExitLinkIndirectLabel = {};
   PendingGuestRIPLiterals.clear();
   X87PCWideBinops.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
@@ -1220,7 +1424,92 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     DebugData->GuestOpcodes.push_back({UnitLastGuestOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
   }
 
-  ARMEmitter::ForwardLabel l_ExitLink;
+  // GW2 on Mac (jdrly/gw2-on-mac#394): out-of-line L1 lookups, arm stubs, metadata and jump thunks for
+  // FEX_INDIRECTCALLCACHE. Placed before PendingJumpThunks so the site's ldr and cbnz stay within +/-1 MB.
+  for (auto& Site : PendingIndirectSites) {
+    ARMEmitter::ForwardLabel l_Found;
+    const uint64_t LookupAddress = GetCursorAddress<uint64_t>();
+    BindOrRestart(&Site.LookupLabel);
+    DebugData->GuestOpcodes.push_back({Site.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+
+    // Starts as `b ArmLabel`; ExitFunctionArm patches this single instruction to `nop` (B -> NOP, CMODX-safe).
+    b_OrRestart(&Site.ArmLabel);
+
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, Site.RipReg, ARMEmitter::ShiftType::LSL,
+         FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    add(TMP1, TMP1, TMP2);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+    sub(TMP1, TMP1, Site.RipReg.X());
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_Found);
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+    str(Site.RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    (void)Bind(&l_Found);
+    if (Site.IsCall) {
+      if (Site.CallReturnTarget) {
+        ARMEmitter::ForwardLabel l_MissReturn;
+        (void)adr(TMP1, &l_MissReturn);
+        stp<ARMEmitter::IndexType::PRE>(Site.CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+        blr(TMP2);
+        (void)Bind(&l_MissReturn);
+        b_OrRestart(Site.CallReturnTarget);
+      } else {
+        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+        br(TMP2);
+      }
+    } else {
+      br(TMP2);
+    }
+
+    // Arm stub: store target RIP, push call-return stack entry if call, then call ExitFunctionArmer.
+    // Pad before ArmLabel if needed so IndirectArmData (4 bytes) sits at 0 mod 8, IndirectJmpThunk (20 bytes)
+    // starts at 4 mod 8, and ExitFunctionLinkData starts at 0 mod 8.
+    const size_t ArmStubSize = Site.IsCall ? (Site.CallReturnTarget ? 20 : 16) : 12;
+    if (((GetCursorOffset() + ArmStubSize) & 7) != 0) {
+      nop();
+    }
+    BindOrRestart(&Site.ArmLabel);
+    str(Site.RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+    if (Site.IsCall) {
+      if (Site.CallReturnTarget) {
+        LOGMAN_THROW_A_FMT(Site.CallReturnTarget->Backward.Location != nullptr, "Indirect call return target wasn't bound");
+        adr_OrRestart(TMP1, Site.CallReturnTarget);
+        stp<ARMEmitter::IndexType::PRE>(Site.CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+      } else {
+        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+      }
+    }
+    ldr(TMP1, &PendingExitArmLabel);
+    blr(TMP1);
+
+    LOGMAN_THROW_A_FMT((GetCursorOffset() & 7) == 0, "IndirectArmData must be 8-byte aligned");
+    const uint64_t ArmDataAddress = GetCursorAddress<uint64_t>();
+    dc32(static_cast<uint32_t>(static_cast<int32_t>(LookupAddress - ArmDataAddress)));
+
+    ARMEmitter::ForwardLabel l_DoLink;
+    ARMEmitter::ForwardLabel l_HostCode;
+    const uint64_t ThunkAddress = GetCursorAddress<uint64_t>();
+    BindOrRestart(&Site.ThunkLabel);
+    // 20-byte CMODX-safe thunk: far linking patches `b l_DoLink` (+0x00) to `nop`, delinking restores `b +12`.
+    b_OrRestart(&l_DoLink);
+    ldr(TMP1, &l_HostCode);
+    br(TMP1);
+    BindOrRestart(&l_DoLink);
+    ldr(TMP1, &PendingExitLinkIndirectLabel);
+    blr(TMP1);
+
+    LOGMAN_THROW_A_FMT((GetCursorOffset() & 7) == 0, "Indirect ExitFunctionLinkData must be 8-byte aligned");
+    // ExitFunctionLinkData struct (GuestRIP starts at IndirectUnarmedGuestRIP until armed; no guest RIP relocation).
+    BindOrRestart(&l_HostCode);
+    dc64(0); // HostCode
+    BindOrRestart(&Site.GuestRIPLabel);
+    dc64(IndirectUnarmedGuestRIP);                // GuestRIP
+    dc64(Site.CallerAddress - ThunkAddress);      // CallerOffset
+  }
+  if (!PendingIndirectSites.empty()) {
+    DebugData->GuestOpcodes.push_back({UnitLastGuestOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+  }
+
   for (auto& PendingJumpThunk : PendingJumpThunks) {
     // Align as 64-bit atomics are used on the HostCode field.
     Align(8);
@@ -1231,11 +1520,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     b_OrRestart(&l_DoLink);
     br(TMP1);
     BindOrRestart(&l_DoLink);
-    ldr(TMP1, &l_ExitLink);
+    ldr(TMP1, &PendingExitLinkLabel);
     blr(TMP1);
 
     // This is a ExitFunctionLinkData struct
-    BindOrRestart(&l_ExitLink);
     dc64(0); // HostCode
     if (PendingJumpThunk.PatchSiteAddress) {
       // GuestRIP with an extra step
@@ -1247,8 +1535,16 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
   }
 
-  BindOrRestart(&l_ExitLink);
+  BindOrRestart(&PendingExitLinkLabel);
   PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+
+  if (!PendingIndirectSites.empty()) {
+    Align(8);
+    BindOrRestart(&PendingExitArmLabel);
+    PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_ARMER));
+    BindOrRestart(&PendingExitLinkIndirectLabel);
+    PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER_INDIRECT));
+  }
 
   // GW2 on Mac (jdrly/gw2-on-mac#391): the guest addresses InsertGuestRIPMove loads with ldr, each with the relocation
   // its move would have had. One out of ldr's 1 MB reach restarts the unit with far jumps, which keeps the moves. The
