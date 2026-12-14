@@ -104,10 +104,15 @@ struct CodeBuffer {
     return Ptr;
   }
 
+  void SetFreeCallback(void (*Callback)(uint64_t Begin, uint64_t End)) {
+    FreeCallback = Callback;
+  }
+
 private:
   uint8_t* Ptr;
   uint8_t* CodeBufferEnd;
   size_t AllocatedSize; // including guard page; see UsableSize()
+  void (*FreeCallback)(uint64_t Begin, uint64_t End) {};
 
   // Code buffer allocation information.
   std::atomic<uint8_t*> CodeBufferOffset {};
