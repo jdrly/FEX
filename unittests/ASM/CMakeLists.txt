@@ -85,6 +85,10 @@ foreach(ASM_SRC ${ASM_SOURCES})
     set(TEST_NAME "${TEST_DESC}/Test_64Bit_${REL_TEST_ASM}")
     string(REPLACE " " ";" FEX_ARGS_LIST ${FEX_ARGS})
 
+    if (REL_TEST_ASM STREQUAL "Flags/TightCAS.asm" AND TEST_DESC STREQUAL "jit_500")
+      list(APPEND FEX_ARGS_LIST "FEX_HOSTFEATURES=disablesve,disableafp,disableatomics")
+    endif()
+
     if (TEST_NAME MATCHES "SelfModifyingCode")
       list(APPEND FEX_ARGS_LIST "FEX_SMCCHECKS=full")
     endif()

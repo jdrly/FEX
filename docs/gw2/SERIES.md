@@ -6,6 +6,13 @@
 
 ## After Mach9 v0.7.0
 
+For jdrly/gw2-on-mac#522 I leave `FEX_TIGHT_CAS` off by default. With it on I use the
+low operand bits directly for memory `cmpxchg`. For byte and word compares I shift both
+operands for NZCV. Parity uses the low byte and auxiliary carry uses the low nibble.
+On LSE I copy the accumulator into the result register when it overlaps neither the address
+nor the desired value. I save three instructions at 8, 16 and 32 bits. The 64-bit case
+already uses a single `casal`. I raise the format and all 124 listings to 76.
+
 For jdrly/gw2-on-mac#518 I extend `inline-ret-elide` (ADR 0023) with
 `FEX_INLINECALLS_FALLTHROUGH=1`, off by default. With `FEX_INLINECALLS` and
 `FEX_INLINERETELIDE=1` on ARM64EC I move a proven one-block leaf just before the call's

@@ -952,6 +952,14 @@
           "return site without popping or checking the return address."
         ]
       },
+      "Tight_CAS": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Skip redundant operand copies for memory CMPXCHG and use the result register directly for LSE CAS when safe."
+        ]
+      },
       "InlineCalls_Fallthrough": {
         "Type": "bool",
         "Default": "false",

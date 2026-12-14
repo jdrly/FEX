@@ -802,6 +802,11 @@ check apflg-log mine 90 apflg.exe "$apflg" FEX_GW2_TEST_APFLG_IN_VM=1 $apflgon F
 if [[ $which == mine ]]; then report apflg-fallback-stock-wine apflg-log '*FEX: Wine does not preserve APFLG NZCV bits*'; fi
 apflg_vm_refuse_check
 apflg_active_check apflg-active
+tightcas=(GW2_APFLG_TIGHT_CAS=1 FEX_TIGHT_CAS=1)
+check tight-cas mine 40 apflg.exe "$apflg" $tightcas
+check tight-cas-llsc mine 40 apflg.exe "$apflg" $tightcas FEX_HOSTFEATURES=disableatomics
+apflg_active_check apflg-active-tight-cas $tightcas
+apflg_active_check apflg-active-tight-cas-llsc $tightcas FEX_HOSTFEATURES=enableapflg,disableatomics
 check flags-fallthrough mine 90 apflg.exe "$apflg" GW2_APFLG_INLINE_FLAGS=1 $fallthrough
 apflg_active_check apflg-active-fallthrough GW2_APFLG_INLINE_FLAGS=1 $fallthrough
 check apflg-dev mine 90 apflg.exe "$apflg" $dev $apflgon
