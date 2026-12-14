@@ -9,7 +9,7 @@
       "SVE256",
       "SVE128"
     ],
-    "BinaryCacheVersion": 59
+    "BinaryCacheVersion": 74
   },
   "Instructions": {
     "vfmadd132ss xmm0, xmm1, xmm2": {
