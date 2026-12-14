@@ -952,6 +952,15 @@
           "return site without popping or checking the return address."
         ]
       },
+      "InlineCalls_Fallthrough": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "With InlineCalls and InlineRetElide on ARM64EC, place a proven single-site, single-block leaf",
+          "between the call and its continuation so both jumps fall through."
+        ]
+      },
       "IndirectCallCache": {
         "Type": "bool",
         "Default": "false",

@@ -570,6 +570,11 @@ inline_elided inlinecall-on ""
 # jdrly/gw2-on-mac#456: FEX_INLINERETELIDE=1 elides safe single-site read-only leaves while keeping
 # their call-site push, and leaves memory-writing / [rsp]-modifying callees alone.
 retelide=FEX_INLINERETELIDE=1
+fallthrough=($inlineon $retelide FEX_INLINECALLS_FALLTHROUGH=1)
+check inlinecall-fallthrough mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $fallthrough $inlinelog
+inline_sites inlinecall-fallthrough $inlineallsites
+inline_elided inlinecall-fallthrough "$inlineelidesites"
+check singlestep-fallthrough mine 60 singlestep.exe 'gw2 test singlestep: passed' $fallthrough
 check inlinecall-retelide mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon $retelide $inlinelog
 inline_sites inlinecall-retelide $inlineallsites
 inline_elided inlinecall-retelide "$inlineelidesites"
@@ -797,6 +802,8 @@ check apflg-log mine 90 apflg.exe "$apflg" FEX_GW2_TEST_APFLG_IN_VM=1 $apflgon F
 if [[ $which == mine ]]; then report apflg-fallback-stock-wine apflg-log '*FEX: Wine does not preserve APFLG NZCV bits*'; fi
 apflg_vm_refuse_check
 apflg_active_check apflg-active
+check flags-fallthrough mine 90 apflg.exe "$apflg" GW2_APFLG_INLINE_FLAGS=1 $fallthrough
+apflg_active_check apflg-active-fallthrough GW2_APFLG_INLINE_FLAGS=1 $fallthrough
 check apflg-dev mine 90 apflg.exe "$apflg" $dev $apflgon
 apflg_active_check apflg-active-dev $dev
 check apflg-engine-like mine 90 apflg.exe "$apflg" $enginelike
@@ -841,6 +848,7 @@ check foldbranch-suspfree mine 60 foldbranch.exe "$foldbranch" $suspfreeset
 check retlookup-suspfree mine 60 retlookup.exe "$retlookup" $suspfreeset
 check ripaddr-suspfree mine 60 ripaddr.exe "$ripaddr" $suspfreeset
 check abiflags-suspfree mine 60 abiflags.exe "$abiflags" $suspfreeset
+check inlinecall-fallthrough-suspfree mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $inlineset FEX_INLINECALLS_FALLTHROUGH=1 $suspfreeon
 check inlinecall-suspfree mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $inlineset $suspfreeon
 check memcpytail-suspfree mine 60 memcpytail.exe "$memcpytail" $suspfreeset
 check bittestfold-suspfree mine 60 bittestfold.exe "$bittestfold" $suspfreeset
