@@ -31,14 +31,24 @@ trees=(wow64 arm64ec unixlib)
 typeset -A targets=(wow64 wow64fex arm64ec arm64ecfex unixlib 'wow64fex_unixlib arm64ecfex_unixlib')
 
 # what profile.sh and build-wine.sh set before build-fex.sh runs: the floor, llvm-mingw appended
-# (its bin/ has an unprefixed clang that mustn't stand in for Apple's), ccache's base directory
-# and its compiler check
+# (its bin/ has an unprefixed clang that mustn't stand in for Apple's), and optional ccache
+# (jdrly/gw2-on-mac#501). CCACHE_BASEDIR stays ${SRC:h} so Mach9's relative paths reach the objects
+# byte-identically for compare.py; CCACHE_NOHASHDIR is harmless without -g and set for parity with
+# the other gw2-on-mac builds. FEX enables no CMake PCH (cmake_minimum_required 3.14, no
+# target_precompile_headers), so CMAKE_DISABLE_PRECOMPILE_HEADERS is unnecessary and Mach9's
+# configure flags stay untouched.
 export MACOSX_DEPLOYMENT_TARGET=26.4
 path+=("$MINGW_DIR/bin")
-export CCACHE_BASEDIR=${SRC:h}
-export CCACHE_COMPILERCHECK="string:cc=$(/usr/bin/clang --version 2>/dev/null | head -n 1) mingw=$("$MINGW_DIR/bin/clang" --version 2>/dev/null | head -n 1)"
-ccache=$(command -v ccache)
-launcher=(-DCMAKE_C_COMPILER_LAUNCHER="$ccache" -DCMAKE_CXX_COMPILER_LAUNCHER="$ccache")
+if ccache=$(command -v ccache); then
+  export CCACHE_DIR="${CCACHE_DIR:-${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache}"
+  export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-10G}"
+  export CCACHE_BASEDIR=${SRC:h}
+  export CCACHE_NOHASHDIR=true
+  export CCACHE_COMPILERCHECK="string:cc=$(/usr/bin/clang --version 2>/dev/null | head -n 1) mingw=$("$MINGW_DIR/bin/clang" --version 2>/dev/null | head -n 1)"
+  launcher=(-DCMAKE_C_COMPILER_LAUNCHER="$ccache" -DCMAKE_CXX_COMPILER_LAUNCHER="$ccache")
+else
+  launcher=()
+fi
 
 checkout() {
   git -C "$SRC" checkout --quiet --detach "$1"
@@ -56,6 +66,8 @@ checkout() {
 
 configure() {
   local target triple
+  (( ${#launcher} )) ||
+    print -u2 "::warning::ccache not on PATH: building without it, so CCACHE_BASEDIR's relative paths are lost and the objects won't match the engine's"
   for target in wow64 arm64ec; do
     case $target in
       wow64) triple=aarch64-w64-mingw32 ;;

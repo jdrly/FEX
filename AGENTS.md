@@ -51,6 +51,8 @@ nothing, so the rule doesn't stop work here. What it does mean:
   branch.
 - An agent that didn't write the change reviews it. The pull request merges once that review
   has no open Blocker or High and the `GW2` workflow is green on its head.
+- Lean verification: fix real review findings directly without adding bloated or unjustified
+  regression tests, and don't re-run multi-round benchmarks on trivial non-perf follow-up deltas.
 
 ## The build
 
