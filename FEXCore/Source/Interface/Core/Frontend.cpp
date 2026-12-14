@@ -1550,8 +1550,8 @@ void Decoder::CheckInlinedCallees() {
     }
   }
 
-  for (const auto& Inst : WritableInsts) {
-    if (Inst.Address >= EntryPoint) {
+  for (const auto& Inst : FetchedInsts) {
+    if (!Inst.Writable || Inst.Address >= EntryPoint) {
       continue;
     }
     auto It = std::upper_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Inst.Address,
