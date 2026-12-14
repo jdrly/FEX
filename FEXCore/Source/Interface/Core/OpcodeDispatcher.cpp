@@ -674,31 +674,23 @@ void OpDispatchBuilder::IRETOp(OpcodeArgs) {
   const auto GPRSize = GetGPROpSize();
 
   {
-    // A null code segment selector raises #GP(0) before IRET changes any state. Check it before the pops below
-    // move RSP.
+    // IRET raises #GP before changing any state if the code selector is null or past the end of its table. Check it
+    // before the pops below move RSP, so the fault reports RIP at the IRET with the frame still on the stack.
     Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
     Ref NewCS = _LoadMemGPR(OpSize::i16Bit, Add(OpSize::i64Bit, OldSP, IR::OpSizeToSize(GPRSize)), OpSize::i16Bit);
-    Ref CSIndex = _And(OpSize::i32Bit, NewCS, Constant(0xfffc));
-
-    auto CondJump_ = CondJump(CSIndex, CondClass::NEQ);
-    auto FaultBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
-    SetFalseJumpTarget(CondJump_, FaultBlock);
-    SetCurrentCodeBlock(FaultBlock);
-    StartNewBlock();
-
-    _StoreContextGPR(GPRSize, GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
-    Break(FEXCore::IR::BreakDefinition {
-      .ErrorRegister = 0,
-      .Signal = Core::FAULT_SIGSEGV,
-      .TrapNumber = X86State::X86_TRAPNO_GP,
-      .si_code = 0x80,
-    });
-
-    auto ValidBlock = CreateNewCodeBlockAfter(FaultBlock);
-    SetTrueJumpTarget(CondJump_, ValidBlock);
-    SetCurrentCodeBlock(ValidBlock);
-    StartNewBlock();
+    RaiseGPIf(Op, SegmentLoadFaults(NewCS, FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX));
   }
+
+#ifdef _WIN32
+  // The Linux frontend gives 64-bit guests a null SS, which guests push back for IRET, so only Windows checks it.
+  if (Is64BitMode) {
+    // In 64-bit mode IRET also pops SS, the fifth slot of the frame, and raises #GP before changing any state for a
+    // selector a load of SS faults on.
+    Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+    Ref NewSS = _LoadMemGPR(OpSize::i16Bit, Add(OpSize::i64Bit, OldSP, 4 * IR::OpSizeToSize(GPRSize)), OpSize::i16Bit);
+    RaiseGPIf(Op, SegmentLoadFaults(NewSS, FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX));
+  }
+#endif
 
   Ref SP = _RMWHandle(LoadGPRRegister(X86State::REG_RSP));
 
@@ -1919,12 +1911,14 @@ void OpDispatchBuilder::MOVSegOp(OpcodeArgs, bool ToSeg) {
     case FEXCore::X86State::REG_RCX: // CS
     case FEXCore::X86State::REG_R9:  // CS
       // CPL3 can't write to this
-      Break(FEXCore::IR::BreakDefinition {
-        .ErrorRegister = 0,
-        .Signal = SIGILL,
-        .TrapNumber = 0,
-        .si_code = 0,
-      });
+      Break(
+        FEXCore::IR::BreakDefinition {
+          .ErrorRegister = 0,
+          .Signal = SIGILL,
+          .TrapNumber = 0,
+          .si_code = 0,
+        },
+        GetRelocatedPC(Op, -Op->InstSize));
       break;
     case FEXCore::X86State::REG_RDX: // SS
     case FEXCore::X86State::REG_R10: // SS
@@ -2012,20 +2006,19 @@ void OpDispatchBuilder::MOVOffsetOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::CPUIDOp(OpcodeArgs) {
-  Ref Src = LoadGPRRegister(X86State::REG_RAX);
-  Ref Leaf = LoadGPRRegister(X86State::REG_RCX);
+  BlockSetRIP = true;
 
-  Ref RAX = _AllocateGPR(false);
-  Ref RBX = _AllocateGPR(false);
-  Ref RCX = _AllocateGPR(false);
-  Ref RDX = _AllocateGPR(false);
+  // Calculate flags early.
+  CalculateDeferredFlags();
 
-  _CPUID(Src, Leaf, RAX, RBX, RCX, RDX);
+  // Similar to Syscall. Store the RIP to the start of the instruction.
+  // CPUID operation will modify the RIP itself.
+  const auto GPRSize = GetGPROpSize();
+  auto NewRIP = GetRelocatedPC(Op, -Op->InstSize);
+  _StoreContextGPR(GPRSize, NewRIP, offsetof(FEXCore::Core::CPUState, rip));
 
-  StoreGPRRegister(X86State::REG_RAX, RAX);
-  StoreGPRRegister(X86State::REG_RBX, RBX);
-  StoreGPRRegister(X86State::REG_RCX, RCX);
-  StoreGPRRegister(X86State::REG_RDX, RDX);
+  FlushRegisterCache();
+  _CPUID(Op->InstSize);
 }
 
 uint32_t OpDispatchBuilder::GetConstantShift(X86Tables::DecodedOp Op, bool Is1Bit) {
@@ -5052,20 +5045,35 @@ Ref OpDispatchBuilder::SegmentLoadFaults(Ref Selector, uint32_t SegmentReg) {
   // Past the end of its table. The null selector, index 0 of the GDT, passes this.
   Ref Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(1), Constant(0));
 
-  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX) {
-    // SS can't be null or a code segment. For a selector past the end of its table, which faults anyway, read entry
-    // 0 instead of past the table.
+  // A null selector is legal for a data segment, but not for SS or CS.
+  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX || SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_CS_PREFIX) {
     Ref Null = _And(OpSize::i32Bit, Selector, Constant(0xfffc));
     Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, Null, Constant(0), Constant(1), Fault);
+  }
 
+  if (SegmentReg == FEXCore::X86Tables::DecodeFlags::FLAG_SS_PREFIX) {
+    // The rest depends on the descriptor. For a selector past the end of its table, which faults anyway, read entry 0
+    // instead of past the table.
     Ref Offset =
       _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::UGE, Index, Entries, Constant(0), _And(OpSize::i32Bit, Selector, Constant(0xfff8)));
     Ref TableBase = _LoadContextGPRIndexed(Table, OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, segment_arrays[0]), 8);
     Ref Descriptor = _LoadMemGPR(OpSize::i64Bit, TableBase, Offset, OpSize::i8Bit, MemOffsetType::UXTW, 1);
 
-    // S (bit 44) and the code bit of the type (bit 43) are both set for a code segment.
+#ifdef _WIN32
+    // SS takes only a present, writable data segment of DPL 3 through a selector of RPL 3, the CPL of user code. The
+    // Windows frontends fill in their code segment and the data segments Windows gives user code. The entries they
+    // leave zero read as system descriptors and fault, as the kernel, system and other code descriptors at those
+    // places do on Windows. The access byte (bits 47:40) holds P (7), DPL (6:5), S (4), the code bit of the type (3)
+    // and, for data, W (1); the RPL goes above it.
+    Ref Access = _Bfe(OpSize::i64Bit, 8, 40, Descriptor);
+    Ref Checked = _And(OpSize::i32Bit, _Bfi(OpSize::i32Bit, 2, 8, Access, Selector), Constant(0x3fa));
+    Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::NEQ, Checked, Constant(0x3f2), Constant(1), Fault);
+#else
+    // SS also can't be a code segment. The Linux frontend leaves S, DPL and P of its GDT entries zero, so the type is
+    // all it can check. S (bit 44) and the code bit of the type (bit 43) are both set for a code segment.
     Ref CodeBits = _Bfe(OpSize::i64Bit, 2, 43, Descriptor);
     Fault = _Select(OpSize::i32Bit, OpSize::i32Bit, CondClass::EQ, CodeBits, Constant(3), Constant(1), Fault);
+#endif
   }
 
   return Fault;
@@ -5510,11 +5518,11 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
   : IREmitter {ctx->OpDispatcherAllocator, ctx->HostFeatures.SupportsTSOImm9 != 0}
   , CTX {ctx}
   , Thread {Thread} {
-  if (CTX->HostFeatures.SupportsAVX && CTX->HostFeatures.SupportsSVE256) {
+  if (CTX->HostFeatures.SupportsAVX() && CTX->HostFeatures.SupportsSVE256()) {
     SaveAVXStateFunc = &OpDispatchBuilder::SaveAVXState;
     RestoreAVXStateFunc = &OpDispatchBuilder::RestoreAVXState;
     DefaultAVXStateFunc = &OpDispatchBuilder::DefaultAVXState;
-  } else if (CTX->HostFeatures.SupportsAVX) {
+  } else if (CTX->HostFeatures.SupportsAVX()) {
     SaveAVXStateFunc = &OpDispatchBuilder::AVX128_SaveAVXState;
     RestoreAVXStateFunc = &OpDispatchBuilder::AVX128_RestoreAVXState;
     DefaultAVXStateFunc = &OpDispatchBuilder::AVX128_DefaultAVXState;
@@ -5668,6 +5676,7 @@ void OpDispatchBuilder::LSLOp(OpcodeArgs) {
 void OpDispatchBuilder::INTOp(OpcodeArgs) {
   IR::BreakDefinition Reason;
   bool SetRIPToNext = false;
+  bool SetsSignalAddr = false;
 
   switch (Op->OP) {
   case 0xCD: { // INT imm8
@@ -5694,36 +5703,43 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
         return;
       }
 
-      if (CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
-        // This is used when QueryPerformanceCounter is called on recent Windows versions, it causes CNTVCT to be written into RAX.
-        constexpr uint8_t GET_CNTVCT_LITERAL = 0x81;
-        if (Literal == GET_CNTVCT_LITERAL) {
-          StoreGPRRegister(X86State::REG_RAX, _CycleCounter(false));
-          return;
+      // This is used when QueryPerformanceCounter is called on recent Windows versions, it causes CNTVCT to be written into RAX,
+      // or EDX:EAX for 32-bit processes.
+      constexpr uint8_t GET_CNTVCT_LITERAL = 0x81;
+      if (Literal == GET_CNTVCT_LITERAL) {
+        auto Counter = _CycleCounter(false);
+        if (Is64BitMode) {
+          StoreGPRRegister(X86State::REG_RAX, Counter);
+
+        } else {
+          StoreGPRRegister(X86State::REG_RAX, _Bfe(OpSize::i64Bit, 32, 0, Counter));
+          StoreGPRRegister(X86State::REG_RDX, _Bfe(OpSize::i64Bit, 32, 32, Counter));
         }
 
-        // Debug service. x64 Windows raises no exception for the services that only talk to a kernel debugger,
-        // BREAKPOINT_PRINT (1), BREAKPOINT_LOAD_SYMBOLS (3), BREAKPOINT_UNLOAD_SYMBOLS (4) and
-        // BREAKPOINT_COMMAND_STRING (5), and continues after the byte that follows the INT. The other services raise
-        // the breakpoint below.
-        constexpr uint8_t DEBUG_SERVICE_LITERAL = 0x2D;
-        if (Literal == DEBUG_SERVICE_LITERAL && Is64BitMode) {
-          Ref Service = LoadGPRRegister(X86State::REG_RAX);
-          Ref Ignored = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Service, Constant(1), Constant(1), Constant(0));
-          Ignored = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::ULE, Sub(OpSize::i64Bit, Service, 3), Constant(2), Constant(1), Ignored);
+        return;
+      }
 
-          auto CondJump_ = CondJump(Ignored, CondClass::EQ);
-          auto SkipBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
-          SetFalseJumpTarget(CondJump_, SkipBlock);
-          SetCurrentCodeBlock(SkipBlock);
-          StartNewBlock();
-          ExitFunction(GetRelocatedPC(Op, 1));
+      // Debug service. x64 Windows raises no exception for the services that only talk to a kernel debugger,
+      // BREAKPOINT_PRINT (1), BREAKPOINT_LOAD_SYMBOLS (3), BREAKPOINT_UNLOAD_SYMBOLS (4) and
+      // BREAKPOINT_COMMAND_STRING (5), and continues after the byte that follows the INT. The other services raise
+      // the breakpoint below.
+      constexpr uint8_t DEBUG_SERVICE_LITERAL = 0x2D;
+      if (Literal == DEBUG_SERVICE_LITERAL && Is64BitMode) {
+        Ref Service = LoadGPRRegister(X86State::REG_RAX);
+        Ref Ignored = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Service, Constant(1), Constant(1), Constant(0));
+        Ignored = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::ULE, Sub(OpSize::i64Bit, Service, 3), Constant(2), Constant(1), Ignored);
 
-          auto RaiseBlock = CreateNewCodeBlockAfter(SkipBlock);
-          SetTrueJumpTarget(CondJump_, RaiseBlock);
-          SetCurrentCodeBlock(RaiseBlock);
-          StartNewBlock();
-        }
+        auto CondJump_ = CondJump(Ignored, CondClass::EQ);
+        auto SkipBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
+        SetFalseJumpTarget(CondJump_, SkipBlock);
+        SetCurrentCodeBlock(SkipBlock);
+        StartNewBlock();
+        ExitFunction(GetRelocatedPC(Op, 1));
+
+        auto RaiseBlock = CreateNewCodeBlockAfter(SkipBlock);
+        SetTrueJumpTarget(CondJump_, RaiseBlock);
+        SetCurrentCodeBlock(RaiseBlock);
+        StartNewBlock();
       }
     }
 
@@ -5746,6 +5762,7 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
     Reason.TrapNumber = X86State::X86_TRAPNO_DB;
     Reason.si_code = 1;
     SetRIPToNext = true;
+    SetsSignalAddr = true;
     break;
   case 0xF4: { // HLT
     Reason.ErrorRegister = 0;
@@ -5759,6 +5776,7 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
     Reason.Signal = Core::FAULT_SIGILL;
     Reason.TrapNumber = X86State::X86_TRAPNO_UD;
     Reason.si_code = 2;
+    SetsSignalAddr = true;
     break;
   case 0xCC: // INT3
     Reason.ErrorRegister = 0;
@@ -5775,14 +5793,16 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
 
   const auto GPRSize = GetGPROpSize();
 
+  Ref NewRIP {};
+
   if (SetRIPToNext) {
     BlockSetRIP = SetRIPToNext;
 
     // We want to set RIP to the next instruction after INT3/INT1
-    auto NewRIP = GetRelocatedPC(Op);
+    NewRIP = GetRelocatedPC(Op);
     _StoreContextGPR(GPRSize, NewRIP, offsetof(FEXCore::Core::CPUState, rip));
   } else if (Op->OP != 0xCE) {
-    auto NewRIP = GetRelocatedPC(Op, -Op->InstSize);
+    NewRIP = GetRelocatedPC(Op, -Op->InstSize);
     _StoreContextGPR(GPRSize, NewRIP, offsetof(FEXCore::Core::CPUState, rip));
   }
 
@@ -5808,7 +5828,7 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
     StartNewBlock();
   } else {
     BlockSetRIP = true;
-    Break(Reason);
+    Break(Reason, SetsSignalAddr ? NewRIP : 0);
   }
 }
 
@@ -6070,30 +6090,36 @@ void OpDispatchBuilder::BreakpointOp(OpcodeArgs, uint32_t BP) {
 }
 
 void OpDispatchBuilder::UnimplementedOp(OpcodeArgs) {
-  BreakOp(Op, FEXCore::IR::BreakDefinition {
-                .ErrorRegister = 0,
-                .Signal = SIGILL,
-                .TrapNumber = X86State::X86_TRAPNO_UD,
-                .si_code = 2, ///< ILL_ILLOPN
-              });
+  BreakOp(Op,
+          FEXCore::IR::BreakDefinition {
+            .ErrorRegister = 0,
+            .Signal = SIGILL,
+            .TrapNumber = X86State::X86_TRAPNO_UD,
+            .si_code = 2, ///< ILL_ILLOPN
+          },
+          GetRelocatedPC(Op));
 }
 
 void OpDispatchBuilder::PermissionRestrictedOp(OpcodeArgs) {
-  BreakOp(Op, FEXCore::IR::BreakDefinition {
-                .ErrorRegister = 0,
-                .Signal = SIGSEGV,
-                .TrapNumber = X86State::X86_TRAPNO_GP,
-                .si_code = 0x80,
-              });
+  BreakOp(Op,
+          FEXCore::IR::BreakDefinition {
+            .ErrorRegister = 0,
+            .Signal = SIGSEGV,
+            .TrapNumber = X86State::X86_TRAPNO_GP,
+            .si_code = 0x80,
+          },
+          GetRelocatedPC(Op));
 }
 
 void OpDispatchBuilder::InvalidOp(OpcodeArgs) {
-  BreakOp(Op, FEXCore::IR::BreakDefinition {
-                .ErrorRegister = 0,
-                .Signal = SIGILL,
-                .TrapNumber = 0,
-                .si_code = 0,
-              });
+  BreakOp(Op,
+          FEXCore::IR::BreakDefinition {
+            .ErrorRegister = 0,
+            .Signal = SIGILL,
+            .TrapNumber = 0,
+            .si_code = 0,
+          },
+          GetRelocatedPC(Op));
 }
 
 void OpDispatchBuilder::NoExecOrPartialOp(OpcodeArgs) {

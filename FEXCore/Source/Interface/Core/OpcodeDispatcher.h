@@ -19,9 +19,11 @@
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/vector.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <fmt/format.h>
+#include <span>
 #include <stddef.h>
 #include <utility>
 #include <xxhash.h>
@@ -269,9 +271,13 @@ public:
     return false;
   }
 
+  // Whether the instruction gets a RIP entry, which a fault in the middle of a block, such as inline SMC, needs to resume
+  // at the faulting instruction. A fault at an instruction without one resumes at the last instruction before it that
+  // has one, and runs the instructions in between again.
   static bool CanHaveSideEffects(const FEXCore::X86Tables::X86InstInfo* TableInfo, FEXCore::X86Tables::DecodedOp Op) {
     if (TableInfo) {
-      if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS) {
+      // A memory offset (MOV A0-A3) is a literal operand that is an address
+      if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_DEBUG_MEM_ACCESS | X86Tables::InstFlags::FLAGS_MEM_OFFSET)) {
         // If it is marked as having memory access then always say it has a side-effect.
         // Not always true but better to be safe.
         return true;
@@ -291,7 +297,8 @@ public:
       }
 
       // This isn't guaranteed that all of these types will access memory, but be safe.
-      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsRIPRelative() || Operand.IsSIB();
+      return Operand.IsGPRDirect() || Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation() || Operand.IsRIPRelative() ||
+             Operand.IsRIPRelativeRelocation() || Operand.IsSIB() || Operand.IsSIBRelocation();
     };
 
     CanHaveSideEffects |= HasPotentialMemoryAccess(Op->Dest);
@@ -708,14 +715,16 @@ public:
 
   void VPMADDUBSWOp(OpcodeArgs);
   void VPMADDWDOp(OpcodeArgs);
-  void VPDPBUSDOp(OpcodeArgs, bool Saturating);
-  void VPDPWSSDOp(OpcodeArgs, bool Saturating);
+  void VPDPBxxDOp(OpcodeArgs, bool LHSSigned, bool RHSSigned, bool Saturating);
+  void VPDPWxxDOp(OpcodeArgs, bool LHSSigned, bool RHSSigned, bool Saturating);
 
   void VPMASKMOVOp(OpcodeArgs, bool IsStore);
 
   void VPMULHRSWOp(OpcodeArgs);
   void VPMULHWOp(OpcodeArgs, bool Signed);
   void VPMULLOp(OpcodeArgs, IR::OpSize ElementSize, bool Signed);
+
+  void VPMADD52xUQOp(OpcodeArgs, bool HighHalf);
 
   void VPSADBWOp(OpcodeArgs);
 
@@ -969,6 +978,66 @@ public:
     return _VTBL1(OpSize::i128Bit, Src, LookupIndexes);
   }
 
+  // Returns true if Value == SHADataShuffle(X), and X is the result of one of Ops.
+  bool IsSHADataShuffle(Ref Value, std::span<const IROps> Ops) {
+    const Ref X = GetArgIfOp(Value, OP_VTBL1, 0);
+    if (!X) {
+      return false;
+    }
+
+    const auto XOp = GetOpHeader(WrapNode(X))->Op;
+    return std::any_of(Ops.begin(), Ops.end(), [XOp](auto Op) { return XOp == Op; });
+  }
+
+  // Helper that determine the last "real" definition of a register,
+  // following through up to a single copy. This is useful for detecting
+  // patterns necessary for some peephole optimizations.
+  Ref LastDefFollowCopy(const X86Tables::DecodedOperand& Operand) {
+    // Currently only XMM registers are supported by this helper.
+    // TODO: Support YMM, and GPRs as well when needed.
+    if (!Operand.IsGPR()) {
+      return nullptr;
+    }
+
+    const auto Reg = Operand.Data.GPR.GPR;
+    LOGMAN_THROW_A_FMT(Reg >= X86State::REG_XMM_0 && Reg <= X86State::REG_XMM_15, "LastDefFollowCopy only supports XMM registers");
+
+    const int RegisterIndex = FPR0Index + Reg - X86State::REG_XMM_0;
+    const Ref LastWrite = RegCache.LastDef[RegisterIndex];
+    const auto Header = LastWrite ? GetOpHeader(WrapNode(LastWrite)) : nullptr;
+
+    if (!Header || Header->Op != OP_LOADREGISTER) {
+      return LastWrite;
+    }
+
+    // Check if the last write was a copy of a different XMM.
+    const auto Copy = Header->C<IROp_LoadRegister>();
+    if (Copy->Class != RegClass::FPR || Copy->Reg > FPR15Index - FPR0Index) {
+      return LastWrite;
+    }
+
+    // If the last write was a copy, check if the source of the copy was written in this block,
+    // and if so, return the source instruction instead.
+    const int CopyRegister = FPR0Index + Copy->Reg;
+    const auto CopyInstructionIndex = RegCache.LastDefIndex[RegisterIndex];
+
+    if (!RegCache.LastDef[CopyRegister]) {
+      return nullptr;
+    }
+
+    if (RegCache.LastDefIndex[CopyRegister] < CopyInstructionIndex) {
+      return RegCache.LastDef[CopyRegister];
+    }
+
+    if (RegCache.LastDefIndex[CopyRegister] > CopyInstructionIndex && RegCache.PrevDef[CopyRegister] &&
+        RegCache.PrevDefIndex[CopyRegister] < CopyInstructionIndex) {
+
+      return RegCache.PrevDef[CopyRegister];
+    }
+
+    return nullptr;
+  }
+
   RefPair AVX128_LoadSource_WithOpSize(const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand, uint32_t Flags,
                                        bool NeedsHigh, MemoryAccessType AccessType = MemoryAccessType::DEFAULT);
 
@@ -1045,6 +1114,8 @@ public:
 
   void AVX128_VPMULHW(OpcodeArgs, bool Signed);
 
+  void AVX128_VPMADD52xUQ(OpcodeArgs, bool HighHalf);
+
   void AVX128_InsertScalar_CVT_Float_To_Float(OpcodeArgs, IR::OpSize DstElementSize, IR::OpSize SrcElementSize);
 
   void AVX128_Vector_CVT_Float_To_Float(OpcodeArgs, IR::OpSize DstElementSize, IR::OpSize SrcElementSize);
@@ -1087,8 +1158,8 @@ public:
   void AVX128_VPMADDUBSW(OpcodeArgs);
   void AVX128_VPMADDWD(OpcodeArgs);
   void AVX128_VPDPImpl(OpcodeArgs, std::function<Ref(Ref Acc, Ref Src1, Ref Src2)> Helper);
-  void AVX128_VPDPBUSD(OpcodeArgs, bool Saturating);
-  void AVX128_VPDPWSSD(OpcodeArgs, bool Saturating);
+  void AVX128_VPDPBxxD(OpcodeArgs, bool LHSSigned, bool RHSSigned, bool Saturating);
+  void AVX128_VPDPWxxD(OpcodeArgs, bool LHSSigned, bool RHSSigned, bool Saturating);
 
   void AVX128_VBLEND(OpcodeArgs, IR::OpSize ElementSize);
 
@@ -1393,7 +1464,7 @@ protected:
       /* On ASIMD platforms, the emulation happens to preserve NZCV, unlike the
        * more optimal SVE implementation that clobbers.
        */
-      if (!CTX->HostFeatures.SupportsSVE128 && !CTX->HostFeatures.SupportsSVE256) {
+      if (!CTX->HostFeatures.SupportsSVE()) {
         return;
       }
 
@@ -1414,20 +1485,19 @@ protected:
 
 private:
   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
-  FEX_CONFIG_OPT(X87CompareFusion, X87COMPAREFUSION);
   FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);
 
   X86Tables::DecodedOp FollowingInsts {};
   size_t FollowingCount {};
 
-  // With X87CompareFusion, the C flags that the x87 compare before the instruction at this PC wrote to the context.
+  // The C flags that the x87 compare before the instruction at this PC wrote to the context.
   // Valid in the IR block of the compare, so a new block clears the PC. No guest PC is ~0, address 0 can hold code.
   static constexpr uint64_t X87NoPC = ~0ULL;
   uint64_t X87CompareNextPC {X87NoPC};
   Ref X87CompareC0 {};
   Ref X87CompareC2 {};
   Ref X87CompareC3 {};
-  // The instruction after a FNSTSW AX with X87CompareFusion.
+  // The instruction after a FNSTSW AX in reduced precision mode.
   uint64_t X87StatusNextPC {X87NoPC};
   // The instruction after an 8-bit TEST of anything with an immediate of two bits that directly follows such a FNSTSW AX,
   // and that immediate.
@@ -1551,13 +1621,15 @@ private:
 
   Ref PMADDUBSWOpImpl(IR::OpSize Size, Ref Src1, Ref Src2);
 
-  Ref VPDPBUSDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Src2, bool Saturating);
+  Ref VPDPBxxDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Src2, bool LHSSigned, bool RHSSigned, bool Saturating);
 
-  Ref VPDPWSSDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Src2, bool Saturating);
+  Ref VPDPWxxDOpImpl(IR::OpSize Size, Ref Acc, Ref Src1, Ref Src2, bool LHSSigned, bool RHSSigned, bool Saturating);
 
   Ref PMULHRSWOpImpl(OpSize Size, Ref Src1, Ref Src2);
 
   Ref PMULHWOpImpl(OpcodeArgs, bool Signed, Ref Src1, Ref Src2);
+
+  Ref VPMADD52xUQOpImpl(OpSize Size, bool HighHalf, Ref Acc, Ref Src1, Ref Src2);
 
   Ref PMULLOpImpl(OpSize Size, IR::OpSize ElementSize, bool Signed, Ref Src1, Ref Src2);
 
@@ -1779,7 +1851,7 @@ private:
   }
 
   constexpr OpSize GetGuestVectorLength() const {
-    return (CTX->HostFeatures.SupportsSVE256 && CTX->HostFeatures.SupportsAVX) ? OpSize::i256Bit : OpSize::i128Bit;
+    return (CTX->HostFeatures.SupportsSVE256() && CTX->HostFeatures.SupportsAVX()) ? OpSize::i256Bit : OpSize::i128Bit;
   }
 
   [[nodiscard]]
@@ -2547,12 +2619,10 @@ private:
     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(V);
     SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Z);
 
-    if (X87CompareFusion) {
-      X87CompareNextPC = Op->PC + Op->InstSize;
-      X87CompareC0 = C;
-      X87CompareC2 = V;
-      X87CompareC3 = Z;
-    }
+    X87CompareNextPC = Op->PC + Op->InstSize;
+    X87CompareC0 = C;
+    X87CompareC2 = V;
+    X87CompareC3 = Z;
   }
 
   // Helper to store a variable shift and calculate its flags for a variable

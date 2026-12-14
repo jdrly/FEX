@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace FEXCore::Context {
 class ContextImpl;
@@ -69,6 +70,9 @@ public:
     // Some of the decoded code lies in a writable executable range. A store into such a range can hit the running
     // code, and inline SMC handling then applies to the whole compiled unit, not only to the block that holds the page.
     bool InWritableRange {};
+    // Some of the decoded code lies in a range whose code is validated, see ExecutableRangeInfo::ValidateCode. The
+    // blocks with an instruction there have ForceFullSMCDetection.
+    bool InValidatedRange {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
@@ -110,6 +114,14 @@ public:
   // Whether the instructions decoded from ranges the guest can write to are still in its memory as the decoder read
   // them. The caller has their pages trapped for writes, so the answer holds until a write faults.
   bool WritableCodeUnchanged() const;
+
+  // Whether Code, a copy of the guest's memory at Address, holds every decoded instruction that lies in it as the
+  // decoder read it. The decoder keeps all instructions for this only while the disk cache is written.
+  bool CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) const;
+
+  // Whether Code, a copy of the guest's memory at Address, holds what the decoder read of each instruction it decoded
+  // at Address. An instruction it didn't keep, see FetchedInst, lies in a range the guest can't write to.
+  bool InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code);
 
 private:
   // To pass any information from instruction prefixes
@@ -203,6 +215,9 @@ private:
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};
   bool ExecutableRangeWritable {};
+  bool ExecutableRangeValidated {};
+  // Whether a byte of the instruction being decoded lies in a validated range
+  bool InstInValidatedRange {};
   bool HitNonExecutableRange {};
   bool HitBadRelocation {};
   uint32_t HitBreakpoint {~0U};
@@ -249,14 +264,18 @@ private:
   uint8_t LastEscapePrefix {};
   FEXCore::X86Tables::DecodedInst* DecodeInst;
 
-  // An instruction with a byte in a range the guest can write to, and what the decoder read of it. The decoder reads
-  // each byte it decodes from once, so the decoded instruction is a function of Bytes alone.
-  struct WritableInst {
+  // An instruction and what the decoder read of it. The decoder reads each byte it decodes from once, so the decoded
+  // instruction is a function of Bytes alone. Kept for each instruction with a byte in a range the guest can write to,
+  // which is Writable, and while the disk cache is written for all of them.
+  struct FetchedInst {
     uint64_t Address;
     uint8_t Size;
+    bool Writable;
     std::array<uint8_t, MAX_INST_SIZE> Bytes;
   };
-  fextl::vector<WritableInst> WritableInsts;
+  fextl::vector<FetchedInst> FetchedInsts;
+  // Whether FetchedInsts is sorted by Address, see InstMatchesDecoded
+  bool FetchedInstsSorted {};
 
   // This is for multiblock data tracking
   uint64_t EntryPoint {};

@@ -10,7 +10,7 @@
       "FLAGM2",
       "MOPS"
     ],
-    "BinaryCacheVersion": 73
+    "BinaryCacheVersion": 74
   },
   "Instructions": {
     "add bl, cl": {
@@ -2229,45 +2229,47 @@
       ]
     },
     "mov ax, gs": {
-      "ExpectedInstructionCount": 1,
+      "ExpectedInstructionCount": 2,
       "Comment": "0x8c",
       "ExpectedArm64ASM": [
-        "and x4, x4, #0xffffffffffff0000"
+        "ldrh w20, [x28, #968]",
+        "bfxil x4, x20, #0, #16"
       ]
     },
     "mov eax, gs": {
       "ExpectedInstructionCount": 1,
       "Comment": "0x8c",
       "ExpectedArm64ASM": [
-        "mov w4, #0x0"
+        "ldrh w4, [x28, #968]"
       ]
     },
     "mov rax, gs": {
       "ExpectedInstructionCount": 1,
       "Comment": "0x8c",
       "ExpectedArm64ASM": [
-        "mov w4, #0x0"
+        "ldrh w4, [x28, #968]"
       ]
     },
     "mov ax, fs": {
-      "ExpectedInstructionCount": 1,
+      "ExpectedInstructionCount": 2,
       "Comment": "0x8c",
       "ExpectedArm64ASM": [
-        "and x4, x4, #0xffffffffffff0000"
+        "ldrh w20, [x28, #970]",
+        "bfxil x4, x20, #0, #16"
       ]
     },
     "mov eax, fs": {
       "ExpectedInstructionCount": 1,
       "Comment": "0x8c",
       "ExpectedArm64ASM": [
-        "mov w4, #0x0"
+        "ldrh w4, [x28, #970]"
       ]
     },
     "mov rax, fs": {
       "ExpectedInstructionCount": 1,
       "Comment": "0x8c",
       "ExpectedArm64ASM": [
-        "mov w4, #0x0"
+        "ldrh w4, [x28, #970]"
       ]
     },
     "lea ax, [rbx+rcx*1 + 0]": {
@@ -2470,12 +2472,12 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x10000",
-        "str x20, [x28, #24]",
-        "mov w20, #0x0",
+        "mov w21, #0x10000",
+        "str x21, [x28, #24]",
         "mov w0, #0x401",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
-        "ldr x0, [x28, #2800]",
+        "ldr x0, [x28, #2808]",
         "br x0"
       ]
     },
@@ -2487,12 +2489,12 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x10000",
-        "str x20, [x28, #24]",
-        "mov w20, #0x0",
+        "mov w21, #0x10000",
+        "str x21, [x28, #24]",
         "mov w0, #0x401",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
-        "ldr x0, [x28, #2800]",
+        "ldr x0, [x28, #2808]",
         "br x0"
       ]
     },
@@ -2504,12 +2506,12 @@
       ],
       "ExpectedArm64ASM": [
         "mov w20, #0x10000",
-        "str x20, [x28, #24]",
-        "mov w20, #0x0",
+        "mov w21, #0x10000",
+        "str x21, [x28, #24]",
         "mov w0, #0x401",
         "str x0, [x28, #1296]",
         "str x20, [x28, #1304]",
-        "ldr x0, [x28, #2800]",
+        "ldr x0, [x28, #2808]",
         "br x0"
       ]
     },
@@ -2519,9 +2521,30 @@
       "Comment": "0x8e"
     },
     "mov es, ax": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 33,
       "Comment": "0x8e",
       "ExpectedArm64ASM": [
+        "uxth w20, w4",
+        "ubfx w21, w20, #2, #1",
+        "ubfx w20, w20, #3, #13",
+        "add x0, x28, x21, lsl #1",
+        "ldrh w21, [x0, #1204]",
+        "mov w22, #0x1",
+        "mov w23, #0x0",
+        "mrs x24, nzcv",
+        "cmp w20, w21",
+        "csel w20, w22, w23, hs",
+        "msr nzcv, x24",
+        "cbz w20, #+0x28",
+        "mov w20, #0x10000",
+        "str x20, [x28, #24]",
+        "mov w20, #0x0",
+        "mov w0, #0xb01",
+        "movk w0, #0x800d, lsl #16",
+        "str x0, [x28, #1296]",
+        "str x20, [x28, #1304]",
+        "ldr x0, [x28, #2808]",
+        "br x0",
         "uxth w20, w4",
         "strh w20, [x28, #960]",
         "ubfx w21, w20, #2, #1",
@@ -2537,9 +2560,47 @@
       ]
     },
     "mov ss, ax": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 51,
       "Comment": "0x8e",
       "ExpectedArm64ASM": [
+        "sub sp, sp, #0x20 (32)",
+        "uxth w20, w4",
+        "ubfx w21, w20, #2, #1",
+        "ubfx w22, w20, #3, #13",
+        "add x0, x28, x21, lsl #1",
+        "ldrh w23, [x0, #1204]",
+        "mov w24, #0x1",
+        "mov w30, #0x0",
+        "mrs x18, nzcv",
+        "str w18, [sp]",
+        "cmp w22, w23",
+        "csel w18, w24, w30, hs",
+        "and w30, w20, #0xfffc",
+        "cmp w30, #0x0 (0)",
+        "csel w30, w24, w18, eq",
+        "and w20, w20, #0xfff8",
+        "mov w18, #0x0",
+        "cmp w22, w23",
+        "csel w20, w18, w20, hs",
+        "add x0, x28, x21, lsl #3",
+        "ldr x21, [x0, #1184]",
+        "ldr x20, [x21, w20, uxtw]",
+        "ubfx x20, x20, #43, #2",
+        "cmp w20, #0x3 (3)",
+        "csel w20, w24, w30, eq",
+        "ldr w21, [sp]",
+        "msr nzcv, x21",
+        "cbz w20, #+0x2c",
+        "mov w20, #0x10000",
+        "str x20, [x28, #24]",
+        "mov w20, #0x0",
+        "add sp, sp, #0x20 (32)",
+        "mov w0, #0xb01",
+        "movk w0, #0x800d, lsl #16",
+        "str x0, [x28, #1296]",
+        "str x20, [x28, #1304]",
+        "ldr x0, [x28, #2808]",
+        "br x0",
         "uxth w20, w4",
         "strh w20, [x28, #964]",
         "ubfx w21, w20, #2, #1",
@@ -2551,13 +2612,35 @@
         "and w22, w21, #0xff000000",
         "orr w20, w22, w20, lsr #16",
         "bfi w20, w21, #16, #8",
-        "str w20, [x28, #984]"
+        "str w20, [x28, #984]",
+        "add sp, sp, #0x20 (32)"
       ]
     },
     "mov ds, ax": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 33,
       "Comment": "0x8e",
       "ExpectedArm64ASM": [
+        "uxth w20, w4",
+        "ubfx w21, w20, #2, #1",
+        "ubfx w20, w20, #3, #13",
+        "add x0, x28, x21, lsl #1",
+        "ldrh w21, [x0, #1204]",
+        "mov w22, #0x1",
+        "mov w23, #0x0",
+        "mrs x24, nzcv",
+        "cmp w20, w21",
+        "csel w20, w22, w23, hs",
+        "msr nzcv, x24",
+        "cbz w20, #+0x28",
+        "mov w20, #0x10000",
+        "str x20, [x28, #24]",
+        "mov w20, #0x0",
+        "mov w0, #0xb01",
+        "movk w0, #0x800d, lsl #16",
+        "str x0, [x28, #1296]",
+        "str x20, [x28, #1304]",
+        "ldr x0, [x28, #2808]",
+        "br x0",
         "uxth w20, w4",
         "strh w20, [x28, #966]",
         "ubfx w21, w20, #2, #1",

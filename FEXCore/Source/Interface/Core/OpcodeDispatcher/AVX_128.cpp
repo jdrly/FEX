@@ -1047,6 +1047,16 @@ void OpDispatchBuilder::AVX128_VPMULHW(OpcodeArgs, bool Signed) {
   });
 }
 
+void OpDispatchBuilder::AVX128_VPMADD52xUQ(OpcodeArgs, bool HighHalf) {
+  if (!CTX->HostFeatures.SupportsSVE128()) {
+    UnimplementedOp(Op);
+    return;
+  }
+
+  AVX128_VPDPImpl(
+    Op, [this, HighHalf](Ref Acc, Ref Src1, Ref Src2) -> Ref { return VPMADD52xUQOpImpl(OpSize::i128Bit, HighHalf, Acc, Src1, Src2); });
+}
+
 void OpDispatchBuilder::AVX128_InsertScalar_CVT_Float_To_Float(OpcodeArgs, IR::OpSize DstElementSize, IR::OpSize SrcElementSize) {
   // Gotta be careful with this operation.
   // It inserts in to the lowest element, retaining the remainder of the lower 128-bits.
@@ -1489,14 +1499,16 @@ void OpDispatchBuilder::AVX128_VPDPImpl(OpcodeArgs, std::function<Ref(Ref Acc, R
   AVX128_StoreResult_WithOpSize(Op, Op->Dest, Result);
 }
 
-void OpDispatchBuilder::AVX128_VPDPBUSD(OpcodeArgs, bool Saturating) {
-  AVX128_VPDPImpl(Op,
-                  [this, Saturating](Ref Acc, Ref Src1, Ref Src2) { return VPDPBUSDOpImpl(OpSize::i128Bit, Acc, Src1, Src2, Saturating); });
+void OpDispatchBuilder::AVX128_VPDPBxxD(OpcodeArgs, bool LHSSigned, bool RHSSigned, bool Saturating) {
+  AVX128_VPDPImpl(Op, [this, LHSSigned, RHSSigned, Saturating](Ref Acc, Ref Src1, Ref Src2) {
+    return VPDPBxxDOpImpl(OpSize::i128Bit, Acc, Src1, Src2, LHSSigned, RHSSigned, Saturating);
+  });
 }
 
-void OpDispatchBuilder::AVX128_VPDPWSSD(OpcodeArgs, bool Saturating) {
-  AVX128_VPDPImpl(Op,
-                  [this, Saturating](Ref Acc, Ref Src1, Ref Src2) { return VPDPWSSDOpImpl(OpSize::i128Bit, Acc, Src1, Src2, Saturating); });
+void OpDispatchBuilder::AVX128_VPDPWxxD(OpcodeArgs, bool LHSSigned, bool RHSSigned, bool Saturating) {
+  AVX128_VPDPImpl(Op, [this, LHSSigned, RHSSigned, Saturating](Ref Acc, Ref Src1, Ref Src2) {
+    return VPDPWxxDOpImpl(OpSize::i128Bit, Acc, Src1, Src2, LHSSigned, RHSSigned, Saturating);
+  });
 }
 
 void OpDispatchBuilder::AVX128_VBLEND(OpcodeArgs, IR::OpSize ElementSize) {
@@ -2067,7 +2079,7 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_VPGatherImpl(OpcodeArgs, Op
     BaseAddr = Invalid();
   }
 
-  if (CTX->HostFeatures.SupportsSVE128) {
+  if (CTX->HostFeatures.SupportsSVE128()) {
     if (ElementLoadSize == OpSize::i64Bit && AddrElementSize == OpSize::i32Bit) {
       // In the case that FEX is loading double the amount of data than the number of address bits then we can optimize this case.
       // For 256-bits of data we need to sign extend all four 32-bit address elements to be 64-bit.
@@ -2170,7 +2182,7 @@ OpDispatchBuilder::RefPair OpDispatchBuilder::AVX128_VPGatherQPSImpl(OpcodeArgs,
 
   bool NeedsSVEScale = (VSIB.Scale == 2 || VSIB.Scale == 8) || (BaseAddr == Invalid() && VSIB.Scale != 1);
 
-  if (CTX->HostFeatures.SupportsSVE128 && NeedsSVEScale) {
+  if (CTX->HostFeatures.SupportsSVE128() && NeedsSVEScale) {
     // SVE gather instructions don't support scaling their vector elements by anything other than 1 or the address element size.
     // Pre-scale 64-bit addresses in the case that scale doesn't match in-order to hit SVE code paths more frequently.
     // Only hit this path if the host supports SVE. Otherwise it's a degradation for the ASIMD codepath.
@@ -2236,7 +2248,7 @@ void OpDispatchBuilder::AVX128_VPGATHER(OpcodeArgs, OpSize AddrElementSize) {
   bool NeedsSVEScale = (VSIB.Scale == 2 || VSIB.Scale == 8) || (VSIB.BaseAddr == Invalid() && VSIB.Scale != 1);
 
   const bool NeedsExplicitSVEPath =
-    CTX->HostFeatures.SupportsSVE128 && AddrElementSize == OpSize::i32Bit && ElementLoadSize == OpSize::i32Bit && NeedsSVEScale;
+    CTX->HostFeatures.SupportsSVE128() && AddrElementSize == OpSize::i32Bit && ElementLoadSize == OpSize::i32Bit && NeedsSVEScale;
 
   RefPair Result {};
   if (NeedsExplicitSVEPath) {
@@ -2356,6 +2368,10 @@ void OpDispatchBuilder::AVX128_VCVTPS2PH(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VBCSTNEBF162PS(OpcodeArgs) {
+  if (!CTX->HostFeatures.SupportsBF16) {
+    UnimplementedOp(Op);
+    return;
+  }
   const auto DstSize = GetDstSize(Op);
   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
@@ -2378,6 +2394,11 @@ void OpDispatchBuilder::AVX128_VBCSTNEBF162PS(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VBCSTNESH2PS(OpcodeArgs) {
+  // Part of AVX_NE_CONVERT, which CPUID only reports with BF16.
+  if (!CTX->HostFeatures.SupportsBF16) {
+    UnimplementedOp(Op);
+    return;
+  }
   const auto DstSize = GetDstSize(Op);
   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
@@ -2399,6 +2420,10 @@ void OpDispatchBuilder::AVX128_VBCSTNESH2PS(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::AVX128_VCVTNEEBF162PS(OpcodeArgs, bool Even) {
+  if (!CTX->HostFeatures.SupportsBF16) {
+    UnimplementedOp(Op);
+    return;
+  }
   const auto DstSize = GetDstSize(Op);
   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
@@ -2430,6 +2455,11 @@ void OpDispatchBuilder::AVX128_VCVTNEEBF162PS(OpcodeArgs, bool Even) {
 }
 
 void OpDispatchBuilder::AVX128_VCVTNEEPH2PS(OpcodeArgs, bool Even) {
+  // Part of AVX_NE_CONVERT, which CPUID only reports with BF16.
+  if (!CTX->HostFeatures.SupportsBF16) {
+    UnimplementedOp(Op);
+    return;
+  }
   const auto DstSize = GetDstSize(Op);
   const auto Is128Bit = DstSize == Core::CPUState::XMM_SSE_REG_SIZE;
 
@@ -2458,6 +2488,10 @@ void OpDispatchBuilder::AVX128_VCVTNEEPH2PS(OpcodeArgs, bool Even) {
 }
 
 void OpDispatchBuilder::AVX128_VCVTNEPS2BF16(OpcodeArgs) {
+  if (!CTX->HostFeatures.SupportsBF16) {
+    UnimplementedOp(Op);
+    return;
+  }
   const auto SrcSize = OpSizeFromSrc(Op);
   const auto Is128BitSrc = SrcSize == OpSize::i128Bit;
   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128BitSrc);

@@ -12,7 +12,7 @@
       "FLAGM",
       "FLAGM2"
     ],
-    "BinaryCacheVersion": 73
+    "BinaryCacheVersion": 74
   },
   "Comment": [
     "MMX instructions are defined as optimal without SRA being used for these instructions.",
@@ -652,7 +652,7 @@
       "Comment": "0x0f 0x50",
       "ExpectedArm64ASM": [
         "ushr v2.4s, v16.4s, #31",
-        "ldr q3, [x28, #3120]",
+        "ldr q3, [x28, #3104]",
         "ushl v2.4s, v2.4s, v3.4s",
         "addv s2, v2.4s",
         "mov w4, v2.s[0]"
@@ -663,7 +663,7 @@
       "Comment": "0x0f 0x50",
       "ExpectedArm64ASM": [
         "ushr v2.4s, v16.4s, #31",
-        "ldr q3, [x28, #3120]",
+        "ldr q3, [x28, #3104]",
         "ushl v2.4s, v2.4s, v3.4s",
         "addv s2, v2.4s",
         "mov w4, v2.s[0]"
@@ -820,7 +820,7 @@
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
         "ldr d2, [x28, #1056]",
-        "ldr d3, [x4]",
+        "ldr s3, [x4]",
         "zip1 v2.8b, v2.8b, v3.8b",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
@@ -848,7 +848,7 @@
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
         "ldr d2, [x28, #1056]",
-        "ldr d3, [x4]",
+        "ldr s3, [x4]",
         "zip1 v2.4h, v2.4h, v3.4h",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
@@ -876,7 +876,7 @@
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
         "ldr d2, [x28, #1056]",
-        "ldr d3, [x4]",
+        "ldr s3, [x4]",
         "zip1 v2.2s, v2.2s, v3.2s",
         "str d2, [x28, #1056]",
         "strh w20, [x28, #1064]"
@@ -1443,26 +1443,38 @@
       "ExpectedInstructionCount": 2,
       "Comment": "0x0f 0xa0",
       "ExpectedArm64ASM": [
-        "ldr x20, [x28, #1000]",
+        "ldrh w20, [x28, #970]",
         "str x20, [x8, #-8]!"
       ]
     },
     "pop fs": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 24,
       "Comment": "0x0f 0xa1",
       "ExpectedArm64ASM": [
-        "ldr x20, [x8], #8",
-        "strh w20, [x28, #970]",
+        "ldr x20, [x8]",
         "ubfx w21, w20, #2, #1",
-        "and w20, w20, #0xfff8",
-        "add x0, x28, x21, lsl #3",
-        "ldr x21, [x0, #1184]",
-        "ldr x20, [x21, w20, uxtw]",
-        "lsr x21, x20, #32",
-        "and w22, w21, #0xff000000",
-        "orr w20, w22, w20, lsr #16",
-        "bfi w20, w21, #16, #8",
-        "str w20, [x28, #1000]"
+        "ubfx w20, w20, #3, #13",
+        "add x0, x28, x21, lsl #1",
+        "ldrh w21, [x0, #1204]",
+        "mov w22, #0x1",
+        "mov w23, #0x0",
+        "mrs x24, nzcv",
+        "cmp w20, w21",
+        "csel w20, w22, w23, hs",
+        "msr nzcv, x24",
+        "cbz w20, #+0x28",
+        "mov w20, #0x10000",
+        "str x20, [x28, #24]",
+        "mov w20, #0x0",
+        "mov w0, #0xb01",
+        "movk w0, #0x800d, lsl #16",
+        "str x0, [x28, #1296]",
+        "str x20, [x28, #1304]",
+        "ldr x0, [x28, #2808]",
+        "br x0",
+        "ldr x20, [x8]",
+        "add x8, x8, #0x8 (8)",
+        "strh w20, [x28, #970]"
       ]
     },
     "bt ax, bx": {
@@ -1846,26 +1858,38 @@
       "ExpectedInstructionCount": 2,
       "Comment": "0x0f 0xa8",
       "ExpectedArm64ASM": [
-        "ldr x20, [x28, #992]",
+        "ldrh w20, [x28, #968]",
         "str x20, [x8, #-8]!"
       ]
     },
     "pop gs": {
-      "ExpectedInstructionCount": 12,
+      "ExpectedInstructionCount": 24,
       "Comment": "0x0f 0xa9",
       "ExpectedArm64ASM": [
-        "ldr x20, [x8], #8",
-        "strh w20, [x28, #968]",
+        "ldr x20, [x8]",
         "ubfx w21, w20, #2, #1",
-        "and w20, w20, #0xfff8",
-        "add x0, x28, x21, lsl #3",
-        "ldr x21, [x0, #1184]",
-        "ldr x20, [x21, w20, uxtw]",
-        "lsr x21, x20, #32",
-        "and w22, w21, #0xff000000",
-        "orr w20, w22, w20, lsr #16",
-        "bfi w20, w21, #16, #8",
-        "str w20, [x28, #992]"
+        "ubfx w20, w20, #3, #13",
+        "add x0, x28, x21, lsl #1",
+        "ldrh w21, [x0, #1204]",
+        "mov w22, #0x1",
+        "mov w23, #0x0",
+        "mrs x24, nzcv",
+        "cmp w20, w21",
+        "csel w20, w22, w23, hs",
+        "msr nzcv, x24",
+        "cbz w20, #+0x28",
+        "mov w20, #0x10000",
+        "str x20, [x28, #24]",
+        "mov w20, #0x0",
+        "mov w0, #0xb01",
+        "movk w0, #0x800d, lsl #16",
+        "str x0, [x28, #1296]",
+        "str x20, [x28, #1304]",
+        "ldr x0, [x28, #2808]",
+        "br x0",
+        "ldr x20, [x8]",
+        "add x8, x8, #0x8 (8)",
+        "strh w20, [x28, #968]"
       ]
     },
     "bts ax, bx": {
@@ -3755,7 +3779,7 @@
         "mov w20, #0xffff",
         "strb w20, [x28, #1202]",
         "ldr d2, [x28, #1056]",
-        "ldr d3, [x28, #3248]",
+        "ldr d3, [x28, #3232]",
         "cmlt v2.16b, v2.16b, #0",
         "and v2.8b, v2.8b, v3.8b",
         "addp v2.16b, v2.16b, v2.16b",

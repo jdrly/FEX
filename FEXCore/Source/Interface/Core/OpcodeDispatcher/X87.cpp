@@ -810,7 +810,7 @@ Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
 // x87 stack pass syncs. A suspend stops a thread at a block entry or a back edge, after that sync. A branch target in
 // the sequence ends the decoded block early, and then this returns false.
 bool OpDispatchBuilder::X87StateUnseenUntilBlockEnd() const {
-  if (!X87CompareFusion || !ReducedPrecisionMode) {
+  if (!ReducedPrecisionMode) {
     return false;
   }
 
@@ -859,7 +859,7 @@ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
 
   if (DestRAX) {
     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
-    X87StatusNextPC = X87CompareFusion && ReducedPrecisionMode ? Op->PC + Op->InstSize : X87NoPC;
+    X87StatusNextPC = ReducedPrecisionMode ? Op->PC + Op->InstSize : X87NoPC;
   } else {
     StoreResultGPR(Op, StatusWord);
   }

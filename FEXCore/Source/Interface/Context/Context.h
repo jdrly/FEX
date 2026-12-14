@@ -215,6 +215,7 @@ public:
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
   void SetThunkHandler(FEXCore::ThunkHandler* Handler) override;
 
+  void SetCPUIDHostFeatures(const FEXCore::CPUID::ARMFeatureRegisters& FeatureRegs) override;
   FEXCore::CPUID::FunctionResults RunCPUIDFunction(uint32_t Function, uint32_t Leaf) override;
   FEXCore::CPUID::XCRResults RunXCRFunction(uint32_t Function) override;
   FEXCore::CPUID::FunctionResults RunCPUIDFunctionName(uint32_t Function, uint32_t Leaf, uint32_t CPU) override;
@@ -470,6 +471,8 @@ public:
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
+    // A full SMC check couldn't read its instruction and always reports a change, so the block drops itself there
+    bool HasConstantCodeCheck;
   };
   [[nodiscard]]
   GenerateIRResult GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst);
@@ -480,6 +483,7 @@ public:
     uint64_t StartAddr;
     uint64_t Length;
     bool NeedsAddGuestCodeRanges;
+    bool HasConstantCodeCheck;
   };
   [[nodiscard]]
   CompileCodeResult CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst = 0);
@@ -520,14 +524,6 @@ public:
     UpdateAtomicTSOEmulationConfig();
   }
 
-  void EnableExitOnHLT() override {
-    ExitOnHLT = true;
-  }
-
-  bool ExitOnHLTEnabled() const {
-    return ExitOnHLT;
-  }
-
   bool AreMonoHacksActive() const {
     return Config.MonoHacks && MonoDetected;
   }
@@ -563,7 +559,6 @@ private:
   bool VectorAtomicTSOEmulationEnabled = false;
   bool MemcpyAtomicTSOEmulationEnabled = false;
 
-  bool ExitOnHLT = false;
   FEX_CONFIG_OPT(AppFilename, APP_FILENAME);
 
   std::shared_mutex CustomIRMutex;

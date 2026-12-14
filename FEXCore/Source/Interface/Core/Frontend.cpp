@@ -81,10 +81,10 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
     X87Table = &FEXCore::X86Tables::X87F80Ops;
   }
 
-  if (CTX->HostFeatures.SupportsAVX && CTX->HostFeatures.SupportsSVE256) {
+  if (CTX->HostFeatures.SupportsAVX() && CTX->HostFeatures.SupportsSVE256()) {
     VEXTable = &FEXCore::X86Tables::VEXTableOps;
     VEXTableGroup = &FEXCore::X86Tables::VEXTableGroupOps;
-  } else if (CTX->HostFeatures.SupportsAVX) {
+  } else if (CTX->HostFeatures.SupportsAVX()) {
     VEXTable = &FEXCore::X86Tables::VEXTableOps_AVX128;
     VEXTableGroup = &FEXCore::X86Tables::VEXTableGroupOps_AVX128;
   }
@@ -116,6 +116,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
     ExecutableRangeBase = RangeInfo.Base;
     ExecutableRangeEnd = RangeInfo.Base + RangeInfo.Size;
     ExecutableRangeWritable = RangeInfo.Writable;
+    ExecutableRangeValidated = RangeInfo.ValidateCode;
 
     if (RangeInfo.Size == 0) {
       // Return the number of bytes that couldn't be decoded.
@@ -124,6 +125,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
 
     // An instruction can start in one range and end in the next
     BlockInfo.InWritableRange |= RangeInfo.Writable;
+    InstInValidatedRange |= RangeInfo.ValidateCode;
 
     uint64_t RangeRemainingSize = ExecutableRangeEnd - Address;
     if (RemainingSize > RangeRemainingSize) {
@@ -133,6 +135,7 @@ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
   }
 
   BlockInfo.InWritableRange |= ExecutableRangeWritable;
+  InstInValidatedRange |= ExecutableRangeValidated;
   // Say all bytes are readable.
   return Size;
 }
@@ -231,9 +234,10 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
     HitNonExecutableRange = true;
   }
 
-  // WritableCodeUnchanged compares Instruction with the guest's memory, so it gets the bytes this read took, not a
-  // second read of them. A field that wasn't read, or that ends past the length limit, ends what is compared. All of
-  // Res is stored, which needs no call: the bytes past the field are zero, as they were, until a later read stores them.
+  // WritableCodeUnchanged and CodeMatchesDecoded compare Instruction with the guest's memory, so it gets the bytes this
+  // read took, not a second read of them. A field that wasn't read, or that ends past the length limit, ends what is
+  // compared. All of Res is stored, which needs no call: the bytes past the field are zero, as they were, until a later
+  // read stores them.
   if (ReadableSize == Size && size_t {FieldOffset} + Size <= MAX_INST_SIZE) [[likely]] {
     std::memcpy(&Instruction[FieldOffset], &Res, sizeof(Res));
   } else {
@@ -449,6 +453,10 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
 
   if (Info->Type == FEXCore::X86Tables::TYPE_INVALID) {
     return DecodedBlockStatus::INVALID_INST;
+  }
+
+  if (Info->Type == FEXCore::X86Tables::TYPE_UNIMPLEMENTED) {
+    return DecodedBlockStatus::UNIMPLEMENTED_INST;
   }
 
   if (!(Info->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SUPPORTS_LOCK) && (DecodeInst->Flags & DecodeFlags::FLAG_LOCK)) {
@@ -761,6 +769,10 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
     return DecodedBlockStatus::INVALID_INST;
   }
 
+  if (Info->Type == FEXCore::X86Tables::TYPE_UNIMPLEMENTED) {
+    return DecodedBlockStatus::UNIMPLEMENTED_INST;
+  }
+
   LOGMAN_THROW_A_FMT(Info->Type != FEXCore::X86Tables::TYPE_REX_PREFIX, "REX PREFIX should have been decoded before this!");
 
   // A normal instruction is the most likely.
@@ -811,7 +823,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
     if (LocalInfo->Type == FEXCore::X86Tables::TYPE_SECOND_GROUP_MODRM && ModRM.mod == 0b11) {
       // Everything in this group is privileged instructions aside from XGETBV
       constexpr std::array<uint8_t, 8> RegToField = {
-        255, 0, 1, 2, 255, 255, 255, 3,
+        255, 0, 1, 2, 255, 3, 255, 4,
       };
       uint8_t Field = RegToField[ModRM.reg];
       if (Field == 255) {
@@ -820,6 +832,9 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
 
       LocalOp = (Field << 3) | ModRM.rm;
       return NormalOp(&SecondModRMTableOps[LocalOp], LocalOp);
+    } else if (LocalInfo->Type == FEXCore::X86Tables::TYPE_SECOND_GROUP_MODRM && ModRM.reg == 5) {
+      // Special case 0x0F 0x01 /5 group as they are currently all reserved.
+      return DecodedBlockStatus::UNIMPLEMENTED_INST;
     } else {
       return NormalOp(&SecondInstGroupOps[LocalOp], LocalOp);
     }
@@ -1535,8 +1550,8 @@ void Decoder::CheckInlinedCallees() {
     }
   }
 
-  for (const auto& Inst : WritableInsts) {
-    if (Inst.Address >= EntryPoint) {
+  for (const auto& Inst : FetchedInsts) {
+    if (!Inst.Writable || Inst.Address >= EntryPoint) {
       continue;
     }
     auto It = std::upper_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Inst.Address,
@@ -1946,6 +1961,8 @@ void Decoder::PruneInlinedBranchDataMasks() {
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+  // For DiskCache::Store, see CodeMatchesDecoded
+  const bool KeepsAllInsts = CTX->DiskCache.IsWritingDiskCache();
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -2025,11 +2042,19 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       LastFieldReadSize = 0;
       // Cleared so that it says after the decode whether this instruction has a byte in a writable range
       const bool WasInWritableRange = std::exchange(BlockInfo.InWritableRange, false);
+      InstInValidatedRange = false;
       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
-      if (BlockInfo.InWritableRange) {
-        auto& Inst = WritableInsts.emplace_back();
+      // Writes to the range don't fault, so the block checks its instructions as FEX_SMCCHECKS=full does
+      if (InstInValidatedRange) {
+        BlockIt->ForceFullSMCDetection = true;
+        BlockInfo.InValidatedRange = true;
+      }
+      if (BlockInfo.InWritableRange || KeepsAllInsts) {
+        auto& Inst = FetchedInsts.emplace_back();
+        FetchedInstsSorted = false;
         Inst.Address = OpAddress;
         Inst.Size = std::min(InstructionSize, UnfetchedOffset);
+        Inst.Writable = BlockInfo.InWritableRange;
         std::copy_n(Instruction.begin(), Inst.Bytes.size(), Inst.Bytes.begin());
       }
       BlockInfo.InWritableRange |= WasInWritableRange;
@@ -2198,10 +2223,32 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
 
 bool Decoder::WritableCodeUnchanged() const {
   // Fault-safe for the reason FetchInstBytes is. Bytes that can't be read now count as changed.
-  return std::ranges::all_of(WritableInsts, [](const WritableInst& Inst) {
+  return std::ranges::all_of(FetchedInsts, [](const FetchedInst& Inst) {
     std::array<uint8_t, MAX_INST_SIZE> Bytes;
-    return FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Bytes.data(), reinterpret_cast<const void*>(Inst.Address), Inst.Size) == Inst.Size &&
-           std::memcmp(Bytes.data(), Inst.Bytes.data(), Inst.Size) == 0;
+    return !Inst.Writable ||
+           (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Bytes.data(), reinterpret_cast<const void*>(Inst.Address), Inst.Size) == Inst.Size &&
+            std::memcmp(Bytes.data(), Inst.Bytes.data(), Inst.Size) == 0);
+  });
+}
+
+bool Decoder::CodeMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) const {
+  // Each instruction of the decoded blocks lies in Code, which spans them. One that lies outside of it was decoded and
+  // then left out, see DecodeLoop.
+  return std::ranges::all_of(FetchedInsts, [&](const FetchedInst& Inst) {
+    return Inst.Address < Address || Inst.Address - Address + Inst.Size > Code.size() ||
+           std::memcmp(Code.data() + (Inst.Address - Address), Inst.Bytes.data(), Inst.Size) == 0;
+  });
+}
+
+bool Decoder::InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code) {
+  // The IR of a large block checks many instructions, so they are looked up by address
+  if (!FetchedInstsSorted) {
+    std::ranges::sort(FetchedInsts, {}, &FetchedInst::Address);
+    FetchedInstsSorted = true;
+  }
+  // A decode that read the address more than once has an entry for each read, and the block was made from one of them
+  return std::ranges::all_of(std::ranges::equal_range(FetchedInsts, Address, {}, &FetchedInst::Address), [&](const FetchedInst& Inst) {
+    return Inst.Size <= Code.size() && std::memcmp(Code.data(), Inst.Bytes.data(), Inst.Size) == 0;
   });
 }
 
@@ -2264,7 +2311,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   BlockInfo.CodePages = {CurrentCodePage};
   BlockInfo.InWritableRange = false;
-  WritableInsts.clear();
+  BlockInfo.InValidatedRange = false;
+  FetchedInsts.clear();
   // A compile copies the guest's bytes again
   InstBytesStart = nullptr;
 

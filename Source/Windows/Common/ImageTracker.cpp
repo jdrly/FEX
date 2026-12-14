@@ -156,13 +156,13 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
     if (MainImage) {
       LARGE_INTEGER Time;
       NtQuerySystemTime(&Time);
-      const auto CodeMapDir = fmt::format("{}codemap\\new\\", FEX::Config::GetCacheDirectory());
+      const auto CodeMapDir = fextl::fmt::format("{}codemap\\new\\", FEX::Config::GetCacheDirectory());
       std::error_code ec;
       if (!std::filesystem::exists(CodeMapDir, ec)) {
         std::filesystem::create_directories(CodeMapDir, ec);
       }
       if (!ec) {
-        ActiveCodeMapPath = fmt::format("{}{}.{}.bin", CodeMapDir, ID, Time.QuadPart);
+        ActiveCodeMapPath = fextl::fmt::format("{}{}.{}.bin", CodeMapDir, ID, Time.QuadPart);
 
         auto Writer = fextl::make_unique<FEXCore::CodeMapWriter>(*this, false);
 #ifdef _M_ARM64EC
@@ -183,20 +183,23 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
     }
   }
 
-  uint64_t EndAddress = Address + Nt->OptionalHeader.SizeOfImage;
-  fextl::set<uint64_t> VolatileInstructions {};
-  FEXCore::IntervalList<uint64_t> VolatileValidRanges {};
-  LoadImageVolatileMetadata(VolatileInstructions, VolatileValidRanges, Module, Nt, Address, EndAddress);
-  if (auto It = ExtendedMetaData.find(ID); It != ExtendedMetaData.end()) {
-    FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
-  }
-  if (auto It = ExtendedMetaData.find(fextl::string {ModuleName}); It != ExtendedMetaData.end()) {
-    FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
-  }
 
-  if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
-    LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
-    CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
+  if (FEXCore::Config::Get_VOLATILEMETADATA()) {
+    uint64_t EndAddress = Address + Nt->OptionalHeader.SizeOfImage;
+    fextl::set<uint64_t> VolatileInstructions {};
+    FEXCore::IntervalList<uint64_t> VolatileValidRanges {};
+    LoadImageVolatileMetadata(VolatileInstructions, VolatileValidRanges, Module, Nt, Address, EndAddress);
+    if (auto It = ExtendedMetaData.find(ID); It != ExtendedMetaData.end()) {
+      FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+    }
+    if (auto It = ExtendedMetaData.find(fextl::string {ModuleName}); It != ExtendedMetaData.end()) {
+      FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+    }
+
+    if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
+      LogMan::Msg::DFmt("Loaded volatile metadata for {:X}: {} entries", Address, VolatileInstructions.size());
+      CTX.AddForceTSOInformation(VolatileValidRanges, std::move(VolatileInstructions));
+    }
   }
 
   return ImageInfo->SectionInfo;
@@ -236,7 +239,7 @@ void ImageTracker::LoadAOTImages(MappedImageInfo& ImageInfo) {
 
   auto ID = FEXCore::CodeMap::GetBaseFilename(ImageInfo.Info, false);
   const uint64_t CodeCacheConfigId = 0; // TODO
-  const auto AnsiPath = fmt::format("\\??\\{}cache\\{}-{:016x}", FEX::Config::GetCacheDirectory(), ID, CodeCacheConfigId);
+  const auto AnsiPath = fextl::fmt::format("\\??\\{}cache\\{}-{:016x}", FEX::Config::GetCacheDirectory(), ID, CodeCacheConfigId);
 
   IO_STATUS_BLOCK IOSB;
   ScopedUnicodeString CurrentFileName(AnsiPath.c_str());

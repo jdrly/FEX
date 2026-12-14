@@ -44,6 +44,9 @@ using HostSignalDelegatorFunction = std::function<bool(FEXCore::Core::InternalTh
 using HostSignalDelegatorFunctionForGuest =
   std::function<bool(FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext, GuestSigAction* GuestAction, stack_t* GuestStack)>;
 
+[[noreturn]]
+void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame);
+
 class SignalDelegator final : public FEXCore::SignalDelegator, public FEXCore::Allocator::FEXAllocOperators {
 public:
   constexpr static size_t MAX_SIGNALS {64};
@@ -144,7 +147,8 @@ public:
 
   void SaveTelemetry();
 
-  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask);
+  // HostSP is the SP of the interrupted JIT code, which the block's spill slots are relative to.
+  void SpillSRA(FEXCore::Core::InternalThreadState* Thread, void* ucontext, uint32_t IgnoreMask, uint64_t HostSP);
 
 private:
   enum DefaultBehaviourType {

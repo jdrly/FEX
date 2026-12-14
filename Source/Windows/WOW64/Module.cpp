@@ -67,10 +67,12 @@ $end_info$
 #include <wine/unixlib.h>
 
 struct TLS {
+  // Slots of the 64-bit TEB below WOW64_TLS_MAX_NUMBER, which ntdll reserves in a WOW64 process, that no Wine code
+  // writes. Slot 16 is not one of them: 64-bit ntdll keeps errno there (NTDLL_TLS_ERRNO).
   enum class Slot : size_t {
     ENTRY_CONTEXT = WOW64_TLS_MAX_NUMBER - 1,
     CONTROL_WORD = WOW64_TLS_MAX_NUMBER - 2,
-    THREAD_STATE = WOW64_TLS_MAX_NUMBER - 3,
+    THREAD_STATE = WOW64_TLS_MAX_NUMBER - 5,
     CACHED_CALLRET_SP = WOW64_TLS_MAX_NUMBER - 4,
   };
 
@@ -111,13 +113,11 @@ struct TLS {
   }
 };
 
-WOW64_CONTEXT* GetWow64Context() {
-  WOW64_CONTEXT* WowContext;
-  RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
-  return WowContext;
-}
-
 struct FrontendThreadData {
+  EXCEPTION_RECORD TmpRecord {};
+  // The context in the thread's WOW64 CPU area, looked up once: Wine places the area at the top of the thread's 64-bit
+  // stack when it creates the thread and never moves it, and the lookup is too slow for every syscall.
+  WOW64_CONTEXT* WowContext {};
   bool InLockedRWXRead {};
   // Set while the thread processes the cross-process work, see ProcessCrossProcessWork
   bool InCrossProcessWork {};
@@ -143,6 +143,7 @@ struct FrontendThreadData {
   // Takes over from the CPU area that BTCpuThreadInit set up for the thread: its syscall callback state, and a suspend
   // that Wine requested through its doorbell. The doorbell is read again once Wine sees only the new area.
   FrontendThreadData(const TLS& TLS) {
+    RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
     CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
     const auto* InitCpuArea = TLS.CpuArea();
     if (InitCpuArea) {
@@ -270,6 +271,10 @@ FrontendThreadData* GetCurrentFrontendThreadData() {
   const auto TLS = GetTLS();
   auto* Thread = TLS.CpuArea() ? TLS.ThreadState() : nullptr;
   return Thread ? GetFrontendThreadData(Thread) : nullptr;
+}
+
+WOW64_CONTEXT* GetWow64Context(FEXCore::Core::InternalThreadState* Thread) {
+  return GetFrontendThreadData(Thread)->WowContext;
 }
 
 // Wine suspends a thread in a syscall callback cooperatively, as one in the JIT, and any other thread at once. Wine runs
@@ -474,7 +479,7 @@ static void RestoreGuestFPCR(FEXCore::Core::InternalThreadState* Thread) {
 
 void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   auto& State = Thread->CurrentFrame->State;
-  WOW64_CONTEXT* Context = GetWow64Context();
+  WOW64_CONTEXT* Context = GetWow64Context(Thread);
 
   // General register state
 
@@ -511,7 +516,14 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   // Floating-point register state
   const auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
 
-  CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), nullptr);
+  const __uint128_t* Ymm = nullptr;
+  if ((Context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE) {
+    auto ContextEx = reinterpret_cast<CONTEXT_EX*>(Context + 1);
+    XSTATE* XState = reinterpret_cast<XSTATE*>(reinterpret_cast<char*>(ContextEx) + ContextEx->XState.Offset);
+    static const __uint128_t ZeroYmm[8] {};
+    Ymm = (XState->Mask & XSTATE_MASK_AVX) ? reinterpret_cast<__uint128_t*>(&XState->YmmContext) : ZeroYmm;
+  }
+  CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), Ymm);
   memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
 
   State.FCW = XSave->ControlWord;
@@ -612,7 +624,14 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 
   auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
 
-  CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), nullptr);
+  __uint128_t* Ymm = nullptr;
+  if ((Context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE) {
+    auto ContextEx = reinterpret_cast<CONTEXT_EX*>(Context + 1);
+    XSTATE* XState = reinterpret_cast<XSTATE*>(reinterpret_cast<char*>(ContextEx) + ContextEx->XState.Offset);
+    XState->Mask = XSTATE_MASK_AVX;
+    Ymm = reinterpret_cast<__uint128_t*>(&XState->YmmContext);
+  }
+  CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), Ymm);
   memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
 
   XSave->ControlWord = FEXCore::FPState::ReconstructFCW(State.FCW);
@@ -641,7 +660,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 }
 
 void FlushThreadStateContext() {
-  StoreWowContextFromState(GetWow64Context());
+  StoreWowContextFromState(GetWow64Context(GetTLS().ThreadState()));
 }
 
 void ReconstructThreadState(CONTEXT* Context) {
@@ -672,7 +691,7 @@ WOW64_CONTEXT* ReconstructWowContext(CONTEXT* Context) {
     ReconstructThreadState(Context);
   }
 
-  WOW64_CONTEXT* WowContext = GetWow64Context();
+  WOW64_CONTEXT* WowContext = GetWow64Context(GetTLS().ThreadState());
   StoreWowContextFromState(WowContext);
   return WowContext;
 }
@@ -710,6 +729,16 @@ void UnlockJITContext() {
   }
 }
 
+// Makes the faulting context resume at the top of the dispatcher loop, reloading SRA from thread state, with
+// ENTRY_FILL_SRA_SINGLE_INST_REG set to SingleInst. The loop top does not set sp, and a block's entry lowers it by the
+// block's spill slots, so the context also gets back the sp the dispatcher entered the loop with. The thread state must
+// have been reconstructed from the context first: that reads the spill slots.
+static void ResumeAtLoopTop(CONTEXT* Context, bool SingleInst) {
+  Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+  Context->Sp = GetTLS().ThreadState()->CurrentFrame->ReturningStackLocation;
+  Context->X1 = SingleInst; // ENTRY_FILL_SRA_SINGLE_INST_REG
+}
+
 bool HandleSuspendInterrupt(CONTEXT* Context) {
   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
   if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
@@ -730,13 +759,71 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
   // a context the suspender set may have changed.
   Context->Fpcr = static_cast<uint32_t>((Context->Fpcr & ~FPCRRoundingBits) | (ReadFPCR() & FPCRRoundingBits));
 
-  // Adjust context to return to the dispatcher, reloading SRA from thread state
-  const auto& Config = SignalDelegator->GetConfig();
-  Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
-  Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+  // Adjust context to return to the dispatcher
+  ResumeAtLoopTop(Context, false);
   return true;
 }
 } // namespace Context
+
+namespace Exception {
+// Raises the guest exception of Rec, or returns true if the thread must run the instruction again instead, see
+// ApplyFetchFault. The caller then gets back into the dispatcher, with the thread state in the frame.
+static bool RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
+                           FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
+  auto FrontendData = GetFrontendThreadData(Thread);
+  BOOL FirstChance = TRUE;
+
+  // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
+  FrontendData->TmpRecord =
+    FEX::Windows::HandleGuestException(ThreadCreationMutex, Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
+  const bool Retry = FEX::Windows::ApplyFetchFault(FrontendData->TmpRecord, [FrontendData](uint64_t Address) {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    return InvalidationTracker->HandleFetchFault(Address, FrontendData->LastFetchRetry);
+  });
+  if (Retry) {
+    // The instruction had its single step already: as from a context a handler continues with, TF comes back blocked for it.
+    CTX->SetFlagsFromCompactedEFLAGS(Thread, GuestContext->EFlags);
+    return true;
+  }
+
+  if (FrontendData->TmpRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+    GuestContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+  }
+  // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+
+  Context::UnlockJITContext();
+  NtRaiseException(&FrontendData->TmpRecord, GetTLS().EntryContext(), FirstChance);
+  return false;
+}
+
+// Gets back into the dispatcher from a synchronous fault, at the top of its loop with the static registers filled from
+// Frame, on Sp, the stack its blocks run on. The fault came from a block, so nothing else is on that stack.
+__attribute__((naked)) static void EnterDispatcherFillSRA(FEXCore::Core::CpuStateFrame* Frame, uint64_t Sp, uint64_t LoopTop) {
+  asm("mov sp, x1;"
+      "mov x28, x0;" // STATE
+      "mov x1, xzr;" // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
+      "br x2;");
+}
+
+[[noreturn]]
+static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
+  auto Thread = Frame->Thread;
+  // The guest's handlers run on an entry context saved at an earlier entry into the JIT, see RestoreGuestFPCR.
+  Context::SaveGuestFPCR(Thread, Context::ReadFPCR());
+  WOW64_CONTEXT* WowContext = GetWow64Context(Thread);
+  Context::StoreWowContextFromState(WowContext);
+
+  EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Frame->SynchronousFaultData);
+
+  // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+  if (RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData)) {
+    FEX::Windows::HardwareTSO::EnsureOn(Frame);
+    EnterDispatcherFillSRA(Frame, Frame->ReturningStackLocation, SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA);
+  }
+
+  ERROR_AND_DIE_FMT("This should always noreturn");
+}
+} // namespace Exception
 
 // Calls a 1-argument function `Func` setting the parent unwind frame information to the given SP and PC
 __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline1Args(void* Arg0, void* Func, uint64_t Sp, uint64_t Pc) {
@@ -771,14 +858,14 @@ public:
   WowSyscallHandler() = default;
 
   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
-    const uint64_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
-    uint64_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
-    uint64_t ReturnRAX = 0;
+    const uint32_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
+    uint32_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
+    uint32_t ReturnRAX = 0;
 
     // Native code may change FPCR before the thread enters the JIT again, see RestoreGuestFPCR.
     Context::SaveGuestFPCR(Frame->Thread, Context::ReadFPCR());
 
-    if (Frame->State.rip == (uint64_t)BridgeInstrs::UnixCall) {
+    if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::UnixCall))) {
       struct StackLayout {
         unixlib_handle_t Handle;
         UINT32 ID;
@@ -791,11 +878,11 @@ public:
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
       FEX::Windows::HardwareTSO::EnsureOff(Frame);
-      ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+      ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
-    } else if (Frame->State.rip == (uint64_t)BridgeInstrs::Syscall) {
-      const uint64_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
+    } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+      const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
 
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
       Frame->State.rip = ReturnRIP;
@@ -810,7 +897,7 @@ public:
       ProcessCrossProcessWork();
       Context::UnlockJITContext();
       FEX::Windows::HardwareTSO::EnsureOff(Frame);
-      ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+      ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     }
@@ -820,9 +907,13 @@ public:
     const auto TLS = GetTLS();
     // Stash the the context pointer on the stack, as Simulate can be called from this syscall handler which would overwrite it
     CONTEXT* EntryContext = TLS.EntryContext();
+    // The same for the dispatcher's entry sp, where SynchronousExceptionHandler enters it again. The Simulate of a user
+    // callback or APC stores its own and is left by a longjmp or an NtContinue, so nothing else puts this one back.
+    const uint64_t ReturningStackLocation = Frame->ReturningStackLocation;
     // Call the syscall handler with unwind information pointing to Simulate as its caller
     SEHFrameTrampoline1Args(reinterpret_cast<void*>(Frame), reinterpret_cast<void*>(&HandleSyscallImpl), EntryContext->Sp, EntryContext->Pc);
     TLS.EntryContext() = EntryContext;
+    Frame->ReturningStackLocation = ReturningStackLocation;
   }
 
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
@@ -894,6 +985,7 @@ void BTCpuProcessInit() {
     HostFeatures.SupportsHardwareTSO = FEX::Windows::HardwareTSO::Init();
     FEX::Windows::CPUFeatures::ProbeAPFLG(IsWine, HostFeatures, ProbeWineAPFLGCPSR);
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+    CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUIDFeatureRegisters());
   }
 
   CTX->SetSignalDelegator(SignalDelegator.get());
@@ -1053,6 +1145,17 @@ static void InitThreadLocked() {
   GDT.DPL = 3;
   GDT.P = 1;
 
+  // The data segments Windows gives user code, 0x2b and 0x53 (the 32-bit TEB's, whose base the context sets): present
+  // read/write data of DPL 3, which SS takes. An SS load of an entry left zero faults, as of the ones Windows has
+  // there, the 64-bit code segment at 0x33 among them.
+  for (const size_t Index : {5, 10}) {
+    auto& Data = NewSegments[Index];
+    Data.Type = 0x3;
+    Data.S = 1;
+    Data.DPL = 3;
+    Data.P = 1;
+  }
+
   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &NewSegments[0];
   // TODO: LDTs are currently unsupported, mirror them to GDT.
   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &NewSegments[0];
@@ -1065,12 +1168,13 @@ static void InitThreadLocked() {
   FEX::Windows::CallRetStack::InitializeThread(Thread);
   FEX::Windows::HardwareTSO::InitThread(Frame);
 
+  Frame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
+
   const auto TLS = GetTLS();
   TLS.ThreadState() = Thread;
 
-  Thread->FrontendPtr = new FrontendThreadData(TLS);
-
   auto ThreadTID = GetCurrentThreadId();
+  Thread->FrontendPtr = new FrontendThreadData(TLS);
   Threads.emplace(ThreadTID, Thread);
   if (StatAllocHandler) {
     Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
@@ -1207,6 +1311,8 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
     }
     auto ThreadState = TLS.ThreadState();
 
+    // The readers of the slot take a null one for a thread without FEX state, see BTCpuResetToConsistentStateImpl
+    TLS.ThreadState() = nullptr;
     if (!Self) {
       TLS.CpuArea() = nullptr;
     }
@@ -1329,15 +1435,18 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                           Thread->CurrentFrame->State.rip, FaultAddress);
 
-        // Adjust context to return to the dispatcher, reloading SRA from thread state
-        const auto& Config = SignalDelegator->GetConfig();
-        Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
-        Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+        // Adjust context to return to the dispatcher, forcing a single step
+        Context::ResumeAtLoopTop(Context, true);
       } else {
         LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
       }
       return true;
     }
+  }
+
+  if (Context->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {
+    LogMan::Msg::DFmt("FEX: Forced assert");
+    NtTerminateProcess(NtCurrentProcess(), 0x42);
   }
 
   if (!IsAddressInJit(Context->Pc)) {
@@ -1360,33 +1469,15 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   // The guest's handlers run on an entry context saved at an earlier entry into the JIT, see RestoreGuestFPCR.
   Context::SaveGuestFPCR(Thread, Context->Fpcr);
   WOW64_CONTEXT* WowContext = Context::ReconstructWowContext(Context);
-  LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
 
-  auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
-  BOOL FirstChance = TRUE;
-  EXCEPTION_RECORD GuestException =
-    FEX::Windows::HandleGuestException(ThreadCreationMutex, Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
+  LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
+  EXCEPTION_RECORD GuestException = *Exception;
   FEX::Windows::ApplyCodeValidationFault(*CTX, Thread, GuestException, Context->Pc, WowContext->Eip);
-  const bool Retry = FEX::Windows::ApplyFetchFault(GuestException, [Thread](uint64_t Address) {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    return InvalidationTracker->HandleFetchFault(Address, GetFrontendThreadData(Thread)->LastFetchRetry);
-  });
-  if (Retry) {
-    // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend. The instruction
-    // had its single step already: as from a context a handler continues with, TF comes back blocked for it.
-    CTX->SetFlagsFromCompactedEFLAGS(Thread, WowContext->EFlags);
-    Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
-    Context->X1 = 0; // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
+  if (Exception::RaiseException(Thread, &GuestException, WowContext, Thread->CurrentFrame->SynchronousFaultData)) {
+    // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend
+    Context::ResumeAtLoopTop(Context, false);
     return true;
   }
-
-  if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
-    WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
-  }
-  // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
-
-  Context::UnlockJITContext();
-  NtRaiseException(&GuestException, GetTLS().EntryContext(), FirstChance);
   return false;
 }
 
@@ -1488,8 +1579,15 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, 
     After,
     [&] { return InvalidationTracker->AllocTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Type, Prot); },
     [&](bool CodeLockHeld, bool Queued) {
-      // Reserved memory can't be read, whatever its protection, and MEM_RESET(_UNDO) ignores the passed permissions
-      if (!Status && (Type & MEM_COMMIT) && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
+      // MEM_RESET(_UNDO) ignores the passed permissions.
+      // MEM_RESERVE doesn't actually allow anything to use the memory.
+      const bool WasSuccess = Status == STATUS_SUCCESS;
+      const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
+      // (Type & MEM_COMMIT) = Need to track
+      // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
+      // (TYPE & MEM_RESERVE) = No need to track
+      const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
+      if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
         if (Queued) {
           InvalidationTracker->HandleCrossProcessProtectNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
         } else {

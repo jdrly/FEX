@@ -3,7 +3,7 @@
 # my Mac.
 #
 # build: the three CMake trees of Mach9's bin/build-fex.sh (.github/gw2/fex.zsh), in the engine's
-#   paths, on $RUNNER with Xcode $XCODE_VERSION, macOS 26.4 and llvm-mingw $LLVM_MINGW_VERSION,
+#   paths, on $RUNNER with Xcode $XCODE_VERSION, macOS 27.0 and llvm-mingw $LLVM_MINGW_VERSION,
 #   through ccache as Mach9 compiled. Each build makes libarm64ecfex.dll, libwow64fex.dll
 #   (stripped as Mach9's bundle strips them), libarm64ecfex.so and libwow64fex.so. In the trees,
 #   one after the other:
@@ -154,8 +154,8 @@ env:
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
   # athei/FEX's commit Mach9 0.4.0 was built from (the tag engine-0.4.0), where gw2-on-mac starts,
   # and what git describe says there with athei's tags
-  BASE_COMMIT: 597e7ccbedd2b88a19c575bbad2538da447e6c3d
-  BASE_VERSION: FEX-2610-226-g597e7cc
+  BASE_COMMIT: 7cfbcc683c86a9f239e076437afb44e89a1e3903
+  BASE_VERSION: FEX-2610-392-g7cfbcc6
   # The runner and Xcode my build uses, the build job's runs-on through the anchor. With the
   # engine's two below, the .so files get the strict gate; with any other, the structural one.
   RUNNER: &runner xcode-27
@@ -166,16 +166,16 @@ env:
   # pins/redist.env
   ENGINE_RUNNER: macos-26
   ENGINE_XCODE_VERSION: "26.6"
-  LLVM_MINGW_VERSION: "20261104"
-  LLVM_MINGW_SHA256: 66cbd5178c4a71b0d473e68ede172f8eb7d15d023e67f39201d0a69e21f6bf3c
-  MACH9_VERSION: v0.4.0
-  MACH9_SHA256: 3b81aac9b93d5652872673b400769ec525f3bc2f1f7e2ec82c9f851d0a0db05d
+  LLVM_MINGW_VERSION: "20261117"
+  LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+  MACH9_VERSION: v0.7.0
+  MACH9_SHA256: b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9
   # athei/mach9's v0.4.0, and its smoke/fex.c there, for the test stage
-  MACH9_COMMIT: cc71942acedec93aa48c98fcdba73ddf0f383399
-  FEX_SMOKE_SHA256: 42352991f5867f9c401d12a7352c7fd3579cd35815843379b88c0d2985ca59ac
+  MACH9_COMMIT: fc3481a1bebc3f68809d9accfad5c4f3da9bc5af
+  FEX_SMOKE_SHA256: 10d114b768fc6ab05595c0e37760675aebc03b7f8a1c299502854e9b3a552b36
   # jdrly/wine's ntdll.so with WINE_HEAT_APFLG=1 (jdrly/gw2-on-mac#463), for positive APFLG activation tests (#397)
-  WINE_APFLG_COMMIT: 22561746866d5bc7a09e8a7fb75d83c14a6eaeda
-  WINE_APFLG_SHA256: baacec6703fd56f1d04e2f029d3742903fb2bb71a324302c17252d55b2ae1229
+  WINE_APFLG_COMMIT: 936e59e5d20054f68506a3be5b87d720899e1ead
+  WINE_APFLG_SHA256: 77cde3602ed063d1784cb24d4578ec57838b52ef3eb164fd6a5f90c631232c04
   CORE_RUNNER: &core_runner ubuntu-24.04-arm
 
 defaults:
@@ -533,7 +533,7 @@ jobs:
             grep '^baseline: ' "$RUNNER_TEMP/baseline.md"
             echo "base: $BASE_COMMIT ($BASE_VERSION, athei/FEX, the tag engine-${MACH9_VERSION#v})"
             echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256)"
-            echo "toolchain: $RUNNER ($ImageOS $ImageVersion), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(/usr/bin/clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION ($("$MINGW_DIR/bin/clang" --version | sed -n 1p)), $(cmake --version | sed -n 1p), ninja $(ninja --version), macOS 26.4"
+            echo "toolchain: $RUNNER ($ImageOS $ImageVersion), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(/usr/bin/clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION ($("$MINGW_DIR/bin/clang" --version | sed -n 1p)), $(cmake --version | sed -n 1p), ninja $(ninja --version), macOS 27.0"
             for f in aarch64-windows/libarm64ecfex.dll aarch64-windows/libwow64fex.dll aarch64-unix/libarm64ecfex.so aarch64-unix/libwow64fex.so; do
               echo "$f: sha256 $(shasum -a 256 "$dist/$f" | cut -d' ' -f1)"
             done
@@ -657,15 +657,15 @@ jobs:
             ${{ runner.temp }}/engine-tests/*/*.reader.*
           retention-days: 7
 
-      # callret_sp moved one slot (swapped with _pad1, so FEX's own asserts hold): GW2Contract.h has
+      # callret_sp moved one slot (swapped with CoreFlags, so FEX's own asserts hold): GW2Contract.h has
       # to stop Module.cpp's compile and name the constant in jdrly/wine that has to follow. Last,
       # since it leaves CoreState.h newer than every object.
       - name: The contract fails a moved callret_sp
         if: ${{ !cancelled() && steps.head.outcome == 'success' }}
         run: |
           f=FEXCore/include/FEXCore/Core/CoreState.h
-          perl -0pi -e 's/(  uint64_t callret_sp \{\};\n)(  uint64_t _pad1 \{\};\n)/$2$1/' "$SRC/$f"
-          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::callret_sp and _pad1 aren't where they were in $f"; exit 1; }
+          perl -0pi -e 's/(  uint64_t callret_sp \{\};\n)(\n  \/\/ [^\n]+\n  CoreFlagsEnum CoreFlags [^\n]+\n)/$2$1/' "$SRC/$f"
+          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::callret_sp and CoreFlags aren't where they were in $f"; exit 1; }
           status=0
           ninja -C "$BUILD/arm64ec" Source/Windows/ARM64EC/CMakeFiles/arm64ecfex.dir/Module.cpp.obj >"$RUNNER_TEMP/contract.log" 2>&1 || status=$?
           git -C "$SRC" checkout -- "$f"

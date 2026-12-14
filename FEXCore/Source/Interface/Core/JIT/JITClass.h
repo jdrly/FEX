@@ -84,6 +84,10 @@ private:
   // APFLG: NZ of an 8/16-bit value with C=V=0 and x86 PF/AF (AF=0).
   void APFLGTestNarrow(IR::OpSize OpSize, ARMEmitter::Register Src);
 
+  bool HostSupportsSVE() const {
+    return HostSupportsSVE128 || HostSupportsSVE256;
+  }
+
   struct RestartOptions {
     enum class Control : uint64_t {
       Incoming = 0,
@@ -380,6 +384,18 @@ private:
   static ARMEmitter::SubRegSize ConvertSubRegSize248(const IR::IROp_Header* Op) {
     LOGMAN_THROW_A_FMT(Op->ElementSize != IR::OpSize::i8Bit, "Invalid size");
     return ConvertSubRegSize8(Op);
+  }
+
+  [[nodiscard]]
+  static ARMEmitter::SubRegSize ConvertSubRegSize48(const IR::IROp_Header* Op) {
+    LOGMAN_THROW_A_FMT(Op->ElementSize != IR::OpSize::i16Bit, "Invalid size");
+    return ConvertSubRegSize248(Op);
+  }
+
+  [[nodiscard]]
+  static ARMEmitter::SubRegSize ConvertSubRegSize24(const IR::IROp_Header* Op) {
+    LOGMAN_THROW_A_FMT(Op->ElementSize != IR::OpSize::i64Bit, "Invalid size");
+    return ConvertSubRegSize248(Op);
   }
 
   [[nodiscard]]

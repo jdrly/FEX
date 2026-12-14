@@ -410,14 +410,22 @@ namespace DiskCache {
       uint64_t HostFeaturesHash;
     } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash};
 
-    constexpr size_t ProcessDataSize = sizeof(HostFeatureHash.ProcessFeaturesHash) + sizeof(uint8_t);
+    uint8_t ProcessFeaturesHash {};
+    memcpy(&ProcessFeaturesHash, &HostFeatureHash.ProcessFeaturesHash, sizeof(ProcessFeaturesHash));
+    LogMan::Msg::IFmt("Disk Cache features:");
+    LogMan::Msg::IFmt("HostFeatures Hash: 0x{:016x}", HostFeatureHash.HostFeaturesHash);
+    LogMan::Msg::IFmt("ProcessFeaturesHash: 0x{:02x}", ProcessFeaturesHash);
+    LogMan::Msg::IFmt("FloatFeaturesHash: 0x{:02x}", HostFeatureHash.FloatFeaturesHash);
+
+    constexpr size_t ProcessDataSize = sizeof(HostFeatureHash.ProcessFeaturesHash) + sizeof(uint8_t) + sizeof(HostFeatureHash.FloatFeaturesHash);
     fextl::vector<uint8_t> BucketBytes(sizeof(MachineBucketData) + ProcessDataSize + SerializedConfig.size());
     memcpy(BucketBytes.data(), &MachineBucketData, sizeof(MachineBucketData));
 
-    // 64-bit mode, HostType and hardware TSO are in the ProcessBucket hash only instead of the MachineBucketHash
+    // 64-bit mode, HostType, hardware TSO, AFP, RPRES and BF16 are in the ProcessBucket hash only instead of the MachineBucketHash
     // These effect code-gen, but they aren't part of the MachineBucketHash, as it comes from Process state.
     memcpy(&BucketBytes[sizeof(MachineBucketData)], &HostFeatureHash.ProcessFeaturesHash, sizeof(HostFeatureHash.ProcessFeaturesHash));
     BucketBytes[sizeof(MachineBucketData) + sizeof(HostFeatureHash.ProcessFeaturesHash)] = CTX->IsHardwareTSOSupported();
+    BucketBytes[sizeof(MachineBucketData) + sizeof(HostFeatureHash.ProcessFeaturesHash) + sizeof(uint8_t)] = HostFeatureHash.FloatFeaturesHash;
     memcpy(BucketBytes.data() + sizeof(MachineBucketData) + ProcessDataSize, SerializedConfig.data(), SerializedConfig.size());
 
     uint64_t MachineBucketHash = XXH3_64bits(BucketBytes.data(), sizeof(MachineBucketData));
@@ -1021,11 +1029,22 @@ namespace DiskCache {
 
   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
-                        std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
+                        std::span<const FEXCore::CPU::Relocation> Relocations,
+                        const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo, bool HasConstantCodeCheck) {
     if (!IsWritingDiskCache() || Paused.load(std::memory_order_acquire)) {
       return false;
     }
     if (!DecodedBlockInfo) {
+      return false;
+    }
+    // The check reports a change on every run, also once the code is readable again, so each hit would run the block
+    // to the check, drop it there and compile from it. Without an entry, the next compile reads the code again.
+    if (HasConstantCodeCheck) {
+      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, a full SMC check couldn't read its code or found it changed", GuestRIP);
+      return false;
+    }
+    // Its checks are only needed while this process leaves the page writable, and a hit on such a page is never used
+    if (DecodedBlockInfo->InValidatedRange) {
       return false;
     }
     // check for any reloc targets outside of our jurisdiction
@@ -1215,7 +1234,15 @@ namespace DiskCache {
     //   }
     // }
     uint8_t* GuestCodeCopy = BlobData + GuestCodeOffset;
-    if (!CopyGuestCode(GuestCodeCopy, reinterpret_cast<uint64_t>(GuestCode.data()), GuestCode.size())) {
+    const auto GuestCodeAddress = reinterpret_cast<uint64_t>(GuestCode.data());
+    if (!CopyGuestCode(GuestCodeCopy, GuestCodeAddress, GuestCode.size())) {
+      return false;
+    }
+    // A hit runs the block for code with the hash taken below, so the copy has to hold the bytes it was compiled from.
+    // Another process can change code that this one can't write to at any moment, see CopyGuestCode, and nothing checks
+    // such code for changes during the compile, as Decoder::WritableCodeUnchanged does for writable code.
+    if (!Thread->FrontendDecoder->CodeMatchesDecoded(GuestCodeAddress, {GuestCodeCopy, GuestCode.size()})) {
+      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, its code changed after it was decoded", GuestRIP);
       return false;
     }
     {
@@ -1229,6 +1256,14 @@ namespace DiskCache {
     memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
 
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+    // The key takes the range's protection now, the code was generated for the ranges the decoder read: without a
+    // writable one it writes the MMX registers and the upper YMM halves back only at the end of the block, see
+    // SetWriteBackVectorCacheEachInst. A protect of another thread or process can make the range writable during the
+    // compile, and a hit under the writable key would then lose them on inline SMC.
+    if (RangeInfo.Writable && !DecodedBlockInfo->InWritableRange) {
+      LogMan::Msg::IFmt("DiskCache: not storing the block at {:#x}, its range became writable after it was decoded", GuestRIP);
+      return false;
+    }
     uint64_t LookupKey =
       MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
 

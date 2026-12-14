@@ -88,26 +88,56 @@ class CPUFeaturesFromRegistry final : public FEX::CPUFeatures {
 public:
   explicit CPUFeaturesFromRegistry(HKEY Key) {
     ISAR0.SetReg(ReadRegU64(Key, "CP 4030"));
+    ISAR1.SetReg(ReadRegU64(Key, "CP 4031"));
+    ISAR2.SetReg(ReadRegU64(Key, "CP 4032"));
+    ISAR3.SetReg(ReadRegU64(Key, "CP 4033"));
+
+    MMFR0.SetReg(ReadRegU64(Key, "CP 4038"));
+    MMFR1.SetReg(ReadRegU64(Key, "CP 4039"));
+    MMFR2.SetReg(ReadRegU64(Key, "CP 403A"));
+    MMFR3.SetReg(ReadRegU64(Key, "CP 403B"));
+
     PFR0.SetReg(ReadRegU64(Key, "CP 4020"));
     PFR1.SetReg(ReadRegU64(Key, "CP 4021"));
-    ISAR1.SetReg(ReadRegU64(Key, "CP 4031"));
-    MMFR0.SetReg(ReadRegU64(Key, "CP 4038"));
-    MMFR2.SetReg(ReadRegU64(Key, "CP 403A"));
+    PFR2.SetReg(ReadRegU64(Key, "CP 4022"));
+
     ZFR0.SetReg(ReadRegU64(Key, "CP 4024"));
-    MMFR1.SetReg(ReadRegU64(Key, "CP 4039"));
-    ISAR2.SetReg(ReadRegU64(Key, "CP 4032"));
+    SMFR0.SetReg(ReadRegU64(Key, "CP 4025"));
     DCZID.SetReg(Get_DCZID_EL0());
     FillFeatureFlags();
   }
 };
 
-FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
+FEX::CPUFeatures FetchCPUFeatures() {
   HKEY Key = OpenProcessorKey(0);
   if (!Key) {
     ERROR_AND_DIE_FMT("Couldn't detect CPU features");
   }
 
   CPUFeaturesFromRegistry Features(Key);
+  RegCloseKey(Key);
+  return Features;
+}
+
+FEXCore::CPUID::ARMFeatureRegisters FetchCPUIDFeatureRegisters() {
+  auto Registers = FetchCPUFeatures().GetCPUIDFeatureRegisters();
+
+  HKEY Key = OpenProcessorKey(0);
+  if (!Key) {
+    ERROR_AND_DIE_FMT("Couldn't detect CPU features");
+  }
+  Registers.CTR = ReadRegU64(Key, "CP 5801");
+  RegCloseKey(Key);
+  return Registers;
+}
+
+FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
+  FEX::CPUFeatures Features = FetchCPUFeatures();
+
+  HKEY Key = OpenProcessorKey(0);
+  if (!Key) {
+    ERROR_AND_DIE_FMT("Couldn't detect CPU features");
+  }
 
   if (HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
     // Native ARM64EC code requires FPCR.AH and FPCR.NEP to be clear, so with AFP every transition between the JIT and
@@ -128,29 +158,20 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
   }
 
   FEX::FetchHostFeatures(Features, HostFeatures, IsWine, CTR, MIDR);
+  if (!HostFeatures.SupportsAVX()) {
+    HostFeatures.SupportsAES256 = false;
+  }
 
   // Force-disable SVE until wine/windows gain support for SVE context save/restore
-  HostFeatures.SupportsSVE128 = false;
-  HostFeatures.SupportsSVE256 = false;
+  HostFeatures.ProcessFeatures.SupportsSVE128 = false;
+  HostFeatures.ProcessFeatures.SupportsSVE256 = false;
 
   HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine || FEX::Windows::UnixLib::SupportsTPIDRRO_CPU();
 
   HostFeatures.ProcessPID = ProcessPID;
 
-  // AVX is unsupported for WOW64. ARM64EC keeps it unless FEX_HOSTFEATURES has disableavx, which FetchHostFeatures
-  // applied above. Hidden there, it takes VAES with it: VAES is VEX-coded, and FEX doesn't decode VEX without AVX.
-  if (HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
-    if (!HostFeatures.SupportsAVX) {
-      HostFeatures.SupportsAES256 = false;
-    }
-  } else {
-    HostFeatures.SupportsAVX = false;
-  }
-
   HostFeatures.ProcessFeatures.HostType = HostType;
   HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
-  // arm64ec supports synchronous faults without a double-fault dance.
-  HostFeatures.ProcessFeatures.SupportsFaultFreeSynchronousFaults = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
 
   HostFeatures.SupportsAPFLG = false;
 
@@ -330,6 +351,8 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
   CpuInfo.ProcessorRevision = (FamilyIdentifier & 0xf0000) >> 4;                                // Extended Model
   CpuInfo.ProcessorRevision |= (FamilyIdentifier & 0xf0) << 4;                                  // Model
   CpuInfo.ProcessorRevision |= FamilyIdentifier & 0xf;                                          // Stepping
+  // 8-bits in CPUID 01.ebx for up to 256 cores.
+  CpuInfo.MaximumProcessors = (CPUIDResult01.ebx >> 16) & 0xFF;
 }
 
 bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
@@ -362,6 +385,7 @@ bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
 }
 
 void CPUFeatures::UpdateInformation(SYSTEM_CPU_INFORMATION* Info) {
+  Info->MaximumProcessors = CpuInfo.MaximumProcessors;
   Info->ProcessorArchitecture = CpuInfo.ProcessorArchitecture;
   Info->ProcessorLevel = CpuInfo.ProcessorLevel;
   Info->ProcessorRevision = CpuInfo.ProcessorRevision;

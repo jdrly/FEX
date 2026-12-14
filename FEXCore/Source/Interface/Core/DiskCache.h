@@ -202,7 +202,8 @@ namespace DiskCache {
                   std::optional<ExecutableFileSectionInfo> Region);
     bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
-               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
+               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo,
+               bool HasConstantCodeCheck);
     // Whether the guest's code at GuestRIP is still Hit.GuestCode, for a hit in writable memory once its pages are
     // trapped, as Decoder::WritableCodeUnchanged does for a compile
     bool GuestCodeUnchanged(uint64_t GuestRIP, const CodeHitData& Hit) const;
@@ -263,7 +264,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 73;
+  static constexpr uint16_t FormatVersion = 74;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

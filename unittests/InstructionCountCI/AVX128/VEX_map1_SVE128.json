@@ -8,9 +8,10 @@
       "AFP",
       "FLAGM",
       "FLAGM2",
-      "SVE256"
+      "SVE256",
+      "SVE2_1"
     ],
-    "BinaryCacheVersion": 73
+    "BinaryCacheVersion": 74
   },
   "Instructions": {
     "vmovntps [rax], xmm0": {

@@ -128,8 +128,11 @@ int main(void)
 
     /* FEX's answers */
     cpuid(1, 0, r);
+    int logical_processors = (r[1] >> 16) & 0xff;
+    int has_htt = !!(r[3] & (1u << 28));
     unsigned c = r[2];
     answer("cpuid.1.ecx.fma", !!(c & (1u << 12)), 1, expect);
+    answer("cpuid.1.ecx.aes", !!(c & (1u << 25)), getenv("GW2_EXPECT_AES") != NULL, 1);
     answer("cpuid.1.ecx.xsave", !!(c & (1u << 26)), 1, expect);
     answer("cpuid.1.ecx.osxsave", !!(c & (1u << 27)), 1, expect);
     answer("cpuid.1.ecx.avx", !!(c & (1u << 28)), 1, expect);
@@ -166,6 +169,7 @@ int main(void)
         printf("gw2 test avx: NtQuerySystemInformation(SystemCpuInformation) failed, status %#lx\n", (unsigned long)status);
         failures++;
     }
+    answer("SystemCpuInformation.MaximumProcessors", info.MaximumProcessors, hidden && has_htt, logical_processors);
     answer("SystemCpuInformation.avx", !!(info.ProcessorFeatureBits & CPU_FEATURE_AVX), 1, expect);
     answer("SystemCpuInformation.avx2", !!(info.ProcessorFeatureBits & CPU_FEATURE_AVX2), 1, expect);
 

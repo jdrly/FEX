@@ -31,6 +31,12 @@ changed has to be the baseline's, from the same run and toolchain.
   and five x87 listings whose numbers athei's `ddf3ea74f` changed without updating them, 40 lines
   (jdrly/FEX run 44191738763, jdrly/gw2-on-mac#260).
 
+  2026-12-14, Mach9 v0.7.0's `7cfbcc683c8`: on my rebased head `497e3520b`, all five assembly
+  passes (7,731 each) and all 124 instruction counts passed. Run 49201787043 reported only
+  regenerated listings for `FlagM/x87-HalfLife.json`, `FlagM/x87.json` and `x87.json`.
+  I use those three paths as the reference. The artifact records paths only, so I can't tell
+  which assembly lines changed. I keep the engine's counts and check them all.
+
 ## Alternatives I rejected
 
 - **Staying on `macos-26` for the byte gate.** No runner came. My decision that day was to compile

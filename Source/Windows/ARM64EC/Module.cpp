@@ -800,11 +800,6 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
   ARM64_NT_CONTEXT ECContext {};
 
   ECContext.ContextFlags = CONTEXT_ARM64_FULL;
-  if (CPUFeatures->IsFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
-    // This is a FEX extension and requires corresponding wine-side patches to be of use, however it is harmless to set
-    // even if those patches are not used.
-    ECContext.ContextFlags |= CONTEXT_ARM64_FEX_YMMSTATE;
-  }
 
   auto& State = Thread->CurrentFrame->State;
 
@@ -953,27 +948,13 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
 static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
   // Coming in to this function, the guest state is synchronized and the host thread is in a safe location.
   auto Thread = Frame->Thread;
-  auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
 
   uint64_t FPCR, FPSR;
   __asm volatile("mrs %[fpcr], fpcr" : [fpcr] "=r"(FPCR));
   __asm volatile("mrs %[fpsr], fpsr" : [fpsr] "=r"(FPSR));
 
   auto Context = StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR));
-  EXCEPTION_RECORD Record = {};
-
-  switch (Fault.Signal) {
-  case FEXCore::Core::FAULT_SIGILL: Record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
-  case FEXCore::Core::FAULT_SIGTRAP:
-    switch (Fault.TrapNo) {
-    case FEXCore::X86State::X86_TRAPNO_DB: Record.ExceptionCode = EXCEPTION_SINGLE_STEP; break;
-    case FEXCore::X86State::X86_TRAPNO_BP: Record.ExceptionCode = EXCEPTION_BREAKPOINT; break;
-    default: LogMan::Msg::EFmt("Unknown SIGTRAP trap: {}", Fault.TrapNo); break;
-    }
-    break;
-  case FEXCore::Core::FAULT_SIGSEGV: Record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION; break;
-  default: ERROR_AND_DIE_FMT("Unknown fault signal"); break;
-  }
+  EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Thread->CurrentFrame->SynchronousFaultData);
 
   RaiseException(Thread, Record, Context);
   ERROR_AND_DIE_FMT("This should always noreturn");
@@ -1123,6 +1104,7 @@ NTSTATUS ProcessInit() {
     }
 
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+    CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUIDFeatureRegisters());
   }
 
   CTX->SetSignalDelegator(SignalDelegator.get());
@@ -1669,6 +1651,11 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     return true;
   }
 
+  if (NativeContext->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {
+    LogMan::Msg::DFmt("FEX: Forced assert");
+    NtTerminateProcess(NtCurrentProcess(), 0x42);
+  }
+
   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
     LogMan::Msg::DFmt("Passing through exception");
     return false;
@@ -1831,8 +1818,15 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL 
     After,
     [&] { return InvalidationTracker->AllocTakesCodeAway(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Type, Prot); },
     [&](bool CodeLockHeld, bool Queued) {
-      // Reserved memory can't be read, whatever its protection, and MEM_RESET(_UNDO) ignores the passed permissions
-      if (!Status && (Type & MEM_COMMIT) && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
+      // MEM_RESET(_UNDO) ignores the passed permissions.
+      // MEM_RESERVE doesn't actually allow anything to use the memory.
+      const bool WasSuccess = Status == STATUS_SUCCESS;
+      const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
+      // (Type & MEM_COMMIT) = Need to track
+      // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
+      // (TYPE & MEM_RESERVE) = No need to track
+      const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
+      if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
         if (Queued) {
           InvalidationTracker->HandleCrossProcessProtectNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
         } else {
@@ -2083,7 +2077,7 @@ NTSTATUS ThreadInit() {
 
   // Default segment setup.
   auto Frame = Thread->CurrentFrame;
-  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32];
+  auto NewSegments = new FEXCore::Core::CPUState::gdt_segment[32]();
 
   // Setup initial code-segment GDT
   auto& GDT = NewSegments[FEXCore::Core::CPUState::DEFAULT_USER_CS];
@@ -2096,6 +2090,17 @@ NTSTATUS ThreadInit() {
   GDT.S = 1;
   GDT.DPL = 3;
   GDT.P = 1;
+
+  // The data segments Windows gives user code, 0x2b (whose base the context sets to the TEB's for GS) and 0x53 (the
+  // 32-bit TEB's): present read/write data of DPL 3, which SS takes. An SS load of an entry left zero faults, as of the
+  // ones Windows has there, the 32-bit code segment at 0x23 among them.
+  for (const size_t Index : {5, 10}) {
+    auto& Data = NewSegments[Index];
+    Data.Type = 0x3;
+    Data.S = 1;
+    Data.DPL = 3;
+    Data.P = 1;
+  }
 
   Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &NewSegments[0];
   // TODO: LDTs are currently unsupported, mirror them to GDT.
@@ -2231,6 +2236,8 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     }
   }
   auto ThreadState = CPUArea.ThreadState();
+  // The readers of the slot take a null one for a thread without FEX state, see ResetToConsistentState
+  CPUArea.ThreadState() = nullptr;
 
   // The doorbell is part of the frame freed below. The hardware TSO hooks in Module.S read through this pointer on
   // the syscalls that follow (NtTerminateThread), so they must not see a stale one. Another thread is suspended here

@@ -348,7 +348,14 @@ check entryfault both 120 entryfault.exe "$entryfault"
 avx='gw2 test avx: passed'
 noavx=FEX_HOSTFEATURES=disableavx
 check avx-seen both 60 avx.exe "$avx" GW2_AVX_EXPECT=seen
-check avx-hidden mine 60 avx.exe "$avx" GW2_AVX_EXPECT=hidden $noavx
+check_avx_hidden() {
+  local label=$1 wine=${GW2_APFLG_WINE:-$wine} prefix=$work/mine-noavx
+  local -x WINE_HEAT_NO_AVX=1
+  shift
+  check "$label" mine 60 avx.exe "$avx" GW2_AVX_EXPECT=hidden "$@"
+}
+check_avx_hidden avx-hidden $noavx
+check_avx_hidden avx-hidden-apflg GW2_EXPECT_AES=1 FEX_HOSTFEATURES=disableavx,enableapflg,enablecrypto
 check smoke-noavx mine 40 fex.exe "$smoke" $noavx
 check smoke-noavx-smcchecks-full mine 160 fex.exe "$smoke" $noavx FEX_SMCCHECKS=full
 check smoke-noavx-lookups-off mine 40 fex.exe "$smoke" $noavx $lookupsoff
@@ -693,8 +700,8 @@ if [[ $which == mine ]]; then crash_check crash-dev $dev; fi
 if [[ $which == mine ]]; then crash_check crash-engine-like $enginelike; fi
 check entryfault-smcchecks-full-dev mine 160 entryfault.exe "$entryfault" $dev FEX_SMCCHECKS=full
 check entryfault-engine-like mine 120 entryfault.exe "$entryfault" $enginelike
-check avx-hidden-dev mine 60 avx.exe "$avx" GW2_AVX_EXPECT=hidden $noavx $dev
-check avx-hidden-engine-like mine 60 avx.exe "$avx" GW2_AVX_EXPECT=hidden $noavx $enginelike
+check_avx_hidden avx-hidden-dev $noavx $dev
+check_avx_hidden avx-hidden-engine-like $noavx $enginelike
 check retlookup-dev mine 60 retlookup.exe "$retlookup" $dev
 check retlookup-engine-like mine 60 retlookup.exe "$retlookup" $enginelike
 check ripaddr-dev mine 60 ripaddr.exe "$ripaddr" $dev

@@ -32,6 +32,10 @@ private:
 public:
   CPUIDEmu(const FEXCore::Context::ContextImpl* ctx);
 
+  void SetCPUIDHostFeatures(const FEXCore::CPUID::ARMFeatureRegisters& FeatureRegs) {
+    ARMRegisters = FeatureRegs;
+  }
+
   // X86 cacheline size effectively has to be hardcoded to 64
   // if we report anything differently then applications are likely to break
   constexpr static uint64_t CACHELINE_SIZE = 64;
@@ -597,6 +601,7 @@ private:
 
   using GetCPUIDPtr = uint32_t (*)();
   GetCPUIDPtr GetCPUID;
+  CPUID::ARMFeatureRegisters ARMRegisters {};
 
   // Index into PerCPUData for the current CPU. The host can report a CPU number beyond the
   // cores known at startup, for example under Wine when processes in one session disagree on
