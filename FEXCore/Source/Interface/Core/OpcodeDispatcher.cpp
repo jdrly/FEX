@@ -4711,7 +4711,7 @@ void OpDispatchBuilder::CMPXCHGOp(OpcodeArgs) {
     HandledLock = Op->Flags & FEXCore::X86Tables::DecodeFlags::FLAG_LOCK;
 
     auto Src3 = LoadGPRRegister(X86State::REG_RAX);
-    Ref Src3Lower = TightCAS ? Src3 : _Bfe(OpSize::i64Bit, OpSizeAsBits(Size), 0, Src3);
+    Ref Src3Lower = TightCAS && Size < GPRSize ? Src3 : _Bfe(OpSize::i64Bit, OpSizeAsBits(Size), 0, Src3);
 
     // If this is a memory location then we want the pointer to it
     Ref Src1 = MakeSegmentAddress(Op, Op->Dest);

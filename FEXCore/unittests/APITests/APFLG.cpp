@@ -458,25 +458,21 @@ TEST_CASE("ARM64EC - a single-site inlined leaf falls through in both directions
 TEST_CASE("APFLG - LSE lock cmpxchg instruction counts") {
   for (bool APFLG : {false, true}) {
     const auto Features = MakeBaseFeatures(APFLG);
-    auto Check = [&](std::initializer_list<uint8_t> CAS, int Saved, int Expected = 0) {
-      std::vector<uint8_t> Code {0x48, 0x0F, 0xCE};
-      Code.insert(Code.end(), CAS);
-      Code.insert(Code.end(), {0x48, 0x0F, 0xCF, 0xC3});
-      auto Count = [&](const char* TightCAS) {
-        const auto Lines = CompileGuestBytes(Features, Code.data(), Code.size(), false, false, nullptr, TightCAS).Disasm;
-        auto IsReverse = [](const auto& Line) { return Line.starts_with("rev "); };
-        auto Begin = std::find_if(Lines.begin(), Lines.end(), IsReverse);
-        REQUIRE(Begin != Lines.end());
-        auto End = std::find_if(++Begin, Lines.end(), IsReverse);
-        REQUIRE(End != Lines.end());
-        REQUIRE(std::count_if(Begin, End, [](const auto& Line) { return Line.starts_with("casal"); }) == 1);
-        return End - Begin;
-      };
-      const auto Off = Count(nullptr);
-      const auto On = Count("1");
+    auto Count = [&](std::vector<uint8_t> Code, const char* TightCAS) {
+      Code.push_back(0xC3);
+      const auto Block = CompileGuestBytes(Features, Code.data(), Code.size(), false, true, nullptr, TightCAS);
+      if (Code.size() > 1) {
+        REQUIRE(ContainsMnemonic(Block.Disasm, "casal"));
+      }
+      return Block.SubblockWords;
+    };
+    const auto ReturnOnly = Count({}, nullptr);
+    auto Check = [&](const std::vector<uint8_t>& CAS, size_t Saved, size_t Expected = 0) {
+      const auto Off = Count(CAS, nullptr);
+      const auto On = Count(CAS, "1");
       CHECK(Off == On + Saved);
       if (Expected) {
-        CHECK(On == Expected);
+        CHECK(On == ReturnOnly + Expected);
       }
     };
     Check({0xF0, 0x0F, 0xB0, 0x19}, 3);
