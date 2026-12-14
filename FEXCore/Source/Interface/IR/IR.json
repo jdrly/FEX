@@ -175,7 +175,7 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, u32:$GuestEntryOffset{0}": {
+      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, i32:$GuestEntryOffset{0}, i1:$SuspendCheck{false}": {
         "SwitchGen": false,
         "RAOverride": "0",
         "JITDispatchOverride": "NoOp"
@@ -198,8 +198,8 @@
         "JITDispatchOverride": "NoOp"
       },
 
-      "GuestOpcode u32:$GuestEntryOffset": {
-        "Desc": ["Marks the beginning of a guest opcode"],
+      "GuestOpcode i32:$GuestEntryOffset": {
+        "Desc": ["Marks the beginning of a guest opcode, at an offset from the unit's entry that is negative in a callee FEX_INLINECALLS compiled into the unit below it"],
         "HasSideEffects": true
       },
 
@@ -356,7 +356,8 @@
       }
     },
     "Branch": {
-      "Jump SSA:$TargetBlock": {
+      "Jump SSA:$TargetBlock, i1:$InlinedCall{false}": {
+        "Desc": ["InlinedCall: the jump of a call FEX_INLINECALLS compiled into the unit, which polls no suspend doorbell where it goes back in the code"],
         "HasSideEffects": true,
         "RAOverride": "0"
       },

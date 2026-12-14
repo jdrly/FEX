@@ -236,6 +236,10 @@ DEF_OP(ExitFunction) {
       // Note: sub+cbnz used over cmp+br to preserve flags.
       sub(TMP1, TMP1, RipReg.X());
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+      if (CTX->Config.InlineCalls()) {
+        // GW2 on Mac (jdrly/gw2-on-mac#408): the popped entry goes back, as after the out-of-line lookup (JIT.cpp)
+        sub(ARMEmitter::Size::i64Bit, REG_CALLRET_SP.R(), REG_CALLRET_SP.R(), 0x10);
+      }
     }
     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
     str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
@@ -265,6 +269,7 @@ DEF_OP(Jump) {
   const auto Op = IROp->C<IR::IROp_Jump>();
 
   PendingTargetLabel = JumpTarget(Op->TargetBlock);
+  PendingTargetInlinedCall = Op->InlinedCall;
 }
 
 DEF_OP(CondJump) {
@@ -302,6 +307,7 @@ DEF_OP(CondJump) {
   }
 
   PendingTargetLabel = JumpTarget(Op->FalseBlock);
+  PendingTargetInlinedCall = false;
 }
 
 DEF_OP(Syscall) {
