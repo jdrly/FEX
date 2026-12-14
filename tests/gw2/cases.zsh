@@ -349,6 +349,7 @@ avx='gw2 test avx: passed'
 noavx=FEX_HOSTFEATURES=disableavx
 check avx-seen both 60 avx.exe "$avx" GW2_AVX_EXPECT=seen
 check avx-hidden mine 60 avx.exe "$avx" GW2_AVX_EXPECT=hidden $noavx
+check avx-hidden-apflg mine 60 avx.exe "$avx" GW2_AVX_EXPECT=hidden GW2_EXPECT_AES=1 FEX_HOSTFEATURES=disableavx,enableapflg,enablecrypto
 check smoke-noavx mine 40 fex.exe "$smoke" $noavx
 check smoke-noavx-smcchecks-full mine 160 fex.exe "$smoke" $noavx FEX_SMCCHECKS=full
 check smoke-noavx-lookups-off mine 40 fex.exe "$smoke" $noavx $lookupsoff
