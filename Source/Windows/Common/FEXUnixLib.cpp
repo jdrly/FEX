@@ -289,4 +289,12 @@ void UnregisterSuspendThread(FEXUnixLib_SuspendThreadState* State, bool IsSelf) 
   Call(FEXUnixLibFunctions::RegisterSuspendThread, &Args);
 }
 
+bool CheckAPFLGHost(FEXUnixLib_CheckAPFLGHostArgs& Args) {
+  if (!Available()) {
+    return false;
+  }
+
+  return Call(FEXUnixLibFunctions::CheckAPFLGHost, &Args) == STATUS_SUCCESS;
+}
+
 } // namespace FEX::Windows::UnixLib
