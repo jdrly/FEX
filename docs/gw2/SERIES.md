@@ -10,7 +10,8 @@ I rebuilt the 32 commits of my 0.4.0 series through `adf45136d` (#48). Both the 
 its replay on 0.4.0 reproduced tree `247855ff6cb4`. I kept the old line reachable as a merge
 parent. For the next replay I start at `7cfbcc683c8` and skip the old line in the machine blocks.
 
-- I kept only the GW2 workflow and changed its eight engine pins. The shared ccache stays as in #48.
+- I kept only the GW2 workflow and changed its eight engine pins. The contract test moves
+  `callret_sp` past `CoreFlags` now that the pad is gone. The shared ccache stays as in #48.
 - I kept the parser and SVE2.1 controls alongside my block probes. The engine includes
   `upstream-shufps`, so I dropped that empty topic and kept my separate copy propagation pass.
 - Windows now tests `SupportsAVX()` after the overrides. Hiding AVX also hides VAES and leaves
@@ -393,6 +394,7 @@ a1b9c24ac59ca3d777952622ce3ddeb02bc7876d singlestep-fix
 fa442d8a12f83fca7a27db65f9b541b9f9613306 suspend-no-poll
 fdcd0449bfa685f5af1dd0f43f1d7a7144c4cb2d apple-apflg
 232b383c3b1fc51fe417af9ba8740fcdf607b868 processor-count
+22d5d865193d1ba58ae1c9448512ed8099479cce inline-calls
 ```
 
 ```series-rules

@@ -657,15 +657,15 @@ jobs:
             ${{ runner.temp }}/engine-tests/*/*.reader.*
           retention-days: 7
 
-      # callret_sp moved one slot (swapped with _pad1, so FEX's own asserts hold): GW2Contract.h has
+      # callret_sp moved one slot (swapped with CoreFlags, so FEX's own asserts hold): GW2Contract.h has
       # to stop Module.cpp's compile and name the constant in jdrly/wine that has to follow. Last,
       # since it leaves CoreState.h newer than every object.
       - name: The contract fails a moved callret_sp
         if: ${{ !cancelled() && steps.head.outcome == 'success' }}
         run: |
           f=FEXCore/include/FEXCore/Core/CoreState.h
-          perl -0pi -e 's/(  uint64_t callret_sp \{\};\n)(  uint64_t _pad1 \{\};\n)/$2$1/' "$SRC/$f"
-          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::callret_sp and _pad1 aren't where they were in $f"; exit 1; }
+          perl -0pi -e 's/(  uint64_t callret_sp \{\};\n)(\n  \/\/ [^\n]+\n  CoreFlagsEnum CoreFlags [^\n]+\n)/$2$1/' "$SRC/$f"
+          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::callret_sp and CoreFlags aren't where they were in $f"; exit 1; }
           status=0
           ninja -C "$BUILD/arm64ec" Source/Windows/ARM64EC/CMakeFiles/arm64ecfex.dir/Module.cpp.obj >"$RUNNER_TEMP/contract.log" 2>&1 || status=$?
           git -C "$SRC" checkout -- "$f"
