@@ -20,8 +20,8 @@
  *                   back-edge, 1,000 suspends. Exercises internal non-safe-point blocks and
  *                   FEX_MEMCPYTAIL; verifies buffer integrity and counter invariants.
  *   cpuid-loop      call-free tight loop running "cpuid" with conditional "je" back-edge, 1,000
- *                   suspends. Exercises returning C++ host helpers (SIGUSR1 arriving inside
- *                   CPUIDFunction must not strand the suspend request on return to JIT).
+ *                   suspends. Checks the leaf result and counter at the dispatcher return
+ *                   and the counter in RAX at the loop boundary.
  *   live-getctx     200 GetThreadContext calls on a running cond-loop thread without SuspendThread.
  *   setctx-redirect suspends a running loop, redirects Rip via SetThreadContext to a trampoline
  *                   that returns 0x5E7C7E57ULL, resumes, and checks the return value.
@@ -64,7 +64,7 @@ extern const unsigned char sf_cond_loop[], sf_cond_end[];
 extern const unsigned char sf_jmp_loop[], sf_jmp_end[];
 extern const unsigned char sf_lock_loop[], sf_lock_end[];
 extern const unsigned char sf_rep_loop[], sf_rep_end[];
-extern const unsigned char sf_cpuid_loop[], sf_cpuid_end[];
+extern const unsigned char sf_cpuid_loop[], sf_cpuid_return[], sf_cpuid_end[];
 extern const unsigned char sf_redirect_target[];
 
 __asm__(".section .rdata,\"dr\"\n"
@@ -153,7 +153,7 @@ __asm__(".section .rdata,\"dr\"\n"
         "  popq %rsi\n"
         "  ret\n"
 
-        /* Call-free tight loop executing cpuid (returning C++ host helper) with conditional je. */
+        /* Call-free tight loop executing cpuid with conditional je. */
         ".p2align 4\n"
         ".globl sf_cpuid_run\n"
         "sf_cpuid_run:\n"
@@ -167,6 +167,8 @@ __asm__(".section .rdata,\"dr\"\n"
         "  xorl %eax, %eax\n"
         "  xorl %ecx, %ecx\n"
         "  cpuid\n"
+        ".globl sf_cpuid_return\n"
+        "sf_cpuid_return:\n"
         "  incq %r9\n"
         "  movq %r9, (%r10)\n"
         "  movq %r9, %rax\n"
@@ -304,6 +306,9 @@ static int run_suspend_loop(const char *name, enum loop_kind kind, const unsigne
     const ULONG64 lo_addr = (ULONG64)(uintptr_t)lo;
     const ULONG64 hi_addr = (ULONG64)(uintptr_t)hi;
     int bad_rip = 0, bad_rax = 0, bad_regs = 0, bad_xmm = 0, bad_rep = 0;
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (kind == LOOP_CPUID)
+        __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
 
     for (int i = 0; i < SUSPENDS; i++)
     {
@@ -318,7 +323,16 @@ static int run_suspend_loop(const char *name, enum loop_kind kind, const unsigne
         const long long c = counter;
         if (seen.Rip < lo_addr || seen.Rip > hi_addr)
             bad_rip++;
-        if ((long long)seen.Rax != c)
+        if (kind == LOOP_CPUID && seen.R9 != (ULONG64)c)
+            bad_regs++;
+        if (kind == LOOP_CPUID && seen.Rip == (ULONG64)(uintptr_t)sf_cpuid_return)
+        {
+            if (seen.Rax != eax)
+                bad_rax++;
+            if (seen.Rbx != ebx || seen.Rcx != ecx || seen.Rdx != edx)
+                bad_regs++;
+        }
+        else if ((long long)seen.Rax != c)
             bad_rax++;
         if (check_rcx_rdx &&
             (seen.Rcx != (ULONG64)(uintptr_t)&counter || seen.Rdx != (ULONG64)(uintptr_t)&stop))
