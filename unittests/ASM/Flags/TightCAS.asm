@@ -51,6 +51,7 @@
 
 xor r15, r15
 mov rcx, 0x100008080
+lea rsp, [rcx + 0x100]
 mov rbx, 0xfedcba9876543210
 mov rdx, 0xdeadbeefcabbee00
 mov rsi, 0xcafefeedcabbee00
