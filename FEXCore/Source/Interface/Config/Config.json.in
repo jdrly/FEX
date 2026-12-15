@@ -911,8 +911,17 @@
         "AffectsCodeGen": "true",
         "Desc": [
           "With InlineCalls: a file of the call sites that may inline, one a line, each the hex offset from the main executable's",
-          "image base of the byte after the call. Only those inline. A file that can't be read or lists nothing turns inlining off.",
+          "image base of the byte after the call. I use the full InlineCalls budget at these sites. A file that can't be read or lists nothing turns inlining off.",
           "Unset, every direct call whose callee qualifies inlines."
+        ]
+      },
+      "InlineCalls_Small": {
+        "Type": "uint32",
+        "Default": "0",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "With InlineCalls and a valid InlineCallSites list, also inline unlisted direct calls to closed, loop-free leaves",
+          "of at most this many guest instructions, including ret. InlineCalls still caps the size. 0 is off."
         ]
       },
       "MemCpyTail": {

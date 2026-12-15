@@ -23,7 +23,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -66,20 +68,27 @@ std::vector<std::string> DisassembleBlock(FEXCore::Context::Context* CTX, FEXCor
 struct CompiledSnippet {
   std::vector<std::string> Disasm;
   size_t CodeWords {};
-  size_t InlineSites {};
+  std::vector<uint64_t> InlineSites;
   size_t SubblockWords {};
   std::vector<uint64_t> SafePointOffsets;
   std::vector<std::pair<uint64_t, bool>> BlockSuspendChecks;
 };
 
 CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t* Code, size_t Size, bool EnableDevSwitches,
-                                  bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr, const char* TightCAS = nullptr) {
+                                  bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr, const char* TightCAS = nullptr,
+                                  const char* Small = nullptr, const char* Sites = nullptr) {
   FEXCore::Config::Initialize();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "500");
 
+  if (Small) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS_SMALL, Small);
+  }
+  if (Sites) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLSITES, Sites);
+  }
   if (TightCAS) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_TIGHT_CAS, TightCAS);
   }
@@ -115,6 +124,9 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
   if (EnableDevSwitches) {
     const uint64_t Base = reinterpret_cast<uint64_t>(Code);
     CTX->SetABIFlagsRange(Base, Base + Size);
+    if (Sites) {
+      CTX->LoadInlineCallSites(Base, Size);
+    }
   }
 
   auto* Thread = CTX->CreateThread(nullptr);
@@ -149,7 +161,9 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
     }
   }
   if (const auto* Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo()) {
-    Result.InlineSites = Decoded->InlinedCallSites.size();
+    for (const auto& Site : Decoded->InlinedCallSites) {
+      Result.InlineSites.push_back(Site.first - GuestRIP);
+    }
     for (const auto& Block : Decoded->Blocks) {
       Result.BlockSuspendChecks.emplace_back(Block.Entry - GuestRIP, Block.SuspendCheck);
     }
@@ -434,8 +448,8 @@ TEST_CASE("ARM64EC - a single-site inlined leaf falls through in both directions
 
     const auto Off = Compile(Single, "0");
     const auto On = Compile(Single, "1");
-    REQUIRE(Off.InlineSites == 1);
-    REQUIRE(On.InlineSites == 1);
+    REQUIRE(Off.InlineSites.size() == 1);
+    REQUIRE(On.InlineSites.size() == 1);
     const auto Default = Compile(Single, nullptr);
     CHECK(Default.SafePointOffsets == Off.SafePointOffsets);
     CHECK(Branches(Default) == Branches(Off));
@@ -447,12 +461,73 @@ TEST_CASE("ARM64EC - a single-site inlined leaf falls through in both directions
 
     const auto SharedOff = Compile(Shared, "0");
     const auto SharedOn = Compile(Shared, "1");
-    REQUIRE(SharedOff.InlineSites == 2);
-    REQUIRE(SharedOn.InlineSites == 2);
+    REQUIRE(SharedOff.InlineSites.size() == 2);
+    REQUIRE(SharedOn.InlineSites.size() == 2);
     CHECK(SharedOn.SafePointOffsets == SharedOff.SafePointOffsets);
     CHECK(Branches(SharedOn) == Branches(SharedOff));
     CHECK(SharedOn.SubblockWords == SharedOff.SubblockWords);
   }
+}
+
+TEST_CASE("ARM64EC - only tiny acyclic leaves inline outside the site list") {
+  const auto Features = MakeBaseFeatures(true, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
+  auto Compile = [&](const auto& Code, const char* Small, const char* Fallthrough = "1") {
+    char Path[] = "/tmp/fex-inline-sites-XXXXXX";
+    const int FD = mkstemp(Path);
+    REQUIRE(FD >= 0);
+    REQUIRE(write(FD, "a", 1) == 1);
+    REQUIRE(close(FD) == 0);
+    auto Result = CompileGuestBytes(Features, Code, sizeof(Code), true, true, Fallthrough, nullptr, Small, Path);
+    REQUIRE(unlink(Path) == 0);
+    return Result;
+  };
+
+  alignas(16) static constexpr uint8_t Single[16] = {0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+  const auto Default = Compile(Single, nullptr);
+  const auto Off = Compile(Single, "0");
+  CHECK(Default.InlineSites.empty());
+  CHECK(Off.InlineSites.empty());
+  CHECK(Default.SubblockWords == Off.SubblockWords);
+  CHECK(Compile(Single, "1").InlineSites.empty());
+  const auto On = Compile(Single, "2");
+  CHECK(On.InlineSites == std::vector<uint64_t> {5});
+  CHECK(On.SubblockWords + 2 == Compile(Single, "2", "0").SubblockWords);
+  REQUIRE(On.SafePointOffsets.size() >= 3);
+  CHECK(On.SafePointOffsets[On.SafePointOffsets.size() - 2] == 6);
+  CHECK(On.SafePointOffsets.back() == 5);
+
+  alignas(16) static constexpr uint8_t Shared[] = {0xE8, 6, 0, 0, 0, 0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+  CHECK(Compile(Shared, "1").InlineSites == std::vector<uint64_t> {10});
+  CHECK(Compile(Shared, "2").InlineSites.size() == 2);
+
+  alignas(32) static constexpr uint8_t MissingContinuation[] = {
+    0x90, 0x90, 0x90, 0x90, 0x90, 0xE8, 7, 0, 0, 0, 0xE8, 2, 0, 0, 0, 0, 0, 0xC3,
+  };
+  CHECK(Compile(MissingContinuation, "2").InlineSites == std::vector<uint64_t> {10});
+
+  alignas(16) static constexpr uint8_t CallerLoop[16] = {0xE8, 3, 0, 0, 0, 0x75, 0xF9, 0xC3, 0x8B, 0x01, 0xC3};
+  CHECK(Compile(CallerLoop, "2").InlineSites == std::vector<uint64_t> {5});
+  alignas(16) static constexpr uint8_t OutsideImage[] = {0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+  CHECK(Compile(OutsideImage, "2").InlineSites.empty());
+
+  auto Inlines = [&](std::initializer_list<uint8_t> Body) {
+    alignas(16) uint8_t Code[32] = {0xE8, 1, 0, 0, 0, 0xC3};
+    std::copy(Body.begin(), Body.end(), Code + 6);
+    return !Compile(Code, "8").InlineSites.empty();
+  };
+  CHECK(Inlines({0x74, 2, 0xEB, 1, 0x90, 0xC3}));
+  CHECK(Inlines({0xEB, 1, 0xC3, 0xEB, 0xFD}));
+  CHECK_FALSE(Inlines({0x75, 0xFE, 0xC3}));
+  CHECK_FALSE(Inlines({0xEB, 1, 0xC3, 0x75, 0xFB, 0xC3}));
+  CHECK_FALSE(Inlines({0xE8, 1, 0, 0, 0, 0xC3, 0xC3}));
+  CHECK_FALSE(Inlines({0xE8, 0, 0, 0, 0, 0x58, 0xC3}));
+  CHECK_FALSE(Inlines({0xFF, 0xD0, 0xC3}));
+  CHECK_FALSE(Inlines({0xFF, 0xE0}));
+  CHECK_FALSE(Inlines({0xCC}));
+  CHECK_FALSE(Inlines({0xCD, 0x29}));
+  CHECK_FALSE(Inlines({0x0F, 0x05, 0xC3}));
+  CHECK_FALSE(Inlines({0x0F, 0x34, 0xC3}));
+  CHECK_FALSE(Inlines({0x9D, 0xC3}));
 }
 
 TEST_CASE("APFLG - LSE lock cmpxchg instruction counts") {

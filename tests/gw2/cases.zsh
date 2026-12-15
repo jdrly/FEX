@@ -591,6 +591,11 @@ if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
   check inlinecall-list mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineon FEX_INLINECALLSITES=$sitelist $inlinelog
   inline_sites inlinecall-list loop-above loop-below loop-pure catch-above seh-catch pure ro ret8 write-rsp write-ptr
   inline_said inlinecall-list '*FEX: InlineCalls 8 at 10 call sites from *'
+  check inlinecall-small mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $fallthrough \
+    FEX_INLINECALLSITES=$sitelist FEX_INLINECALLS_SMALL=2 FEX_SUSPENDWITHOUTPOLL=1 $inlinelog
+  inline_said inlinecall-small '*FEX: InlineCalls 8 at 10 call sites from *'
+  inline_sites inlinecall-small $inlineallsites
+  inline_elided inlinecall-small "$inlineelidesites"
 fi
 check inlinecall-unreadable mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $inlineon \
   'FEX_INLINECALLSITES=Z:\nonexistent\inlinecall-sites.txt' FEX_SILENTLOG=0 WINEDEBUG=

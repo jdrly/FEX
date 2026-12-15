@@ -6,6 +6,15 @@
 
 ## After Mach9 v0.7.0
 
+For jdrly/gw2-on-mac#528 I extend `inline-calls` (ADR 0019) with `FEX_INLINECALLS_SMALL`,
+off at 0. With a valid `FEX_INLINECALLSITES` list I can also inline unlisted direct calls
+to closed leaves that return on every path. I count the whole callee including each `ret`
+against both budgets. I reject calls, traps, writable code and cycles within the leaf.
+I use the suspend walk to distinguish a cycle from a jump back to a shared return.
+If a listed call shares the target it keeps the full `FEX_INLINECALLS` budget. I keep
+the existing proofs for return elision and fall-through and raise the format and all
+124 listings to 77.
+
 For jdrly/gw2-on-mac#522 I leave `FEX_TIGHT_CAS` off by default. With it on I use the
 low operand bits directly for memory `cmpxchg`. For byte and word compares I shift both
 operands for NZCV. Parity uses the low byte and auxiliary carry uses the low nibble.
