@@ -1416,8 +1416,11 @@ bool Decoder::InstCanContinue() const {
 }
 
 bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
-  if (Target == ReturnRIP || Target == EntryPoint || InlineRejected.contains(Target) || Target >= SectionMaxAddress ||
-      !CTX->InlineCallSite(ReturnRIP)) {
+  if (Target == ReturnRIP || Target == EntryPoint || InlineRejected.contains(Target) || Target >= SectionMaxAddress) {
+    return false;
+  }
+  const bool Small = !CTX->InlineCallSite(ReturnRIP);
+  if (Small && (!Target || !CTX->Config.InlineCallsSmall() || !CTX->HasInlineCallSites() || SmallInlineRejected.contains(Target))) {
     return false;
   }
 #ifdef ARCHITECTURE_arm64ec
@@ -1425,6 +1428,9 @@ bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
     return false;
   }
 #endif
+  if (Small) {
+    SmallInlineCandidates.insert(Target);
+  }
   // Whether the callee qualifies is checked once the unit is decoded (CheckInlinedCallees)
   BlockInfo.InlinedCalls[Target].push_back(ReturnRIP);
   BlockInfo.InlinedCallSites.emplace(ReturnRIP, Target);
@@ -1436,6 +1442,12 @@ bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
 
 void Decoder::RejectInline(uint64_t Origin) {
   if (Origin && InlineRejected.insert(Origin).second) {
+    InlineRetry = true;
+  }
+}
+
+void Decoder::RejectSmallInline(uint64_t Origin) {
+  if (SmallInlineCandidates.contains(Origin) && SmallInlineRejected.insert(Origin).second) {
     InlineRetry = true;
   }
 }
@@ -1491,6 +1503,17 @@ void Decoder::CheckInlinedCallees() {
       RejectInline(Origin);
       continue;
     }
+    if (SmallInlineCandidates.contains(Origin)) {
+      for (size_t i = 0; i < Block.NumInstructions; ++i) {
+        const auto* Info = Block.DecodedInstructions[i].TableInfo;
+        const auto Handler = Info->OpcodeDispatcher.OpDispatch;
+        if ((Info->Flags & X86Tables::InstFlags::FLAGS_CALL) || Handler == &IR::OpDispatchBuilder::INTOp ||
+            Handler == &IR::OpDispatchBuilder::UnimplementedOp || Handler == &IR::OpDispatchBuilder::PermissionRestrictedOp) {
+          RejectSmallInline(Origin);
+          break;
+        }
+      }
+    }
     const auto& Last = Block.DecodedInstructions[Block.NumInstructions - 1];
     const auto Flags = Last.TableInfo ? Last.TableInfo->Flags : 0;
     if (!(Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END))) {
@@ -1501,8 +1524,14 @@ void Decoder::CheckInlinedCallees() {
       if (auto Site = BlockInfo.InlinedCallSites.find(End); Site != BlockInfo.InlinedCallSites.end() && Last.OP == 0xE8) {
         // The callee's entry is its own block, and the ret has a return site to go back to
         const auto Callee = FindBlock(Site->second);
-        if (Origin || !Callee || BlockOriginOf(Callee->Entry) != Site->second || !FindBlock(End)) {
+        if (Origin || !Callee || BlockOriginOf(Callee->Entry) != Site->second) {
           RejectInline(Site->second);
+        } else if (!FindBlock(End)) {
+          if (CTX->InlineCallSite(End)) {
+            RejectInline(Site->second);
+          } else {
+            RejectSmallInline(Site->second);
+          }
         }
       }
       // The return site, of an inlined call or of an ordinary one
@@ -1547,17 +1576,24 @@ void Decoder::CheckInlinedCallees() {
   for (const auto& [Callee, Count] : Instructions) {
     if (Count > CTX->Config.InlineCalls()) {
       RejectInline(Callee);
+    } else if (Count > CTX->Config.InlineCallsSmall()) {
+      RejectSmallInline(Callee);
     }
   }
 
   for (const auto& Inst : FetchedInsts) {
-    if (!Inst.Writable || Inst.Address >= EntryPoint) {
+    if (!Inst.Writable || (Inst.Address >= EntryPoint && SmallInlineCandidates.empty())) {
       continue;
     }
     auto It = std::upper_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Inst.Address,
                                [](uint64_t Address, const auto& a) { return Address < a.Entry; });
     if (It != BlockInfo.Blocks.begin()) {
-      RejectInline(BlockOriginOf(std::prev(It)->Entry));
+      const auto Origin = BlockOriginOf(std::prev(It)->Entry);
+      if (Inst.Address < EntryPoint) {
+        RejectInline(Origin);
+      } else {
+        RejectSmallInline(Origin);
+      }
     }
   }
 }
@@ -1672,6 +1708,9 @@ void Decoder::FindLoopsNeedingSuspendCheck() {
       }
       const size_t Succ = Succs[Node][Next++];
       if (State[Succ] == 1) {
+        if (Blocks[Node].InlineOrigin && Blocks[Node].InlineOrigin == Blocks[Succ].InlineOrigin) {
+          RejectSmallInline(Blocks[Node].InlineOrigin);
+        }
         BackEdges.push_back({Node, Succ});
       } else if (!State[Succ]) {
         State[Succ] = 1;
@@ -2186,27 +2225,31 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   }
 
   const bool HasInlinedCalls = InlineEnabled && !BlockInfo.InlinedCalls.empty();
-  if (HasInlinedCalls) {
-    CheckInlinedCallees();
+  if (HasInlinedCalls || HasMultiblockLoopOp) {
+    if (HasInlinedCalls) {
+      CheckInlinedCallees();
+      for (auto& Block : BlockInfo.Blocks) {
+        Block.InlineOrigin = BlockOriginOf(Block.Entry);
+      }
+    }
+    if (!InlineRetry) {
+      FindLoopsNeedingSuspendCheck();
+    }
     if (InlineRetry) {
       // Decode again without the callees that don't qualify. Each round rejects at least one more, and after a few the
       // unit inlines nothing.
       constexpr uint32_t MaxInlineRetries = 8;
       auto Rejected = std::move(InlineRejected);
+      auto SmallRejected = std::move(SmallInlineRejected);
       const auto Retries = InlineRetries + 1;
       SetupDecodeInstructionsAtEntry(Thread, EntryPoint, MaxInst);
       InlineRejected = std::move(Rejected);
+      SmallInlineRejected = std::move(SmallRejected);
       InlineRetries = Retries;
       InlineEnabled = Retries < MaxInlineRetries;
       DecodeLoop(_InstStream, GuestSizePause);
       return;
     }
-    for (auto& Block : BlockInfo.Blocks) {
-      Block.InlineOrigin = BlockOriginOf(Block.Entry);
-    }
-  }
-  if (HasInlinedCalls || HasMultiblockLoopOp) {
-    FindLoopsNeedingSuspendCheck();
   }
 
   BlockInfo.TotalInstructionCount = TotalInstructions;
@@ -2282,6 +2325,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   InvalidBlocks.clear();
   CurrentOrigin = 0;
   InlineRejected.clear();
+  SmallInlineCandidates.clear();
+  SmallInlineRejected.clear();
   InlineRetry = false;
   InlineRetries = 0;
   HasMultiblockLoopOp = false;

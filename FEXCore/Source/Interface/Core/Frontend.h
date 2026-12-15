@@ -150,6 +150,7 @@ private:
   // FEX_INLINECALLS (jdrly/gw2-on-mac#408)
   bool TryInlineCall(uint64_t Target, uint64_t ReturnRIP);
   void RejectInline(uint64_t Origin);
+  void RejectSmallInline(uint64_t Origin);
   void CheckInlinedCallees();
   void FindLoopsNeedingSuspendCheck();
   uint64_t BlockOriginOf(uint64_t BlockEntry) const {
@@ -166,6 +167,8 @@ private:
   fextl::set<uint64_t> InvalidBlocks;
   // Callees found not to qualify. They stay rejected while the decoder retries the same entry
   fextl::set<uint64_t> InlineRejected;
+  fextl::set<uint64_t> SmallInlineCandidates;
+  fextl::set<uint64_t> SmallInlineRejected;
   uint64_t InlineRejectedFor {~0ULL};
   bool InlineRetry {};
   uint32_t InlineRetries {};

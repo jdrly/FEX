@@ -276,6 +276,10 @@ public:
     return Config.InlineCallSites().empty() || InlineCallSiteSet.contains(ReturnRIP);
   }
 
+  bool HasInlineCallSites() const {
+    return !InlineCallSiteSet.empty();
+  }
+
   void MarkMonoDetected() override {
     MonoDetected = true;
   }
@@ -420,6 +424,7 @@ public:
     FEX_CONFIG_OPT(SkipReturnSiteSuspendCheck, SKIPRETURNSITESUSPENDCHECK);
     FEX_CONFIG_OPT(ABIFlags, ABIFLAGS);
     FEX_CONFIG_OPT(InlineCalls, INLINECALLS);
+    FEX_CONFIG_OPT(InlineCallsSmall, INLINECALLS_SMALL);
     FEX_CONFIG_OPT(InlineCallSites, INLINECALLSITES);
     FEX_CONFIG_OPT(MemCpyTail, MEMCPYTAIL);
     FEX_CONFIG_OPT(TightCAS, TIGHT_CAS);
