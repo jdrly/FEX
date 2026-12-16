@@ -6,6 +6,23 @@
 
 ## After Mach9 v0.7.0
 
+For jdrly/gw2-on-mac#533 I harden `FEX_INLINECALLS_SMALL`, broaden `FEX_INLINECALLS_FALLTHROUGH`
+and `FEX_INLINERETELIDE`, and finish `FEX_TIGHT_CAS`'s atomic siblings. `FEX_INLINECALLS_SMALL`
+now runs a bounded pre-scan before queueing an unlisted target and keeps a per-thread 4,096-entry
+negative cache cleared on code invalidation, isolates small retries from `MaxInlineRetries` and
+listed `FEX_INLINECALLSITES`, skips multi-site shared targets so small leaves never hit
+`ReloadRIP()`, allows `int3` (`0xCC`), `int 0x29` (`__fastfail`) and cold non-entry-block calls,
+and works without `FEX_INLINECALLSITES`. `FEX_INLINECALLS_FALLTHROUGH` now relocates all blocks
+of any single-site inlined callee before its continuation independently of `FEX_INLINERETELIDE`,
+inverting `InlinedRet` so predicted return matches fall through and cold mismatches branch
+out-of-line. `SetInlineInfo` adds reg-reg `XCHGOp`, `PExtrOp<i64Bit>`, `PINSROp<i64Bit>`, `HSUBP`,
+`VFADDP`, `ADDSUBP`, `VURAVG`, `PHADD`/`PHSUB`/`PHADDS`/`PHSUBS`/`PMULHRSW`, `MPSADBWOp`,
+`PCLMULQDQOp` and BMI1/BMI2 ops (checking `Src[0]` is not `RSP` on `XCHGOp` and `MULX`). I keep
+`NeedsLoopPoll = true` unconditional in `FindLoopsNeedingSuspendCheck()` so `GetThreadContext`
+flag liveness at suspend safe points holds under `FEX_SUSPENDWITHOUTPOLL=1` (ADR 0019, ADR 0026).
+Under `FEX_TIGHT_CAS=1`, `XADDOp` passes `AllowUpperGarbage = true` and 64-bit `cmpxchg16b` omits
+its two redundant `csel` instructions. I raise the format and all 124 listings to 78.
+
 For jdrly/gw2-on-mac#528 I extend `inline-calls` (ADR 0019) with `FEX_INLINECALLS_SMALL`,
 off at 0. With a valid `FEX_INLINECALLSITES` list I can also inline unlisted direct calls
 to closed leaves that return on every path. I count the whole callee including each `ret`

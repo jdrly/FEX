@@ -254,7 +254,7 @@ DEF_OP(ExitFunction) {
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
       sub(TMP1, TMP1, RipReg.X());
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
-      if (CTX->Config.InlineCalls()) {
+      if (CTX->AnyInliningEnabled()) {
         // GW2 on Mac (jdrly/gw2-on-mac#408): the popped entry goes back, as after the out-of-line lookup (JIT.cpp)
         sub(ARMEmitter::Size::i64Bit, REG_CALLRET_SP.R(), REG_CALLRET_SP.R(), 0x10);
       }

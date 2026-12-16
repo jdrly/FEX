@@ -23,8 +23,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -69,6 +71,10 @@ struct CompiledSnippet {
   std::vector<std::string> Disasm;
   size_t CodeWords {};
   std::vector<uint64_t> InlineSites;
+  std::vector<uint64_t> RetElidedCallees;
+  std::vector<uint64_t> FallthroughCallees;
+  uint32_t InlineRetries {};
+  uint32_t SmallInlineRetries {};
   size_t SubblockWords {};
   std::vector<uint64_t> SafePointOffsets;
   std::vector<std::pair<uint64_t, bool>> BlockSuspendChecks;
@@ -76,7 +82,8 @@ struct CompiledSnippet {
 
 CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t* Code, size_t Size, bool EnableDevSwitches,
                                   bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr, const char* TightCAS = nullptr,
-                                  const char* Small = nullptr, const char* Sites = nullptr) {
+                                  const char* Small = nullptr, const char* Sites = nullptr, const char* InlineCallsOverride = nullptr,
+                                  const char* InlineRetElideOverride = nullptr) {
   FEXCore::Config::Initialize();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
@@ -105,9 +112,16 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
     FEXCore::Config::Set(FEXCore::Config::CONFIG_BITTESTFOLD, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_COPYPROP, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_INDIRECTCALLCACHE, "1");
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS, "64");
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINERETELIDE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS, InlineCallsOverride ? InlineCallsOverride : "64");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINERETELIDE, InlineRetElideOverride ? InlineRetElideOverride : "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_SUSPENDWITHOUTPOLL, EnableSuspendWithoutPoll ? "1" : "0");
+  } else {
+    if (InlineCallsOverride) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS, InlineCallsOverride);
+    }
+    if (InlineRetElideOverride) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINERETELIDE, InlineRetElideOverride);
+    }
   }
 
   DummySyscallHandler Syscall;
@@ -160,9 +174,20 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
       Result.SafePointOffsets.push_back(CTX->RestoreRIPFromHostPC(Thread, PC) - GuestRIP);
     }
   }
+  Result.InlineRetries = Thread->FrontendDecoder->GetInlineRetries();
+  Result.SmallInlineRetries = Thread->FrontendDecoder->GetSmallInlineRetries();
   if (const auto* Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo()) {
     for (const auto& Site : Decoded->InlinedCallSites) {
       Result.InlineSites.push_back(Site.first - GuestRIP);
+    }
+    for (const auto& [Callee, CallSites] : Decoded->InlinedCalls) {
+      (void)CallSites;
+      if (Thread->OpDispatcher->IsInlineRetElided(Callee)) {
+        Result.RetElidedCallees.push_back(Callee - GuestRIP);
+      }
+      if (Thread->OpDispatcher->IsInlineFallthrough(Callee)) {
+        Result.FallthroughCallees.push_back(Callee - GuestRIP);
+      }
     }
     for (const auto& Block : Decoded->Blocks) {
       Result.BlockSuspendChecks.emplace_back(Block.Entry - GuestRIP, Block.SuspendCheck);
@@ -471,15 +496,22 @@ TEST_CASE("ARM64EC - a single-site inlined leaf falls through in both directions
 
 TEST_CASE("ARM64EC - only tiny acyclic leaves inline outside the site list") {
   const auto Features = MakeBaseFeatures(true, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
-  auto Compile = [&](const auto& Code, const char* Small, const char* Fallthrough = "1") {
+  auto CompileWithSites = [&](const auto& Code, const char* Small, const char* SiteText, const char* Fallthrough = "1",
+                              const char* InlineCalls = "64") {
     char Path[] = "/tmp/fex-inline-sites-XXXXXX";
     const int FD = mkstemp(Path);
     REQUIRE(FD >= 0);
-    REQUIRE(write(FD, "a", 1) == 1);
+    if (SiteText && *SiteText) {
+      const size_t Len = std::strlen(SiteText);
+      REQUIRE(write(FD, SiteText, Len) == static_cast<ssize_t>(Len));
+    }
     REQUIRE(close(FD) == 0);
-    auto Result = CompileGuestBytes(Features, Code, sizeof(Code), true, true, Fallthrough, nullptr, Small, Path);
+    auto Result = CompileGuestBytes(Features, Code, sizeof(Code), true, true, Fallthrough, nullptr, Small, Path, InlineCalls);
     REQUIRE(unlink(Path) == 0);
     return Result;
+  };
+  auto Compile = [&](const auto& Code, const char* Small, const char* Fallthrough = "1") {
+    return CompileWithSites(Code, Small, "a", Fallthrough);
   };
 
   alignas(16) static constexpr uint8_t Single[16] = {0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
@@ -488,71 +520,305 @@ TEST_CASE("ARM64EC - only tiny acyclic leaves inline outside the site list") {
   CHECK(Default.InlineSites.empty());
   CHECK(Off.InlineSites.empty());
   CHECK(Default.SubblockWords == Off.SubblockWords);
-  CHECK(Compile(Single, "1").InlineSites.empty());
+  const auto TooSmall = Compile(Single, "1");
+  CHECK(TooSmall.InlineSites.empty());
+  CHECK(TooSmall.InlineRetries == 0);
+  CHECK(TooSmall.SmallInlineRetries == 0);
+
   const auto On = Compile(Single, "2");
   CHECK(On.InlineSites == std::vector<uint64_t> {5});
+  CHECK(On.InlineRetries == 0);
+  CHECK(On.SmallInlineRetries == 0);
   CHECK(On.SubblockWords + 2 == Compile(Single, "2", "0").SubblockWords);
   REQUIRE(On.SafePointOffsets.size() >= 3);
   CHECK(On.SafePointOffsets[On.SafePointOffsets.size() - 2] == 6);
   CHECK(On.SafePointOffsets.back() == 5);
 
+  // Small is decoupled from HasInlineCallSites() and from FEX_INLINECALLS: works standalone without a site list.
+  const auto Standalone = CompileGuestBytes(Features, Single, sizeof(Single), true, true, "1", nullptr, "2", nullptr, "0");
+  CHECK(Standalone.InlineSites == std::vector<uint64_t> {5});
+  CHECK(Standalone.InlineRetries == 0);
+  CHECK(Standalone.SmallInlineRetries == 0);
+
+  alignas(16) static constexpr uint8_t OutsideImage[] = {0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+  CHECK(Compile(OutsideImage, "0").InlineSites.empty());
+  CHECK(Compile(OutsideImage, "2").InlineSites == std::vector<uint64_t> {5});
+
+  // Multi-site target shared between an unlisted Small site (offset 5) and a listed site (offset 10):
+  // Small skips the shared target so the listed site keeps single-site RetElide + Fallthrough and zero InlineRetries.
   alignas(16) static constexpr uint8_t Shared[] = {0xE8, 6, 0, 0, 0, 0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
   CHECK(Compile(Shared, "1").InlineSites == std::vector<uint64_t> {10});
-  CHECK(Compile(Shared, "2").InlineSites.size() == 2);
+  const auto SharedSmall = Compile(Shared, "2");
+  CHECK(SharedSmall.InlineSites == std::vector<uint64_t> {10});
+  CHECK(SharedSmall.RetElidedCallees == std::vector<uint64_t> {11});
+  CHECK(SharedSmall.InlineRetries == 0);
+
+  // Two unlisted Small calls to the same tiny leaf: at most one site inlines (never Sites.size() > 1 / ReloadRIP).
+  const auto TwoUnlisted = CompileGuestBytes(Features, Shared, sizeof(Shared), true, true, "1", nullptr, "2", nullptr, "0");
+  CHECK(TwoUnlisted.InlineSites == std::vector<uint64_t> {5});
+  CHECK(TwoUnlisted.InlineRetries == 0);
+  CHECK(TwoUnlisted.SmallInlineRetries == 0);
 
   alignas(32) static constexpr uint8_t MissingContinuation[] = {
     0x90, 0x90, 0x90, 0x90, 0x90, 0xE8, 7, 0, 0, 0, 0xE8, 2, 0, 0, 0, 0, 0, 0xC3,
   };
-  CHECK(Compile(MissingContinuation, "2").InlineSites == std::vector<uint64_t> {10});
+  const auto MissingContRes = Compile(MissingContinuation, "2");
+  CHECK(MissingContRes.InlineSites == std::vector<uint64_t> {10});
+  CHECK(MissingContRes.InlineRetries == 0);
+  CHECK(MissingContRes.SmallInlineRetries == 0);
 
   alignas(16) static constexpr uint8_t CallerLoop[16] = {0xE8, 3, 0, 0, 0, 0x75, 0xF9, 0xC3, 0x8B, 0x01, 0xC3};
   CHECK(Compile(CallerLoop, "2").InlineSites == std::vector<uint64_t> {5});
-  alignas(16) static constexpr uint8_t OutsideImage[] = {0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
-  CHECK(Compile(OutsideImage, "2").InlineSites.empty());
+
+  // Pre-scan rejects large unlisted callees before queueing with zero caller retries, and 12 rejected unlisted calls
+  // never exhaust MaxInlineRetries or disable a listed hot site in the same unit.
+  alignas(16) uint8_t ManyLarge[512] {};
+  size_t Pos = 0;
+  constexpr size_t NumLarge = 12;
+  const size_t ListedCallOff = NumLarge * 5;
+  const size_t ListedRetOff = ListedCallOff + 5;
+  const size_t TinyLeafOff = ListedRetOff + 1;
+  const size_t FirstLargeOff = TinyLeafOff + 3;
+  constexpr size_t LargeStride = 20; // 19 nops + ret = 20 instructions > Small=8
+  for (size_t i = 0; i < NumLarge; ++i) {
+    const size_t CallEnd = (i + 1) * 5;
+    const size_t TargetOff = FirstLargeOff + i * LargeStride;
+    const int32_t Disp = static_cast<int32_t>(TargetOff - CallEnd);
+    ManyLarge[Pos++] = 0xE8;
+    std::memcpy(&ManyLarge[Pos], &Disp, sizeof(Disp));
+    Pos += 4;
+  }
+  {
+    const int32_t Disp = static_cast<int32_t>(TinyLeafOff - ListedRetOff);
+    ManyLarge[Pos++] = 0xE8;
+    std::memcpy(&ManyLarge[Pos], &Disp, sizeof(Disp));
+    Pos += 4;
+  }
+  ManyLarge[Pos++] = 0xC3;
+  // Tiny listed leaf: mov eax, [rcx]; ret
+  ManyLarge[Pos++] = 0x8B;
+  ManyLarge[Pos++] = 0x01;
+  ManyLarge[Pos++] = 0xC3;
+  for (size_t i = 0; i < NumLarge; ++i) {
+    for (size_t j = 0; j + 1 < LargeStride; ++j) {
+      ManyLarge[Pos++] = 0x90;
+    }
+    ManyLarge[Pos++] = 0xC3;
+  }
+  char ListedHex[16];
+  std::snprintf(ListedHex, sizeof(ListedHex), "%zx", ListedRetOff);
+  const auto ManyRes = CompileWithSites(ManyLarge, "8", ListedHex);
+  CHECK(ManyRes.InlineSites == std::vector<uint64_t> {ListedRetOff});
+  CHECK(ManyRes.InlineRetries == 0);
+  CHECK(ManyRes.SmallInlineRetries == 0);
 
   auto Inlines = [&](std::initializer_list<uint8_t> Body) {
     alignas(16) uint8_t Code[32] = {0xE8, 1, 0, 0, 0, 0xC3};
     std::copy(Body.begin(), Body.end(), Code + 6);
-    return !Compile(Code, "8").InlineSites.empty();
+    const auto Res = Compile(Code, "8");
+    CHECK(Res.InlineRetries == 0);
+    CHECK(Res.SmallInlineRetries == 0);
+    return !Res.InlineSites.empty();
   };
   CHECK(Inlines({0x74, 2, 0xEB, 1, 0x90, 0xC3}));
   CHECK(Inlines({0xEB, 1, 0xC3, 0xEB, 0xFD}));
   CHECK_FALSE(Inlines({0x75, 0xFE, 0xC3}));
   CHECK_FALSE(Inlines({0xEB, 1, 0xC3, 0x75, 0xFB, 0xC3}));
+  // Entry-block calls remain rejected, while cold non-entry-block calls inline without recursively inlining the nested call.
   CHECK_FALSE(Inlines({0xE8, 1, 0, 0, 0, 0xC3, 0xC3}));
   CHECK_FALSE(Inlines({0xE8, 0, 0, 0, 0, 0x58, 0xC3}));
   CHECK_FALSE(Inlines({0xFF, 0xD0, 0xC3}));
+  CHECK(Inlines({0x85, 0xC9, 0x74, 0x03, 0x8B, 0x01, 0xC3, 0xE8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xC3}));
+  CHECK(Inlines({0x85, 0xC9, 0x74, 0x03, 0x8B, 0x01, 0xC3, 0xFF, 0xD0, 0xC3}));
+  {
+    alignas(16) uint8_t ColdCallCode[32] = {0xE8, 1, 0, 0, 0, 0xC3};
+    static constexpr uint8_t Body[] = {0x85, 0xC9, 0x74, 0x03, 0x8B, 0x01, 0xC3, 0xE8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xC3};
+    std::copy(std::begin(Body), std::end(Body), ColdCallCode + 6);
+    const auto Res = Compile(ColdCallCode, "8");
+    CHECK(Res.InlineSites == std::vector<uint64_t> {5});
+    CHECK(Res.InlineRetries == 0);
+    CHECK(Res.SmallInlineRetries == 0);
+  }
   CHECK_FALSE(Inlines({0xFF, 0xE0}));
-  CHECK_FALSE(Inlines({0xCC}));
-  CHECK_FALSE(Inlines({0xCD, 0x29}));
+  // int3 (0xCC) and __fastfail (int 0x29) are allowed, matching InlineCalls and InlineRetElide.
+  CHECK(Inlines({0xCC}));
+  CHECK(Inlines({0xCD, 0x29}));
+  CHECK(Inlines({0x85, 0xC9, 0x74, 0x03, 0x8B, 0x01, 0xC3, 0xCD, 0x29}));
+  CHECK_FALSE(Inlines({0xCD, 0x80, 0xC3}));
   CHECK_FALSE(Inlines({0x0F, 0x05, 0xC3}));
   CHECK_FALSE(Inlines({0x0F, 0x34, 0xC3}));
   CHECK_FALSE(Inlines({0x9D, 0xC3}));
+
+  // Negative cache is invalidated when code is invalidated so a patched callee becomes inlineable.
+  {
+    alignas(16) uint8_t Patchable[32] = {
+      0xE8, 1, 0, 0, 0, 0xC3, // call +1 (offset 6); ret
+      0x90, 0x90, 0x90, 0xC3, // 4 insts > Small=2 -> rejected and negatively cached
+    };
+    FEXCore::Config::Initialize();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "500");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS_SMALL, "2");
+    DummySyscallHandler Syscall;
+    DummySignalDelegator Signal;
+    auto CTX = FEXCore::Context::Context::CreateNewContext(Features);
+    auto* Impl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
+    CTX->SetSyscallHandler(&Syscall);
+    CTX->SetSignalDelegator(&Signal);
+    REQUIRE(CTX->InitCore());
+    auto* Thread = CTX->CreateThread(nullptr);
+    REQUIRE(Thread != nullptr);
+    FEXCore::Core::CPUState::gdt_segment Gdt[32] {};
+    auto* Frame = Thread->CurrentFrame;
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Gdt[0];
+    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Gdt[0];
+    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+    auto* GDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
+    FEXCore::Core::CPUState::SetGDTBase(GDT, 0);
+    FEXCore::Core::CPUState::SetGDTLimit(GDT, 0xF'FFFFU);
+    GDT->L = 1;
+    const uint64_t GuestRIP = reinterpret_cast<uint64_t>(Patchable);
+    REQUIRE(Impl->CompileBlock(Frame, GuestRIP, 0) != 0);
+    CHECK(Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedCallSites.empty());
+    CHECK(Thread->FrontendDecoder->GetSmallInlineRetries() == 0);
+
+    // Patch callee at offset 6 to 2 instructions (mov eax, [rcx]; ret) and invalidate.
+    Patchable[6] = 0x8B;
+    Patchable[7] = 0x01;
+    Patchable[8] = 0xC3;
+    {
+      std::scoped_lock Lock(CTX->GetCodeInvalidationMutex());
+      CTX->InvalidateCodeBuffersCodeRange(GuestRIP, sizeof(Patchable));
+      CTX->InvalidateThreadCachedCodeRange(Thread, GuestRIP, sizeof(Patchable));
+    }
+    REQUIRE(Impl->CompileBlock(Frame, GuestRIP, 0) != 0);
+    CHECK(Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedCallSites.size() == 1);
+    CHECK(Thread->FrontendDecoder->GetSmallInlineRetries() == 0);
+
+    CTX->DestroyThread(Thread);
+    CTX.reset();
+    FEXCore::Config::Shutdown();
+  }
 }
 
-TEST_CASE("APFLG - LSE lock cmpxchg instruction counts") {
+TEST_CASE("ARM64EC - multi-block and memory-writing fallthrough and RetElide whitelist") {
+  auto Features = MakeBaseFeatures(true, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
+  Features.SupportsAVXInst = true;
+  Features.SupportsPMULL_128Bit = true;
+
+  auto Branches = [](const CompiledSnippet& Code) {
+    return std::count_if(Code.Disasm.begin(), Code.Disasm.begin() + Code.SubblockWords,
+                         [](const auto& Line) { return Line.starts_with("b "); });
+  };
+
+  // 1) Multi-block read-only leaf: all blocks relocate in order before Continuation.
+  //    call leaf; ret; leaf: test rcx, rcx; jz zero; mov eax, [rcx]; ret; zero: xor eax, eax; ret
+  alignas(16) static constexpr uint8_t MultiBlockRO[] = {
+    0xE8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x48, 0x85, 0xC9, 0x74, 0x03, 0x8B, 0x01, 0xC3, 0x31, 0xC0, 0xC3,
+  };
+  const auto MultiOff = CompileGuestBytes(Features, MultiBlockRO, sizeof(MultiBlockRO), true, true, "0");
+  const auto MultiOn = CompileGuestBytes(Features, MultiBlockRO, sizeof(MultiBlockRO), true, true, "1");
+  CHECK(MultiOn.RetElidedCallees == std::vector<uint64_t> {6});
+  CHECK(MultiOn.FallthroughCallees == std::vector<uint64_t> {6});
+  CHECK(Branches(MultiOn) + 2 == Branches(MultiOff));
+  CHECK(MultiOn.SubblockWords + 2 == MultiOff.SubblockWords);
+  REQUIRE(MultiOn.SafePointOffsets.size() >= 4);
+  CHECK(MultiOn.SafePointOffsets.back() == 5);
+  CHECK(MultiOn.SafePointOffsets[MultiOn.SafePointOffsets.size() - 4] == 6);
+
+  // 2) Single-site memory-writing leaf: decoupled from InlineRetElide, uses Fallthrough + inverted InlinedRet (cbnz).
+  //    call leaf; ret; leaf: mov [rcx], edx; ret
+  alignas(16) static constexpr uint8_t MemWriteLeaf[] = {0xE8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x89, 0x11, 0xC3};
+  const auto MemOff = CompileGuestBytes(Features, MemWriteLeaf, sizeof(MemWriteLeaf), true, true, "0");
+  const auto MemOn = CompileGuestBytes(Features, MemWriteLeaf, sizeof(MemWriteLeaf), true, true, "1");
+  const auto MemNoRetElide = CompileGuestBytes(Features, MemWriteLeaf, sizeof(MemWriteLeaf), true, true, "1", nullptr, nullptr, nullptr, "64", "0");
+  CHECK(MemOn.RetElidedCallees.empty());
+  CHECK(MemOn.FallthroughCallees == std::vector<uint64_t> {6});
+  CHECK(MemNoRetElide.FallthroughCallees == std::vector<uint64_t> {6});
+  auto CountMnemonic = [](const CompiledSnippet& Code, const std::string& Needle) {
+    return std::count_if(Code.Disasm.begin(), Code.Disasm.end(),
+                         [&](const auto& Line) { return Line.find(Needle) != std::string::npos; });
+  };
+  CHECK(CountMnemonic(MemOn, "cbnz ") == CountMnemonic(MemOff, "cbnz ") + 1);
+  CHECK(CountMnemonic(MemOn, "cbz ") + 1 == CountMnemonic(MemOff, "cbz "));
+  CHECK(Branches(MemOn) + 1 == Branches(MemOff));
+  REQUIRE(MemOn.SafePointOffsets.size() >= 3);
+  CHECK(MemOn.SafePointOffsets[MemOn.SafePointOffsets.size() - 2] == 6);
+  CHECK(MemOn.SafePointOffsets.back() == 5);
+
+  // 3) Newly whitelisted read-only instructions (reg-reg XCHG, PEXTRQ/PINSRQ, HSUBP/VFADDP/ADDSUBP/VURAVG,
+  //    PHADD/PHSUB/PHADDS/PHSUBS/PMULHRSW, MPSADBW, PCLMULQDQ, BMI1/BMI2) elide; RSP/memory XCHG and MULX->RSP reject.
+  auto IsRetElided = [&](std::initializer_list<uint8_t> Body) {
+    alignas(16) uint8_t Code[96] = {0xE8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    std::copy(Body.begin(), Body.end(), Code + 6);
+    const auto Res = CompileGuestBytes(Features, Code, sizeof(Code), true, true, "1");
+    return Res.RetElidedCallees == std::vector<uint64_t> {6};
+  };
+  CHECK(IsRetElided({0x87, 0xD1, 0xC3}));             // xchg ecx, edx
+  CHECK_FALSE(IsRetElided({0x48, 0x87, 0xE1, 0xC3})); // xchg rcx, rsp
+  CHECK_FALSE(IsRetElided({0x48, 0x87, 0xCC, 0xC3})); // xchg rsp, rcx
+  CHECK_FALSE(IsRetElided({0x87, 0x01, 0xC3}));       // xchg [rcx], eax
+  CHECK(IsRetElided({0x66, 0x48, 0x0F, 0x3A, 0x16, 0xC0, 0x01, 0x66, 0x48, 0x0F, 0x3A, 0x22, 0xC0, 0x01, 0xC3})); // pextrq/pinsrq
+  CHECK(IsRetElided({0xF2, 0x0F, 0x7D, 0xC1, 0xF2, 0x0F, 0x7C, 0xC1, 0xF2, 0x0F, 0xD0, 0xC1, 0x66, 0x0F, 0xE0, 0xC1, 0xC3}));
+  CHECK(IsRetElided({0x66, 0x0F, 0x38, 0x01, 0xC1, 0x66, 0x0F, 0x38, 0x05, 0xC1, 0x66, 0x0F, 0x38, 0x03, 0xC1,
+                     0x66, 0x0F, 0x38, 0x07, 0xC1, 0x66, 0x0F, 0x38, 0x0B, 0xC1, 0xC3}));
+  CHECK(IsRetElided({0x66, 0x0F, 0x3A, 0x42, 0xC1, 0x00, 0xC3})); // mpsadbw
+  CHECK(IsRetElided({0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00, 0xC3})); // pclmulqdq
+  CHECK(IsRetElided({0xC4, 0xE2, 0x70, 0xF2, 0xC2, 0xC4, 0xE2, 0x68, 0xF7, 0xC1, 0xC4, 0xE2, 0x78, 0xF3, 0xD9,
+                     0xC4, 0xE2, 0x78, 0xF3, 0xD1, 0xC4, 0xE2, 0x78, 0xF3, 0xC9, 0xC4, 0xE2, 0x68, 0xF5, 0xC1,
+                     0xC4, 0xE2, 0x69, 0xF7, 0xC1, 0xC4, 0xE2, 0x73, 0xF5, 0xC2, 0xC4, 0xE2, 0x72, 0xF5, 0xC2,
+                     0xC4, 0xE3, 0x7B, 0xF0, 0xC1, 0x03, 0xC4, 0x42, 0x33, 0xF6, 0xC2, 0xC3})); // BMI1 + BMI2
+  CHECK_FALSE(IsRetElided({0xC4, 0x42, 0xDB, 0xF6, 0xC2, 0xC3})); // mulx r8, rsp, r10
+}
+
+TEST_CASE("APFLG - LSE lock cmpxchg, lock xadd, and cmpxchg16b instruction counts") {
   for (bool APFLG : {false, true}) {
     const auto Features = MakeBaseFeatures(APFLG);
-    auto Count = [&](std::vector<uint8_t> Code, const char* TightCAS) {
+    auto Count = [&](std::vector<uint8_t> Code, const char* TightCAS, const char* ExpectedMnemonic = "casal") {
       Code.push_back(0xC3);
       const auto Block = CompileGuestBytes(Features, Code.data(), Code.size(), false, true, nullptr, TightCAS);
-      if (Code.size() > 1) {
-        REQUIRE(ContainsMnemonic(Block.Disasm, "casal"));
+      if (Code.size() > 1 && ExpectedMnemonic) {
+        REQUIRE(ContainsMnemonic(Block.Disasm, ExpectedMnemonic));
       }
-      return Block.SubblockWords;
+      return Block;
     };
-    const auto ReturnOnly = Count({}, nullptr);
-    auto Check = [&](const std::vector<uint8_t>& CAS, size_t Saved, size_t Expected = 0) {
-      const auto Off = Count(CAS, nullptr);
-      const auto On = Count(CAS, "1");
-      CHECK(Off == On + Saved);
+    const auto ReturnOnly = Count({}, nullptr).SubblockWords;
+    auto Check = [&](const std::vector<uint8_t>& OpBytes, size_t Saved, size_t Expected = 0, const char* Mnemonic = "casal") {
+      const auto Off = Count(OpBytes, nullptr, Mnemonic);
+      const auto On = Count(OpBytes, "1", Mnemonic);
+      CHECK(Off.SubblockWords == On.SubblockWords + Saved);
       if (Expected) {
-        CHECK(On == ReturnOnly + Expected);
+        CHECK(On.SubblockWords == ReturnOnly + Expected);
       }
     };
+    // lock cmpxchg [rcx], bl/bx/ebx/rbx
     Check({0xF0, 0x0F, 0xB0, 0x19}, 3);
     Check({0xF0, 0x66, 0x0F, 0xB1, 0x19}, 3);
     Check({0xF0, 0x0F, 0xB1, 0x19}, 3, APFLG ? 4 : 5);
     Check({0xF0, 0x48, 0x0F, 0xB1, 0x19}, 0);
+
+    // lock xadd [rcx], bl/bx/ebx/rbx
+    Check({0xF0, 0x0F, 0xC0, 0x19}, 1, 0, "ldaddal");
+    Check({0x66, 0xF0, 0x0F, 0xC1, 0x19}, 1, 0, "ldaddal");
+    Check({0xF0, 0x0F, 0xC1, 0x19}, 1, 0, "ldaddal");
+    Check({0xF0, 0x48, 0x0F, 0xC1, 0x19}, 0, 0, "ldaddal");
+
+    // 64-bit lock cmpxchg16b [rcx]: omits both redundant csel ops; when ZF is dead, DFE drops CmpPairZ too.
+    const auto PairLiveOff = Count({0xF0, 0x48, 0x0F, 0xC7, 0x09}, nullptr, "caspal");
+    const auto PairLiveOn = Count({0xF0, 0x48, 0x0F, 0xC7, 0x09}, "1", "caspal");
+    CHECK(ContainsMnemonic(PairLiveOff.Disasm, "csel "));
+    CHECK_FALSE(ContainsMnemonic(PairLiveOn.Disasm, "csel "));
+
+    const auto PairDeadOff = Count({0xF0, 0x48, 0x0F, 0xC7, 0x09, 0x31, 0xC9}, nullptr, "caspal");
+    const auto PairDeadOn = Count({0xF0, 0x48, 0x0F, 0xC7, 0x09, 0x31, 0xC9}, "1", "caspal");
+    CHECK(ContainsMnemonic(PairDeadOff.Disasm, "csel "));
+    CHECK_FALSE(ContainsMnemonic(PairDeadOn.Disasm, "csel "));
+    CHECK(PairDeadOn.SubblockWords < PairDeadOff.SubblockWords);
+
+    // 32-bit lock cmpxchg8b [rcx]: keeps csel to preserve upper 32 bits of RAX/RDX on match.
+    const auto Pair32On = Count({0xF0, 0x0F, 0xC7, 0x09}, "1", "caspal");
+    CHECK(ContainsMnemonic(Pair32On.Disasm, "csel "));
   }
 }

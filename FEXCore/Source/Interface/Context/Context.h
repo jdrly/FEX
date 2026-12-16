@@ -270,14 +270,15 @@ public:
 
   void LoadInlineCallSites(uint64_t ImageBase, uint64_t ImageSize) override;
 
-  // Whether FEX_INLINECALLS may inline the direct call that returns to ReturnRIP: with FEX_INLINECALLSITES only a listed
-  // one, with no list any. LoadInlineCallSites runs before the first compile, so the set doesn't change under a reader.
+  // Whether FEX_INLINECALLS may inline the direct call that returns to ReturnRIP with the full InlineCalls budget:
+  // with FEX_INLINECALLSITES only a listed one, with no list any. LoadInlineCallSites runs before the first compile,
+  // so the set doesn't change under a reader.
   bool InlineCallSite(uint64_t ReturnRIP) const {
-    return Config.InlineCallSites().empty() || InlineCallSiteSet.contains(ReturnRIP);
+    return Config.InlineCalls() && (Config.InlineCallSites().empty() || InlineCallSiteSet.contains(ReturnRIP));
   }
 
-  bool HasInlineCallSites() const {
-    return !InlineCallSiteSet.empty();
+  bool AnyInliningEnabled() const {
+    return Config.InlineCalls() || Config.InlineCallsSmall();
   }
 
   void MarkMonoDetected() override {
