@@ -45,9 +45,9 @@ nothing, so the rule doesn't stop work here. What it does mean:
   entry in `FEXCore/Source/Interface/Config/Config.json.in`, so a rule in my app can set it for
   one program. An option that won in play becomes the default and keeps its off value
   (`docs/gw2/adr/0008-an-option-that-won-in-play-becomes-the-default.md`).
-- I can set `FEX_INLINECALLS_FALLTHROUGH=1` with `FEX_INLINECALLS` and `FEX_INLINERETELIDE=1`
-  on ARM64EC to lay out a proven single-site, single-block leaf between its call and continuation.
-  I leave it off by default.
+- I can set `FEX_INLINECALLS_FALLTHROUGH=1` with `FEX_INLINECALLS` or `FEX_INLINECALLS_SMALL`
+  to lay out all blocks of a single-site inlined callee between its call and continuation, with
+  inverted return checks when return elision does not apply. I leave it off by default.
 - A change to code generation raises the disk cache's `FormatVersion`
   (`FEXCore/Source/Interface/Core/DiskCache.h`) in my own bump commit, which stays last in the
   branch.
