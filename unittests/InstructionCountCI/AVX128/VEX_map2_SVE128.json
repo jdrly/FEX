@@ -11,7 +11,7 @@
       "SVE256",
       "SVE2_1"
     ],
-    "BinaryCacheVersion": 77
+    "BinaryCacheVersion": 78
   },
   "Instructions": {
     "vmovntdqa xmm0, [rax]": {
