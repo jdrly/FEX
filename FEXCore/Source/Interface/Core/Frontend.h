@@ -111,6 +111,16 @@ public:
     ExecutableRangeBase = ExecutableRangeEnd = 0;
   }
 
+  void ClearSmallInlineNegativeCache();
+
+  uint32_t GetInlineRetries() const {
+    return InlineRetries;
+  }
+
+  uint32_t GetSmallInlineRetries() const {
+    return SmallInlineRetries;
+  }
+
   // Whether the instructions decoded from ranges the guest can write to are still in its memory as the decoder read
   // them. The caller has their pages trapped for writes, so the answer holds until a write faults.
   bool WritableCodeUnchanged() const;
@@ -139,6 +149,7 @@ private:
   FEX_CONFIG_OPT(EnableCodeCaching, ENABLECODECACHINGWIP);
 
   DecodedBlockStatus DecodeInstructionImpl(uint64_t PC);
+  DecodedBlockStatus DecodeInstructionInto(uint64_t PC, FEXCore::X86Tables::DecodedInst* Out);
   DecodedBlockStatus DecodeInstruction(uint64_t PC);
 
   void BranchTargetInMultiblockRange();
@@ -147,10 +158,20 @@ private:
 
   void AddBranchTarget(uint64_t Target);
 
-  // FEX_INLINECALLS (jdrly/gw2-on-mac#408)
+  // FEX_INLINECALLS (jdrly/gw2-on-mac#408, #528, #533)
+  enum class SmallPreScanResult : uint8_t {
+    Accept,
+    RejectIntrinsic,
+    RejectUnit,
+  };
+  uint32_t SmallInlineBudget() const;
+  bool IsSmallOnlyCallee(uint64_t Origin) const;
+  bool IsSmallInlineNegCached(uint64_t Target) const;
+  void AddSmallInlineNegCache(uint64_t Target);
+  SmallPreScanResult PreScanSmallCallee(uint64_t Target, uint64_t ReturnRIP);
   bool TryInlineCall(uint64_t Target, uint64_t ReturnRIP);
   void RejectInline(uint64_t Origin);
-  void RejectSmallInline(uint64_t Origin);
+  void RejectSmallInline(uint64_t Origin, bool CacheIntrinsic = false);
   void CheckInlinedCallees();
   void FindLoopsNeedingSuspendCheck();
   uint64_t BlockOriginOf(uint64_t BlockEntry) const {
@@ -159,6 +180,7 @@ private:
   }
   // Whether this unit may inline at all, set up at its entry
   bool InlineEnabled {};
+  bool SmallInlineEnabled {};
   // The callee whose code the block being decoded belongs to, 0 for the unit's own code
   uint64_t CurrentOrigin {};
   // Each block's origin, from the first branch that named it or the block it was split from
@@ -169,9 +191,15 @@ private:
   fextl::set<uint64_t> InlineRejected;
   fextl::set<uint64_t> SmallInlineCandidates;
   fextl::set<uint64_t> SmallInlineRejected;
+  // Persistent bounded 2-way negative cache of intrinsically rejected Small targets, cleared on code invalidation
+  static constexpr size_t SmallInlineNegCacheSets = 2048;
+  fextl::vector<std::array<uint64_t, 2>> SmallInlineNegCache;
   uint64_t InlineRejectedFor {~0ULL};
   bool InlineRetry {};
+  bool SmallInlineRetry {};
   uint32_t InlineRetries {};
+  uint32_t SmallInlineRetries {};
+  const uint8_t* LoopInstStream {};
   // Whether this unit decoded a LOOP/JrCXZ into multiblock range under APFLG (jdrly/gw2-on-mac#397)
   bool HasMultiblockLoopOp {};
 

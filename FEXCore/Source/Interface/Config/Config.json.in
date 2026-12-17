@@ -911,7 +911,7 @@
         "AffectsCodeGen": "true",
         "Desc": [
           "With InlineCalls: a file of the call sites that may inline, one a line, each the hex offset from the main executable's",
-          "image base of the byte after the call. I use the full InlineCalls budget at these sites. A file that can't be read or lists nothing turns inlining off.",
+          "image base of the byte after the call. I use the full InlineCalls budget at these sites. A file that can't be read or lists nothing turns listed inlining off (InlineCalls_Small still applies independently).",
           "Unset, every direct call whose callee qualifies inlines."
         ]
       },
@@ -920,8 +920,8 @@
         "Default": "0",
         "AffectsCodeGen": "true",
         "Desc": [
-          "With InlineCalls and a valid InlineCallSites list, also inline unlisted direct calls to closed, loop-free leaves",
-          "of at most this many guest instructions, including ret. InlineCalls still caps the size. 0 is off."
+          "Inline unlisted single-site direct calls to closed, loop-free helpers of at most this many guest instructions,",
+          "including ret, with or without InlineCallSites. InlineCalls caps the size when also set. 0 is off."
         ]
       },
       "MemCpyTail": {
@@ -966,7 +966,8 @@
         "Default": "false",
         "AffectsCodeGen": "true",
         "Desc": [
-          "Skip redundant operand copies for memory CMPXCHG and use the result register directly for LSE CAS when safe."
+          "Skip redundant operand copies for memory CMPXCHG and XADD, omit redundant csel on 64-bit CMPXCHG16B,",
+          "and use the result register directly for LSE CAS when safe."
         ]
       },
       "InlineCalls_Fallthrough": {
@@ -974,8 +975,8 @@
         "Default": "false",
         "AffectsCodeGen": "true",
         "Desc": [
-          "With InlineCalls and InlineRetElide on ARM64EC, place a proven single-site, single-block leaf",
-          "between the call and its continuation so both jumps fall through."
+          "Place all blocks of a single-site inlined callee between its call and continuation so the call and",
+          "predicted return fall through, moving cold return-address mismatches out-of-line when not elided."
         ]
       },
       "IndirectCallCache": {

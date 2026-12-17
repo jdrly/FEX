@@ -1459,7 +1459,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     ARMEmitter::ForwardLabel l_Found;
     BindOrRestart(&Lookup.Label);
     DebugData->GuestOpcodes.push_back({Lookup.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
-    if (CTX->Config.InlineCalls()) {
+    if (CTX->AnyInliningEnabled()) {
       // GW2 on Mac (jdrly/gw2-on-mac#408): the popped entry isn't the one this return goes to, so it goes back on the
       // call-return stack. An inlined call pushes none, and a thread that left its unit inside the callee, for an
       // exception or a suspend, returns from the callee's own unit and would otherwise pop its caller's entry, and
