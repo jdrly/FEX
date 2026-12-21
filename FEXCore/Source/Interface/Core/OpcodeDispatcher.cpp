@@ -438,11 +438,13 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
 
     bool Safe = true;
     bool HasRet = false;
+    size_t CalleeBlocks = 0;
 
     for (const auto& Block : Info->Blocks) {
       if (Block.InlineOrigin != Callee) {
         continue;
       }
+      ++CalleeBlocks;
       if (Block.BlockStatus != FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS || !Block.NumInstructions ||
           Block.IsEntryPoint || Block.SuspendCheck) {
         Safe = false;
@@ -529,6 +531,15 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
 
     if (Safe && HasRet) {
       InlineRetElideCallees.insert(Callee);
+      if (CTX->Config.InlineCallsFallthrough() && CalleeBlocks == 1) {
+        const auto& Continuation = JumpTargets.at(Sites.front());
+        if (!Continuation.IsEntryPoint) {
+          const auto Base = DualListData.ListBegin();
+          auto Leaf = GetNewJumpBlock(Callee);
+          Leaf->Unlink(Base);
+          Continuation.BlockEntry->prepend(Base, Leaf);
+        }
+      }
     }
   }
 }

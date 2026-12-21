@@ -20,6 +20,7 @@
 
 #include <aarch64/disasm-aarch64.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -65,17 +66,23 @@ std::vector<std::string> DisassembleBlock(FEXCore::Context::Context* CTX, FEXCor
 struct CompiledSnippet {
   std::vector<std::string> Disasm;
   size_t CodeWords {};
+  size_t InlineSites {};
+  size_t SubblockWords {};
+  std::vector<uint64_t> SafePointOffsets;
   std::vector<std::pair<uint64_t, bool>> BlockSuspendChecks;
 };
 
 CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t* Code, size_t Size, bool EnableDevSwitches,
-                                  bool EnableSuspendWithoutPoll = false) {
+                                  bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr) {
   FEXCore::Config::Initialize();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "500");
 
+  if (Fallthrough) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS_FALLTHROUGH, Fallthrough);
+  }
   if (EnableDevSwitches) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_ENTRYHEADERLOOKUP, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_RETURNLOOKUPOUTOFLINE, "1");
@@ -128,7 +135,18 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
   CompiledSnippet Result;
   Result.Disasm = DisassembleBlock(CTX.get(), Thread, HostEntry);
   Result.CodeWords = Result.Disasm.size();
+  if (EnableSuspendWithoutPoll) {
+    FEXCore::Context::Context::SuspendBlockInfo Info;
+    REQUIRE(CTX->LookupSuspendBlockInfo(Thread, HostEntry, Info));
+    REQUIRE(Info.SubblocksEnd > HostEntry);
+    Result.SubblockWords = (Info.SubblocksEnd - HostEntry) / 4;
+    REQUIRE(Result.SubblockWords <= Result.CodeWords);
+    for (auto PC : Info.SafePoints) {
+      Result.SafePointOffsets.push_back(CTX->RestoreRIPFromHostPC(Thread, PC) - GuestRIP);
+    }
+  }
   if (const auto* Decoded = Thread->FrontendDecoder->GetDecodedBlockInfo()) {
+    Result.InlineSites = Decoded->InlinedCallSites.size();
     for (const auto& Block : Decoded->Blocks) {
       Result.BlockSuspendChecks.emplace_back(Block.Entry - GuestRIP, Block.SuspendCheck);
     }
@@ -394,4 +412,42 @@ TEST_CASE("APFLG - Interaction with all dev.6 switches and SuspendWithoutPoll") 
   const auto ECDevSusp = CompileGuestBytes(MakeBaseFeatures(true, FEXCore::HostFeatures::HostTypeEnum::Arm64ec),
                                            GuestCombined, sizeof(GuestCombined), true, true);
   CHECK(ECDevSusp.CodeWords > 0);
+}
+
+TEST_CASE("ARM64EC - a single-site inlined leaf falls through in both directions") {
+  alignas(16) static constexpr uint8_t Single[] = {0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+  alignas(16) static constexpr uint8_t Shared[] = {0xE8, 6, 0, 0, 0, 0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+
+  for (bool APFLG : {false, true}) {
+    const auto Features = MakeBaseFeatures(APFLG, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
+    auto Compile = [&](const auto& Code, const char* Fallthrough) {
+      auto Result = CompileGuestBytes(Features, Code, sizeof(Code), true, true, Fallthrough);
+      Result.Disasm.resize(Result.SubblockWords);
+      return Result;
+    };
+    auto Branches = [](const CompiledSnippet& Code) {
+      return std::count_if(Code.Disasm.begin(), Code.Disasm.end(), [](const auto& Line) { return Line.starts_with("b "); });
+    };
+
+    const auto Off = Compile(Single, "0");
+    const auto On = Compile(Single, "1");
+    REQUIRE(Off.InlineSites == 1);
+    REQUIRE(On.InlineSites == 1);
+    const auto Default = Compile(Single, nullptr);
+    CHECK(Default.SafePointOffsets == Off.SafePointOffsets);
+    CHECK(Branches(Default) == Branches(Off));
+    REQUIRE(On.SafePointOffsets.size() >= 3);
+    CHECK(On.SafePointOffsets[On.SafePointOffsets.size() - 2] == 6);
+    CHECK(On.SafePointOffsets.back() == 5);
+    CHECK(Branches(Off) == Branches(On) + 2);
+    CHECK(Off.SubblockWords == On.SubblockWords + 2);
+
+    const auto SharedOff = Compile(Shared, "0");
+    const auto SharedOn = Compile(Shared, "1");
+    REQUIRE(SharedOff.InlineSites == 2);
+    REQUIRE(SharedOn.InlineSites == 2);
+    CHECK(SharedOn.SafePointOffsets == SharedOff.SafePointOffsets);
+    CHECK(Branches(SharedOn) == Branches(SharedOff));
+    CHECK(SharedOn.SubblockWords == SharedOff.SubblockWords);
+  }
 }
