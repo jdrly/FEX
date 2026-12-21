@@ -451,11 +451,11 @@ public:
    *
    * @return OrderedNode
    */
-  IRPair<IROp_CodeBlock> CreateCodeNode(bool EntryPoint = false, int32_t GuestEntryOffset = 0, bool SuspendCheck = false) {
+  IRPair<IROp_CodeBlock> CreateCodeNode(bool EntryPoint = false, int32_t GuestEntryOffset = 0, bool SuspendCheck = false, bool GuestBlock = false) {
     SetWriteCursor(nullptr); // Orphan from any previous nodes
 
     auto ID = ViewIR().GetHeader()->BlockCount++;
-    auto CodeNode = _CodeBlock(InvalidNode, InvalidNode, ID, EntryPoint, GuestEntryOffset, SuspendCheck);
+    auto CodeNode = _CodeBlock(InvalidNode, InvalidNode, ID, EntryPoint, GuestEntryOffset, SuspendCheck, GuestBlock);
 
     CodeBlocks.emplace_back(CodeNode);
 

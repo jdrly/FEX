@@ -175,7 +175,7 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, i32:$GuestEntryOffset{0}, i1:$SuspendCheck{false}": {
+      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, i32:$GuestEntryOffset{0}, i1:$SuspendCheck{false}, i1:$GuestBlock{false}": {
         "SwitchGen": false,
         "RAOverride": "0",
         "JITDispatchOverride": "NoOp"

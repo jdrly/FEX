@@ -75,6 +75,10 @@ void Dispatcher::EmitDispatcher() {
   ARMEmitter::ForwardLabel l_CompileSingleStep;
   ARMEmitter::ForwardLabel l_ExitFunctionArm;
   ARMEmitter::ForwardLabel l_ExitFunctionLinkIndirect;
+#ifdef ARCHITECTURE_arm64ec
+  ARMEmitter::BiDirectionalLabel l_JumpToJIT;
+  ARMEmitter::BiDirectionalLabel l_RetToJIT;
+#endif
 
   // Push all the register we need to save
   PushCalleeSavedRegisters();
@@ -135,7 +139,12 @@ void Dispatcher::EmitDispatcher() {
 
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
-  ret(TMP2);
+  if (CTX->IsSuspendWithoutPollActive()) {
+    mov(TMP1, TMP2);
+    (void)b(&l_RetToJIT);
+  } else {
+    ret(TMP2);
+  }
 
   // Enter JIT
 #endif
@@ -190,7 +199,16 @@ void Dispatcher::EmitDispatcher() {
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
     sub(TMP1, TMP1, RipReg);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &l_L1Miss);
+#ifdef ARCHITECTURE_arm64ec
+    if (CTX->IsSuspendWithoutPollActive()) {
+      mov(TMP1, TMP2);
+      (void)b(&l_JumpToJIT);
+    } else {
+      br(TMP2);
+    }
+#else
     br(TMP2);
+#endif
     (void)Bind(&l_L1Miss);
   }
 
@@ -251,7 +269,16 @@ void Dispatcher::EmitDispatcher() {
         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
 
         // Jump to the block
+#ifdef ARCHITECTURE_arm64ec
+        if (CTX->IsSuspendWithoutPollActive()) {
+          mov(TMP1, TMP4);
+          (void)b(&l_JumpToJIT);
+        } else {
+          br(TMP4);
+        }
+#else
         br(TMP4);
+#endif
       }
     }
   }
@@ -330,7 +357,15 @@ void Dispatcher::EmitDispatcher() {
       FillStaticRegs();
     });
 
+#ifdef ARCHITECTURE_arm64ec
+    if (CTX->IsSuspendWithoutPollActive()) {
+      (void)b(&l_JumpToJIT);
+    } else {
+      br(TMP1);
+    }
+#else
     br(TMP1);
+#endif
   }
 
   {
@@ -386,7 +421,15 @@ void Dispatcher::EmitDispatcher() {
       FillStaticRegs();
     });
 
+#ifdef ARCHITECTURE_arm64ec
+    if (CTX->IsSuspendWithoutPollActive()) {
+      (void)b(&l_JumpToJIT);
+    } else {
+      br(TMP1);
+    }
+#else
     br(TMP1);
+#endif
   }
 
   // Need to create the block
@@ -421,7 +464,15 @@ void Dispatcher::EmitDispatcher() {
     });
 
     // Jump to the compiled block
+#ifdef ARCHITECTURE_arm64ec
+    if (CTX->IsSuspendWithoutPollActive()) {
+      (void)b(&l_JumpToJIT);
+    } else {
+      br(TMP1);
+    }
+#else
     br(TMP1);
+#endif
   }
 
   {
@@ -454,8 +505,44 @@ void Dispatcher::EmitDispatcher() {
     });
 
     // Jump to the compiled block
+#ifdef ARCHITECTURE_arm64ec
+    if (CTX->IsSuspendWithoutPollActive()) {
+      (void)b(&l_JumpToJIT);
+    } else {
+      br(TMP1);
+    }
+#else
     br(TMP1);
+#endif
   }
+
+#ifdef ARCHITECTURE_arm64ec
+  if (CTX->IsSuspendWithoutPollActive()) {
+    // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): every jump from the dispatcher into JIT code passes through one
+    // of these two windows. If SIGUSR1 lands after ldr and before br/ret, FEXUnixLib rewinds PC to the ldr so the
+    // thread re-reads the doorbell and traps before entering a poll-free loop.
+    static constexpr uint16_t DispatcherSuspendTrapMagic {0xCAF2};
+    ARMEmitter::ForwardLabel l_JumpTrap;
+
+    (void)Bind(&l_JumpToJIT);
+    DispatcherJumpCheckBegin = GetCursorAddress<uint64_t>();
+    ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP2, &l_JumpTrap);
+    br(TMP1);
+    DispatcherJumpCheckEnd = GetCursorAddress<uint64_t>();
+
+    (void)Bind(&l_RetToJIT);
+    DispatcherRetCheckBegin = GetCursorAddress<uint64_t>();
+    ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP2, &l_JumpTrap);
+    ret(TMP1);
+    DispatcherRetCheckEnd = GetCursorAddress<uint64_t>();
+
+    (void)Bind(&l_JumpTrap);
+    DispatcherJumpTrap = GetCursorAddress<uint64_t>();
+    brk(DispatcherSuspendTrapMagic);
+  }
+#endif
 
   {
     SignalHandlerReturnAddress = GetCursorAddress<uint64_t>();
@@ -594,7 +681,16 @@ void Dispatcher::EmitDispatcher() {
 
     sub(TMP1, TMP1, TMP3);
     (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+#ifdef ARCHITECTURE_arm64ec
+    if (CTX->IsSuspendWithoutPollActive()) {
+      mov(TMP1, TMP2);
+      (void)b(&l_JumpToJIT);
+    } else {
+      br(TMP2);
+    }
+#else
     br(TMP2);
+#endif
   };
 
   {
@@ -2876,6 +2972,14 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
     // Stop handlers.
     .ThreadStopHandlerAddressSpillSRA = ThreadStopHandlerAddressSpillSRA,
     .ThreadStopHandlerAddress = ThreadStopHandlerAddress,
+
+    .DispatcherJumpCheckBegin = DispatcherJumpCheckBegin,
+    .DispatcherJumpCheckEnd = DispatcherJumpCheckEnd,
+    .DispatcherRetCheckBegin = DispatcherRetCheckBegin,
+    .DispatcherRetCheckEnd = DispatcherRetCheckEnd,
+    .DispatcherJumpTrap = DispatcherJumpTrap,
+    .ExitFunctionArmer = ExitFunctionArmerAddress,
+    .ExitFunctionLinkerIndirect = ExitFunctionLinkerIndirectAddress,
 
     // SRA information.
     .SRAGPRCount = GPRCount,

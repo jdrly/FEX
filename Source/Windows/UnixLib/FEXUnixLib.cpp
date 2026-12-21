@@ -7,12 +7,14 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/mman.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/ucontext.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
 #ifdef __APPLE__
 #include <mach/kern_return.h>
-#include <pthread.h>
 #endif
 #include <unistd.h>
 
@@ -321,6 +323,213 @@ static NTSTATUS FEXUnixLib_JITWriteProtectHandler(void* _Args) {
 }
 #endif
 
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+// FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): wraps Wine's SIGUSR1 handler so that when Wine marks a thread
+// running JIT code for cooperative suspend (*SuspendDoorbell = -1), we immediately redirect its PC to FEX's
+// SuspendRedirectStub (or rewind a 2-instruction dispatcher/scratch check window) without polling on the hot path.
+static struct sigaction OrigUsr1Act {};
+static FEXUnixLib_SuspendProcessConfig* SuspendConfig {};
+static pthread_key_t SuspendThreadKey {};
+static bool SuspendHandlerInstalled {};
+
+static uint64_t GetSigPC(const ucontext_t* Uctx) {
+#ifdef __APPLE__
+  return static_cast<uint64_t>(Uctx->uc_mcontext->__ss.__pc);
+#else
+  return static_cast<uint64_t>(Uctx->uc_mcontext.pc);
+#endif
+}
+
+static void SetSigPC(ucontext_t* Uctx, uint64_t PC) {
+#ifdef __APPLE__
+  Uctx->uc_mcontext->__ss.__pc = PC;
+#else
+  Uctx->uc_mcontext.pc = PC;
+#endif
+}
+
+static void FEXUnixLib_SIGUSR1Handler(int Sig, siginfo_t* Info, void* _Uctx) {
+  // Always let Wine's usr1_handler run first. For a thread outside the emulator it suspends immediately and returns
+  // after ResumeThread with *SuspendDoorbell == 0. For a thread in JIT code (InSimulation == 1) it performs the
+  // cooperative suspend handshake with wineserver, writes *SuspendDoorbell = -1, and returns with ucontext intact.
+  if (OrigUsr1Act.sa_flags & SA_SIGINFO) {
+    if (OrigUsr1Act.sa_sigaction) {
+      OrigUsr1Act.sa_sigaction(Sig, Info, _Uctx);
+    }
+  } else if (OrigUsr1Act.sa_handler && OrigUsr1Act.sa_handler != SIG_IGN && OrigUsr1Act.sa_handler != SIG_DFL) {
+    OrigUsr1Act.sa_handler(Sig);
+  }
+
+  auto* Config = __atomic_load_n(&SuspendConfig, __ATOMIC_ACQUIRE);
+  if (!Config || !_Uctx) {
+    return;
+  }
+
+  auto* ThreadState = static_cast<FEXUnixLib_SuspendThreadState*>(pthread_getspecific(SuspendThreadKey));
+  if (!ThreadState) {
+    return;
+  }
+
+  // Only act when the thread is in JIT simulation (InSimulation != 0), outside syscall callbacks (InSyscallCallback == 0),
+  // and Wine actually rang the suspend doorbell.
+  const uint8_t* CpuArea = __atomic_load_n(&ThreadState->CpuArea, __ATOMIC_ACQUIRE);
+  if (!CpuArea || !CpuArea[0] || CpuArea[1]) {
+    return;
+  }
+  const uint32_t* Doorbell = *reinterpret_cast<const uint32_t* const*>(CpuArea + 0x20);
+  if (!Doorbell || !__atomic_load_n(Doorbell, __ATOMIC_RELAXED)) {
+    return;
+  }
+
+  auto* Uctx = static_cast<ucontext_t*>(_Uctx);
+  const uint64_t PC = GetSigPC(Uctx);
+
+  // Rewind the 2-instruction dispatcher check windows so a SIGUSR1 arriving right after ldr and before br/ret cannot
+  // slip into a poll-free loop.
+  const uint64_t JumpBegin = __atomic_load_n(&Config->DispatcherJumpCheckBegin, __ATOMIC_ACQUIRE);
+  const uint64_t JumpEnd = __atomic_load_n(&Config->DispatcherJumpCheckEnd, __ATOMIC_ACQUIRE);
+  if (JumpBegin && PC > JumpBegin && PC < JumpEnd) {
+    SetSigPC(Uctx, JumpBegin);
+    return;
+  }
+  const uint64_t RetBegin = __atomic_load_n(&Config->DispatcherRetCheckBegin, __ATOMIC_ACQUIRE);
+  const uint64_t RetEnd = __atomic_load_n(&Config->DispatcherRetCheckEnd, __ATOMIC_ACQUIRE);
+  if (RetBegin && PC > RetBegin && PC < RetEnd) {
+    SetSigPC(Uctx, RetBegin);
+    return;
+  }
+
+  // Rewind the per-thread scratch continue-check window if active.
+  const uint64_t ScratchBegin = __atomic_load_n(&ThreadState->ScratchCheckBegin, __ATOMIC_ACQUIRE);
+  const uint64_t ScratchEnd = __atomic_load_n(&ThreadState->ScratchCheckEnd, __ATOMIC_ACQUIRE);
+  if (ScratchBegin && PC > ScratchBegin && PC < ScratchEnd) {
+    SetSigPC(Uctx, ScratchBegin);
+    return;
+  }
+
+  // If PC is inside any active JIT CodeBuffer, redirect to SuspendRedirectStub (`brk #0xCAF0`) without clobbering
+  // any register or flag. Re-read Begin to guard against concurrent slot reuse on buffer free.
+  const uint64_t RedirectStub = __atomic_load_n(&Config->SuspendRedirectStub, __ATOMIC_ACQUIRE);
+  if (!RedirectStub) {
+    return;
+  }
+  for (uint32_t i = 0; i < FEXUnixLib_SuspendProcessConfig::MaxCodeRanges; ++i) {
+    const uint64_t Begin = __atomic_load_n(&Config->CodeRanges[i].Begin, __ATOMIC_ACQUIRE);
+    if (!Begin) {
+      continue;
+    }
+    const uint64_t End = __atomic_load_n(&Config->CodeRanges[i].End, __ATOMIC_ACQUIRE);
+    if (PC >= Begin && PC < End && __atomic_load_n(&Config->CodeRanges[i].Begin, __ATOMIC_ACQUIRE) == Begin) {
+      __atomic_store_n(&ThreadState->InterruptedPC, PC, __ATOMIC_RELEASE);
+      SetSigPC(Uctx, RedirectStub);
+      return;
+    }
+  }
+}
+
+static void ReleaseSuspendThreadState(FEXUnixLib_SuspendThreadState* State, uint32_t Count) {
+  if (!State) {
+    return;
+  }
+  if (__atomic_sub_fetch(&State->RefCount, Count, __ATOMIC_ACQ_REL) == 0) {
+    free(State);
+  }
+}
+
+static void SuspendThreadKeyDestructor(void* Ptr) {
+  ReleaseSuspendThreadState(static_cast<FEXUnixLib_SuspendThreadState*>(Ptr), 1);
+}
+
+static NTSTATUS FEXUnixLib_InstallSuspendHandler(void* _Args) {
+  auto* Args = reinterpret_cast<const FEXUnixLib_InstallSuspendHandlerArgs*>(_Args);
+  if (!Args || !Args->Config) {
+    return STATUS_INTERNAL_ERROR;
+  }
+  if (SuspendHandlerInstalled) {
+    __atomic_store_n(&SuspendConfig, Args->Config, __ATOMIC_RELEASE);
+    return STATUS_SUCCESS;
+  }
+  if (pthread_key_create(&SuspendThreadKey, SuspendThreadKeyDestructor) != 0) {
+    return STATUS_INTERNAL_ERROR;
+  }
+  struct sigaction Prev {};
+  if (sigaction(SIGUSR1, nullptr, &Prev) != 0) {
+    pthread_key_delete(SuspendThreadKey);
+    return STATUS_INTERNAL_ERROR;
+  }
+  // Only wrap a real Wine SIGUSR1 handler (installed by signal_init_process before ProcessInit).
+  if (!(Prev.sa_flags & SA_SIGINFO) || !Prev.sa_sigaction) {
+    pthread_key_delete(SuspendThreadKey);
+    return STATUS_NOT_SUPPORTED;
+  }
+  OrigUsr1Act = Prev;
+  __atomic_store_n(&SuspendConfig, Args->Config, __ATOMIC_RELEASE);
+
+  struct sigaction NewAct = Prev;
+  NewAct.sa_sigaction = FEXUnixLib_SIGUSR1Handler;
+  if (sigaction(SIGUSR1, &NewAct, nullptr) != 0) {
+    __atomic_store_n(&SuspendConfig, static_cast<FEXUnixLib_SuspendProcessConfig*>(nullptr), __ATOMIC_RELEASE);
+    pthread_key_delete(SuspendThreadKey);
+    return STATUS_INTERNAL_ERROR;
+  }
+  SuspendHandlerInstalled = true;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS FEXUnixLib_RegisterSuspendThreadHandler(void* _Args) {
+  if (!SuspendHandlerInstalled) {
+    return STATUS_NOT_SUPPORTED;
+  }
+  auto* Args = reinterpret_cast<FEXUnixLib_RegisterSuspendThreadArgs*>(_Args);
+  if (!Args) {
+    return STATUS_INTERNAL_ERROR;
+  }
+  if (Args->Unregister) {
+    auto* State = Args->State;
+    if (State) {
+      __atomic_store_n(&State->CpuArea, static_cast<const uint8_t*>(nullptr), __ATOMIC_RELEASE);
+      __atomic_store_n(&State->ScratchCheckBegin, uint64_t {0}, __ATOMIC_RELEASE);
+      __atomic_store_n(&State->ScratchCheckEnd, uint64_t {0}, __ATOMIC_RELEASE);
+      __atomic_store_n(&State->InterruptedPC, uint64_t {0}, __ATOMIC_RELEASE);
+    }
+    if (Args->IsSelf) {
+      auto* KeyState = static_cast<FEXUnixLib_SuspendThreadState*>(pthread_getspecific(SuspendThreadKey));
+      pthread_setspecific(SuspendThreadKey, nullptr);
+      if (KeyState == State) {
+        ReleaseSuspendThreadState(State, 2);
+      } else {
+        ReleaseSuspendThreadState(KeyState, 1);
+        ReleaseSuspendThreadState(State, 1);
+      }
+    } else {
+      ReleaseSuspendThreadState(State, 1);
+    }
+    return STATUS_SUCCESS;
+  }
+
+  auto* State = static_cast<FEXUnixLib_SuspendThreadState*>(calloc(1, sizeof(FEXUnixLib_SuspendThreadState)));
+  if (!State) {
+    return STATUS_INTERNAL_ERROR;
+  }
+  State->CpuArea = Args->CpuArea;
+  State->RefCount = 2;
+  if (pthread_setspecific(SuspendThreadKey, State) != 0) {
+    free(State);
+    return STATUS_INTERNAL_ERROR;
+  }
+  Args->State = State;
+  return STATUS_SUCCESS;
+}
+#else
+static NTSTATUS FEXUnixLib_InstallSuspendHandler(void*) {
+  return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS FEXUnixLib_RegisterSuspendThreadHandler(void*) {
+  return STATUS_NOT_SUPPORTED;
+}
+#endif
+
 extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_SetHardwareTSOControlHandler,
   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
@@ -334,6 +543,8 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_JITWriteProtectSupportedHandler,
   FEXUnixLib_JITWriteProtectHandler,
   FEXUnixLib_ProbeHardwareTSOHandler,
+  FEXUnixLib_InstallSuspendHandler,
+  FEXUnixLib_RegisterSuspendThreadHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));

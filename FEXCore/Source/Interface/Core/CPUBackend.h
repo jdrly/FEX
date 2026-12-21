@@ -118,7 +118,14 @@ namespace CPU {
       // the context as it is, so no reconstruction is worse than none.
       bool HasX87StackMap;
 
-      uint8_t _Pad[2];
+      // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): if true, the tail holds
+      // suspend safe-point metadata right after the RIP entries (and optional
+      // X87StackMap): vl64 CodeOnlyEnd, SubblocksEnd, JumpThunksBegin (all in
+      // 4-byte instructions from BlockBegin), vl64 Count, then Count delta-
+      // encoded vl64 safe-point instruction offsets.
+      bool HasSuspendSafePoints;
+
+      uint8_t _Pad[1];
     };
     // ReconstructX87State converts each to the register slot's format: an
     // 80-bit float, or a 64-bit float with its upper half as FlushCachedRegs
@@ -184,8 +191,11 @@ namespace CPU {
     // FEX_ENTRYHEADERLOOKUP, off while EnableCodeCachingWIP is on: the blocks of a mapped code cache file are in no
     // CodeBuffer's index, so their entry points keep storing the header.
     const bool EntryHeaderLookup;
+    // Whether CodeBuffer tracks block starts for FindBlockHeader: EntryHeaderLookup, or FEX_SUSPENDWITHOUTPOLL
+    // (jdrly/gw2-on-mac#410), which looks up a target block by host PC even when FEX_ENTRYHEADERLOOKUP=0.
+    const bool TrackBlockStarts;
 
-    // With EntryHeaderLookup, the start of the block (its JITCodeHeader) that HostPC lies in, from the code buffers'
+    // With TrackBlockStarts, the start of the block (its JITCodeHeader) that HostPC lies in, from the code buffers'
     // block indexes, or 0. Always 0 without it.
     uint64_t FindBlockHeader(uintptr_t HostPC) const;
 
