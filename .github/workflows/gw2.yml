@@ -152,10 +152,10 @@ env:
   # GitHub's merge commit (github.sha), so the workflow and the scripts it calls always agree. The
   # source under test stays $COMMIT.
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
-  # athei/FEX's commit Mach9 0.4.0 was built from (the tag engine-0.4.0), where gw2-on-mac starts,
+  # athei/FEX's commit Mach9 v0.8.1 was built from (the tag engine-0.8.1), where gw2-on-mac starts,
   # and what git describe says there with athei's tags
-  BASE_COMMIT: 7cfbcc683c86a9f239e076437afb44e89a1e3903
-  BASE_VERSION: FEX-2610-392-g7cfbcc6
+  BASE_COMMIT: a51beb137fe357bd724a40a4fb5077601fed89fa
+  BASE_VERSION: FEX-2610-397-ga51beb1
   # The runner and Xcode my build uses, the build job's runs-on through the anchor. With the
   # engine's two below, the .so files get the strict gate; with any other, the structural one.
   RUNNER: &runner xcode-27
@@ -168,11 +168,11 @@ env:
   ENGINE_XCODE_VERSION: "26.6"
   LLVM_MINGW_VERSION: "20261117"
   LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
-  MACH9_VERSION: v0.7.0
-  MACH9_SHA256: b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9
-  # athei/mach9's v0.4.0, and its smoke/fex.c there, for the test stage
-  MACH9_COMMIT: fc3481a1bebc3f68809d9accfad5c4f3da9bc5af
-  FEX_SMOKE_SHA256: 10d114b768fc6ab05595c0e37760675aebc03b7f8a1c299502854e9b3a552b36
+  MACH9_VERSION: v0.8.1
+  MACH9_SHA256: 8919bf14223fe977c82be975122d651f3c5d4e9508d28d2f9ad1a7598b933a25
+  # athei/mach9's v0.8.1, and its smoke/fex.c there, for the test stage
+  MACH9_COMMIT: 59ead2ede92fcf92b343f36fb065128b18b4fccd
+  FEX_SMOKE_SHA256: 1a2f3d6fbf372bfe710a06ed865ec989bbb0dac0cbcae7824d3ed600c3645b1a
   # jdrly/wine's ntdll.so with WINE_HEAT_APFLG=1 (jdrly/gw2-on-mac#463), for positive APFLG activation tests (#397)
   WINE_APFLG_COMMIT: 936e59e5d20054f68506a3be5b87d720899e1ead
   WINE_APFLG_SHA256: 77cde3602ed063d1784cb24d4578ec57838b52ef3eb164fd6a5f90c631232c04
@@ -342,10 +342,16 @@ jobs:
         run: |
           echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | shasum -a 256 -c
           mkdir -p toolchains/engine
-          tar -xf toolchains/mach9.tar.xz -C toolchains/engine --strip-components 1 \
-            wine/lib/wine/aarch64-windows/libarm64ecfex.dll wine/lib/wine/aarch64-windows/xtajit64.dll \
-            wine/lib/wine/aarch64-windows/libwow64fex.dll wine/lib/wine/aarch64-windows/xtajit.dll \
-            wine/lib/wine/aarch64-unix/libarm64ecfex.so wine/lib/wine/aarch64-unix/libwow64fex.so
+          # Mach9 v0.8.0+ moved the installed Wine tree inside wine.app/Contents/SharedSupport/wine
+          # and replaced top-level bin, lib and share with relative symlinks into it, so selective
+          # extraction names the paths inside wine.app directly.
+          tar -xf toolchains/mach9.tar.xz -C toolchains/engine --strip-components 5 \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/libarm64ecfex.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/xtajit64.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/libwow64fex.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/xtajit.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-unix/libarm64ecfex.so \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-unix/libwow64fex.so
           find "$ENGINE" -type f -exec shasum -a 256 {} +
       # the gates against the engine's files changed by hand, and the object compare on made-up records
       - name: The compare's self-test
