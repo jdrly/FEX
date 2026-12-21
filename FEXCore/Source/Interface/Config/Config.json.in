@@ -114,7 +114,9 @@
           "ENABLEBF16": "enablebf16",
           "DISABLEBF16": "disablebf16",
           "ENABLETPIDRRO": "enabletpidrro",
-          "DISABLETPIDRRO": "disabletpidrro"
+          "DISABLETPIDRRO": "disabletpidrro",
+          "ENABLEAPFLG": "enableapflg",
+          "DISABLEAPFLG": "disableapflg"
         },
         "Desc": [
           "Allows controlling of the CPU features in the JIT.",
@@ -140,6 +142,7 @@
           "\t{enable,disable}3dnow: Will force enable or disable 3DNow! even if the host doesn't support it",
           "\t{enable,disable}sse4a: Will force enable or disable SSE4a even if the host doesn't support it",
           "\t{enable,disable}mops: Will force enable or disable FEAT_MOPS even if the host doesn't support it",
+          "\t{enable,disable}apflg: Opt into Apple's hardware x86 PF/AF in NZCV bits 26 and 27 when the host probe succeeds",
           "\t{enable,disable}i8mm: Will force enable or disable i8mm even if the host doesn't support it",
           "\t{enable,disable}dotprod: Will force enable or disable dotprod even if the host doesn't support it",
           "\t{enable,disable}bf16: Will force enable or disable bf16 even if the host doesn't support it",
@@ -764,6 +767,234 @@
           "      `hl2_linux;<offset begin>-<offset-end>;<instruction offset>,<instruction offset>`",
           "  * Disable TSO for multiple modules",
           "      `hl2_linux:libsdl2.so`"
+        ]
+      },
+      "InitialCodeBufferMB": {
+        "Type": "uint32",
+        "Default": "16",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Size in MB of the first code buffer: 16, 32, 64 or 128",
+          "Each time the buffer fills, all translated code is thrown away and a buffer twice the size, up to 128 MB, takes its place",
+          "Any other value logs an error and means 16"
+        ]
+      },
+      "HardwareTSOSyscalls": {
+        "Type": "uint8",
+        "Default": "FEXCore::Config::CONFIG_HARDWARETSOSYSCALLS_SWITCH",
+        "AffectsCodeGen": "false",
+        "TextDefault": "switch",
+        "ArgumentHandler": "HardwareTSOSyscallsHandler",
+        "Desc": [
+          "ARM64EC with hardware TSO switched per thread (macOS) only: what a thread does at a guest syscall.",
+          "\tswitch: Switch the thread off hardware TSO before the syscall (default)",
+          "\tkeep: Leave the thread on, which saves two traps per syscall. Unix calls still switch it off"
+        ]
+      },
+      "DispatcherL1Lookup": {
+        "Type": "bool",
+        "Default": "true",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "Makes the dispatcher look up the thread's L1 cache before it leaves for the lookup in C++.",
+          "A newly compiled block goes into L1 only, so without this every entry from outside JIT code",
+          "(native code calling an x86 callback, a return the call-return stack doesn't match) takes the lookup in C++.",
+          "On by default. 0 gives the engine's FEX's dispatcher back."
+        ]
+      },
+      "EntryHeaderLookup": {
+        "Type": "bool",
+        "Default": "true",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A block's entry points stop storing the block's header into CPUState::InlineJITBlockHeader.",
+          "Faults, suspends, self-modifying code and the unaligned atomic handler find the block from the host PC instead.",
+          "Has no effect while EnableCodeCachingWIP is on.",
+          "On by default. 0 gives the store back, which my Wine fork's sampler needs: it reads that field."
+        ]
+      },
+      "ReturnLookupOutOfLine": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A return that the call-return stack predicts falls through to its ret.",
+          "The L1 lookup for a return it doesn't predict moves after the unit's code, the same instructions in the same order."
+        ]
+      },
+      "GuestAddressLiterals": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A guest address above 4 GB, such as a return address or a [rip + ...] address, is one ldr of a literal placed after the unit's code",
+          "in place of three moves, four where code caching pads them. An instruction that reads and writes the same [rip + ...] builds the address once."
+        ]
+      },
+      "ExitFPCRCheck": {
+        "Type": "uint8",
+        "Default": "FEXCore::Config::CONFIG_EXITFPCRCHECK_ALWAYS",
+        "AffectsCodeGen": "false",
+        "TextDefault": "always",
+        "ArgumentHandler": "ExitFPCRCheckHandler",
+        "Desc": [
+          "ARM64EC only: whether an exit from JIT code into native code reads FPCR to clear AH and NEP.",
+          "\talways: Every exit reads FPCR and tests both bits (default)",
+          "\tafp: Only while AFP is in use. Without AFP nothing sets them, and the exit skips the read and the tests"
+        ]
+      },
+      "FoldBranchPastMarkers": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A compare with zero and a jz or jnz after it fold into one cbz or cbnz when the flags are dead after the jump.",
+          "The fold looks past the guest-opcode marker before the jump and past TEST's flag invalidation, which stop it otherwise."
+        ]
+      },
+      "ABIFlags": {
+        "Type": "uint8",
+        "Default": "FEXCore::Config::CONFIG_ABIFLAGS_OFF",
+        "AffectsCodeGen": "true",
+        "TextDefault": "off",
+        "ArgumentHandler": "ABIFlagsHandler",
+        "Desc": [
+          "Where the Windows x64 ABI's undefined arithmetic flags are dead, in the code range the frontend registers:",
+          "on ARM64EC the main executable's .text, elsewhere nothing. The flags a call or a return leaves are computed only where code before it reads them.",
+          "\toff: Every flag stays live across a call and a return (default)",
+          "\tret: Dead at a return",
+          "\tcall: Dead at a call",
+          "\tboth: Dead at both"
+        ]
+      },
+      "SkipReturnSiteSuspendCheck": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Windows only: an entry point that a call earlier in the same unit returns to doesn't poll the suspend doorbell.",
+          "The callee's entry polled it. Every other entry point and backward branch still does."
+        ]
+      },
+      "LookupCacheUnmarkFirst": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "A thread's lookup cache, when the thread ends, removes its range from the emulated overcommit before it frees it, not after.",
+          "After the free, a thread starting meanwhile can get the same range, and the late removal takes away its mark.",
+          "Only the Windows frontends emulate overcommit."
+        ]
+      },
+      "ExitDoorbellFromFrame": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "ARM64EC only: an exit from JIT code into native code reads the suspend doorbell from the CPU state frame,",
+          "one load in place of three through the CPU area. Exits from native code keep the CPU area's pointer."
+        ]
+      },
+      "InlineCalls": {
+        "Type": "uint32",
+        "Default": "0",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A direct call to a callee of at most this many guest instructions that leaves only by ret or by calls of its own",
+          "compiles into the caller's unit: the call pushes its return address and jumps, the callee's ret compares and jumps back.",
+          "Neither touches the call-return stack, and the callee's entry doesn't poll. 0 is off."
+        ]
+      },
+      "InlineCallSites": {
+        "Type": "str",
+        "Default": "",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "With InlineCalls: a file of the call sites that may inline, one a line, each the hex offset from the main executable's",
+          "image base of the byte after the call. I use the full InlineCalls budget at these sites. A file that can't be read or lists nothing turns listed inlining off (InlineCalls_Small still applies independently).",
+          "Unset, every direct call whose callee qualifies inlines."
+        ]
+      },
+      "InlineCalls_Small": {
+        "Type": "uint32",
+        "Default": "0",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Inline unlisted single-site direct calls to closed, loop-free helpers of at most this many guest instructions,",
+          "including ret, with or without InlineCallSites. InlineCalls caps the size when also set. 0 is off."
+        ]
+      },
+      "MemCpyTail": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A non-overlapping rep movsb copies the 1 to 31 bytes left after its 32-byte loop with a 16, 8, 4, 2 and 1 byte ladder",
+          "in place of the byte-by-byte loop, in both directions. Copies with |dst - src| < 32 keep the byte loop."
+        ]
+      },
+      "BitTestFold": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A single-bit test and its jz or jnz, and a constant-bit bt and its jc or jnc, fold into one tbz or tbnz",
+          "when the flags are dead after the jump."
+        ]
+      },
+      "CopyProp": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Propagates intra-block register-to-register copies, drops a dead copy store before a full-width overwrite,",
+          "and collapses a one-source VZip of two identical VDupElements into a single VDupElement."
+        ]
+      },
+      "InlineRetElide": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "ARM64EC only, with InlineCalls: a single-site inlined leaf proven not to write memory, change rsp or suspend",
+          "inside its body keeps the call's return-address push for faults and SEH unwind, and jumps straight back to its",
+          "return site without popping or checking the return address."
+        ]
+      },
+      "Tight_CAS": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Skip redundant operand copies for memory CMPXCHG and XADD, omit redundant csel on 64-bit CMPXCHG16B,",
+          "and use the result register directly for LSE CAS when safe."
+        ]
+      },
+      "InlineCalls_Fallthrough": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Place all blocks of a single-site inlined callee between its call and continuation so the call and",
+          "predicted return fall through, moving cold return-address mismatches out-of-line when not elided."
+        ]
+      },
+      "IndirectCallCache": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "An indirect call or non-indexed memory indirect jump arms once on its first x86 target into a guarded direct call or jump.",
+          "The guard compares the target against the link record's guest address and falls back to the out-of-line L1 lookup on a miss."
+        ]
+      },
+      "SuspendWithoutPoll": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Windows ARM64EC on Wine: omit the suspend doorbell poll from every JIT block entry and backward jump.",
+          "FEXUnixLib catches SIGUSR1 and steps a thread interrupted mid-block out of line to the next safe guest boundary."
         ]
       }
     }
