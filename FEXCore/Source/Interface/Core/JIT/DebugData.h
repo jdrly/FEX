@@ -17,7 +17,8 @@ struct DebugDataSubblock {
 };
 
 struct DebugDataGuestOpcode {
-  uint64_t GuestEntryOffset;
+  // From the unit's entry, negative in a callee FEX_INLINECALLS compiled into the unit below it
+  int64_t GuestEntryOffset;
   ptrdiff_t HostEntryOffset;
 };
 

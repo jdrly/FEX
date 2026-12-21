@@ -633,6 +633,12 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
   // For the purposes of global propagation, the content of our progress doesn't
   // matter -- only the difference in our final FlagsRead contributes to changes
   // in the predecessors.
+  // GW2 on Mac (jdrly/gw2-on-mac#408): a block that polls the suspend doorbell at its start, the header of a loop
+  // with an inlined call, reads every flag there: a suspended thread's context shows them
+  if (BlockIROp->SuspendCheck) {
+    FlagsRead = FLAG_ALL;
+  }
+
   uint32_t OldFlagsRead = CFG.Get(BlockIROp->ID)->Flags;
   CFG.Get(BlockIROp->ID)->Flags = FlagsRead;
   return (OldFlagsRead != FlagsRead);
