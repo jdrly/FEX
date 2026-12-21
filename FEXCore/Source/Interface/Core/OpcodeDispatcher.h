@@ -139,6 +139,9 @@ public:
   bool IsInlineRetElided(uint64_t Callee) const {
     return InlineRetElideCallees.contains(Callee);
   }
+  bool IsInlineFallthrough(uint64_t Callee) const {
+    return InlineFallthroughCallees.contains(Callee);
+  }
 
   void SetNewBlockIfChanged(uint64_t RIP) {
     auto it = JumpTargets.find(RIP);
@@ -2883,6 +2886,7 @@ private:
   // rsp or suspend inside their body. The call still pushes the return address (preserving stack guard faults, #UD and
   // Windows x64 SEH unwinding), and each ret skips Pop, the compare and the miss exit.
   fextl::set<uint64_t> InlineRetElideCallees;
+  fextl::set<uint64_t> InlineFallthroughCallees;
   bool InlinedCall(const X86Tables::DecodedOp& Op, uint64_t Target);
   bool InlinedRet(const X86Tables::DecodedOp& Op);
   bool Is64BitMode {};

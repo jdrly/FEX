@@ -116,9 +116,48 @@ void OpDispatchBuilder::NOPOp(OpcodeArgs) {}
 void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedBlockInformation* Info) {
   InlineInfo = Info;
   InlineRetElideCallees.clear();
+  InlineFallthroughCallees.clear();
 
-  if (!Info || !CTX->Config.InlineRetElide() || !Is64BitMode ||
-      CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Arm64ec) {
+  if (!Info || !Is64BitMode) {
+    return;
+  }
+
+  const bool WantFallthrough = CTX->Config.InlineCallsFallthrough();
+  const bool WantRetElide =
+    CTX->Config.InlineRetElide() && CTX->HostFeatures.ProcessFeatures.HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
+
+  if (!WantFallthrough && !WantRetElide) {
+    return;
+  }
+
+  // GW2 on Mac (jdrly/gw2-on-mac#518, #533): relocate all blocks of any single-site inlined callee immediately before
+  // its continuation so the call and final return fall through, independent of InlineRetElide or CalleeBlocks == 1.
+  if (WantFallthrough) {
+    const auto Base = DualListData.ListBegin();
+    for (const auto& [Callee, Sites] : Info->InlinedCalls) {
+      if (Sites.size() != 1) {
+        continue;
+      }
+      const auto& Continuation = JumpTargets.at(Sites.front());
+      const auto& CalleeEntry = JumpTargets.at(Callee);
+      if (Continuation.IsEntryPoint || CalleeEntry.IsEntryPoint) {
+        continue;
+      }
+      for (const bool Below : {false, true}) {
+        for (const auto& Block : Info->Blocks) {
+          if (Block.InlineOrigin != Callee || (Block.Entry < Callee) != Below) {
+            continue;
+          }
+          auto Node = GetNewJumpBlock(Block.Entry);
+          Node->Unlink(Base);
+          Continuation.BlockEntry->prepend(Base, Node);
+        }
+      }
+      InlineFallthroughCallees.insert(Callee);
+    }
+  }
+
+  if (!WantRetElide) {
     return;
   }
 
@@ -224,7 +263,7 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
     &OpDispatchBuilder::SHRDOp,
   };
 
-  static constexpr std::array<OpFn, 15> ReadOnlyMiscIntOps = {
+  static constexpr auto ReadOnlyMiscIntOps = std::to_array<OpFn>({
     &OpDispatchBuilder::LEAOp,
     &OpDispatchBuilder::XCHGRAXOp,
     &OpDispatchBuilder::DIVOp,
@@ -240,7 +279,18 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
     &OpDispatchBuilder::SAHFOp,
     &OpDispatchBuilder::LAHFOp,
     &OpDispatchBuilder::FLAGControlOp,
-  };
+    // BMI1 / BMI2 single-destination ops
+    &OpDispatchBuilder::ANDNBMIOp,
+    &OpDispatchBuilder::BEXTRBMIOp,
+    &OpDispatchBuilder::BLSIBMIOp,
+    &OpDispatchBuilder::BLSMSKBMIOp,
+    &OpDispatchBuilder::BLSRBMIOp,
+    &OpDispatchBuilder::BMI2Shift,
+    &OpDispatchBuilder::BZHI,
+    &OpDispatchBuilder::PDEP,
+    &OpDispatchBuilder::PEXT,
+    &OpDispatchBuilder::RORX,
+  });
 
   // SSE / vector ops that only write Dest (XMM or GPR when Dest.IsGPR()) and never write memory when Dest.IsGPR().
   static constexpr std::array<OpFn, 129> ReadOnlyVecDestOps = {
@@ -414,7 +464,7 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
     &OpDispatchBuilder::PAlignrOp,
   };
 
-  static constexpr std::array<OpFn, 14> ReadOnlyVecBlendMulOps = {
+  static constexpr auto ReadOnlyVecBlendMulOps = std::to_array<OpFn>({
     &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorBlend, OpSize::i16Bit>,
     &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorBlend, OpSize::i32Bit>,
     &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorBlend, OpSize::i64Bit>,
@@ -429,22 +479,49 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
     &OpDispatchBuilder::Bind<&OpDispatchBuilder::PMULHW, true>,
     &OpDispatchBuilder::PMADDWD,
     &OpDispatchBuilder::PSADBW,
-  };
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PExtrOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PINSROp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::HSUBP, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::HSUBP, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFADDP, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VFADDP, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ADDSUBPOp, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::ADDSUBPOp, OpSize::i64Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VURAVG, OpSize::i8Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VURAVG, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VADDP, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VADDP, OpSize::i32Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PHSUB, OpSize::i16Bit>,
+    &OpDispatchBuilder::Bind<&OpDispatchBuilder::PHSUB, OpSize::i32Bit>,
+    &OpDispatchBuilder::PHADDS,
+    &OpDispatchBuilder::PHSUBS,
+    &OpDispatchBuilder::PMULHRSW,
+    &OpDispatchBuilder::MPSADBWOp,
+    &OpDispatchBuilder::PCLMULQDQOp,
+  });
 
   for (const auto& [Callee, Sites] : Info->InlinedCalls) {
     if (Sites.size() != 1) {
       continue;
     }
 
+    const bool Relocated = InlineFallthroughCallees.contains(Callee);
+    auto CalleeOrderLess = [Callee](uint64_t A, uint64_t B) {
+      const bool ABelow = A < Callee;
+      const bool BBelow = B < Callee;
+      if (ABelow != BBelow) {
+        return !ABelow;
+      }
+      return A < B;
+    };
+
     bool Safe = true;
     bool HasRet = false;
-    size_t CalleeBlocks = 0;
 
     for (const auto& Block : Info->Blocks) {
       if (Block.InlineOrigin != Callee) {
         continue;
       }
-      ++CalleeBlocks;
       if (Block.BlockStatus != FEXCore::Frontend::Decoder::DecodedBlockStatus::SUCCESS || !Block.NumInstructions ||
           Block.IsEntryPoint || Block.SuspendCheck) {
         Safe = false;
@@ -477,7 +554,8 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
             break;
           }
           const uint64_t Target = Inst.PC + Inst.InstSize + Inst.Src[0].Literal();
-          if (!BlockOrderLess(Block.Entry, Target)) {
+          const bool Forward = Relocated ? CalleeOrderLess(Block.Entry, Target) : BlockOrderLess(Block.Entry, Target);
+          if (!Forward) {
             // Backward unconditional Jump emits EmitSuspendInterruptCheck() inside the callee.
             Safe = false;
             break;
@@ -516,6 +594,15 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
           break;
         }
 
+        // Two-destination GPR ops (XCHG reg, reg and BMI2 MULX) also write Src[0], which must be a non-RSP GPR.
+        if (Fn == &OpDispatchBuilder::XCHGOp || Fn == &OpDispatchBuilder::MULX) {
+          if (Inst.Dest.IsGPR() && Inst.Src[0].IsGPR() && !DestWritesRSP(Inst.Src[0])) {
+            continue;
+          }
+          Safe = false;
+          break;
+        }
+
         if (InList(Fn, ReadOnlyIntOps) || InList(Fn, ReadOnlyMiscIntOps) || InList(Fn, ReadOnlyVecDestOps) ||
             InList(Fn, ReadOnlyVecExtraOps) || InList(Fn, ReadOnlyVecBlendMulOps)) {
           continue;
@@ -531,15 +618,6 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
 
     if (Safe && HasRet) {
       InlineRetElideCallees.insert(Callee);
-      if (CTX->Config.InlineCallsFallthrough() && CalleeBlocks == 1) {
-        const auto& Continuation = JumpTargets.at(Sites.front());
-        if (!Continuation.IsEntryPoint) {
-          const auto Base = DualListData.ListBegin();
-          auto Leaf = GetNewJumpBlock(Callee);
-          Leaf->Unlink(Base);
-          Continuation.BlockEntry->prepend(Base, Leaf);
-        }
-      }
     }
   }
 }
@@ -623,6 +701,22 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     StoreGPRRegister(X86State::REG_RSP, SP);
     return RIP;
   };
+  if (Sites->second.size() == 1 && InlineFallthroughCallees.contains(InlineOrigin)) {
+    // GW2 on Mac (jdrly/gw2-on-mac#533): single-site fall-through leaf without return elision. Invert the check so
+    // the predicted return match falls straight through to the continuation and the cold mismatch exits out-of-line.
+    const uint64_t Site = Sites->second[0];
+    Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
+    auto CondJump_ = CondJump(Diff, CondClass::NEQ);
+    auto Miss = CreateNewCodeBlockAtEnd();
+    SetTrueJumpTarget(CondJump_, Miss);
+    SetFalseJumpTarget(CondJump_, GetNewJumpBlock(Site));
+    SetCurrentCodeBlock(Miss);
+    StartNewBlock();
+    _GuestOpcode(static_cast<int32_t>(Op->PC - Entry));
+    ExitFunction(ReloadRIP(), BranchHint::None);
+    return true;
+  }
+
   bool First = true;
   for (auto Site : Sites->second) {
     if (!First) {
@@ -3518,7 +3612,7 @@ void OpDispatchBuilder::NOTOp(OpcodeArgs) {
 
 void OpDispatchBuilder::XADDOp(OpcodeArgs) {
   Ref Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.LoadData = false});
-  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = CTX->Config.TightCAS()});
   Ref Result;
 
   if (Op->Dest.IsGPR()) {
@@ -4774,14 +4868,21 @@ void OpDispatchBuilder::CMPXCHGPairOp(OpcodeArgs) {
   _CmpPairZ(Size, Result_Lower, Result_Upper, Expected_Lower, Expected_Upper);
   CalculateDeferredFlags();
 
-  auto UpdateIfNotZF = [this](auto Reg, auto Value) {
-    // Always use 64-bit csel to preserve existing upper bits. If we have a
-    // 32-bit cmpxchg in a 64-bit context, Value will be zeroed in upper bits.
-    StoreGPRRegister(Reg, NZCVSelect(OpSize::i64Bit, CondClass::NEQ, Value, LoadGPRRegister(Reg)));
-  };
+  if (CTX->Config.TightCAS() && Size == OpSize::i64Bit) {
+    // 64-bit cmpxchg16b always writes the full 64-bit CASPair result into RAX/RDX (on success it equals
+    // Expected_Lower/Expected_Upper, on failure it holds the old memory pair), so the two csel ops are redundant.
+    StoreGPRRegister(X86State::REG_RAX, Result_Lower);
+    StoreGPRRegister(X86State::REG_RDX, Result_Upper);
+  } else {
+    auto UpdateIfNotZF = [this](auto Reg, auto Value) {
+      // Always use 64-bit csel to preserve existing upper bits. If we have a
+      // 32-bit cmpxchg in a 64-bit context, Value will be zeroed in upper bits.
+      StoreGPRRegister(Reg, NZCVSelect(OpSize::i64Bit, CondClass::NEQ, Value, LoadGPRRegister(Reg)));
+    };
 
-  UpdateIfNotZF(X86State::REG_RAX, Result_Lower);
-  UpdateIfNotZF(X86State::REG_RDX, Result_Upper);
+    UpdateIfNotZF(X86State::REG_RAX, Result_Lower);
+    UpdateIfNotZF(X86State::REG_RDX, Result_Upper);
+  }
 }
 
 void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {

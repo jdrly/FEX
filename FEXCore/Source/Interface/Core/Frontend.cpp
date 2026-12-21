@@ -942,7 +942,6 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   LastEscapePrefix = 0;
   Instruction.fill(0);
 
-  DecodeInst = &DecodedBuffer[DecodedSize];
   memset(DecodeInst, 0, sizeof(DecodedInst));
   DecodeInst->PC = PC;
 
@@ -1172,7 +1171,8 @@ void Decoder::DecodeREXIfValid(int8_t ExpectedOffset) {
   }
 }
 
-Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+Decoder::DecodedBlockStatus Decoder::DecodeInstructionInto(uint64_t PC, FEXCore::X86Tables::DecodedInst* Out) {
+  DecodeInst = Out;
   // Will be set if DecodeInstructionImpl tries to read non-executable memory
   HitNonExecutableRange = false;
   HitBadRelocation = false;
@@ -1228,6 +1228,10 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
   }
 
   return DecodedBlockStatus::SUCCESS;
+}
+
+Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+  return DecodeInstructionInto(PC, &DecodedBuffer[DecodedSize]);
 }
 
 void Decoder::BranchTargetInMultiblockRange() {
@@ -1415,16 +1419,390 @@ bool Decoder::InstCanContinue() const {
   return false;
 }
 
-bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
-  if (Target == ReturnRIP || Target == EntryPoint || InlineRejected.contains(Target) || Target >= SectionMaxAddress ||
-      !CTX->InlineCallSite(ReturnRIP)) {
+uint32_t Decoder::SmallInlineBudget() const {
+  const uint32_t Small = CTX->Config.InlineCallsSmall();
+  const uint32_t Full = CTX->Config.InlineCalls();
+  return Full ? std::min(Full, Small) : Small;
+}
+
+bool Decoder::IsSmallOnlyCallee(uint64_t Origin) const {
+  if (!Origin || !SmallInlineCandidates.contains(Origin)) {
     return false;
+  }
+  auto It = BlockInfo.InlinedCalls.find(Origin);
+  if (It == BlockInfo.InlinedCalls.end()) {
+    return true;
+  }
+  return std::ranges::none_of(It->second, [this](uint64_t Site) { return CTX->InlineCallSite(Site); });
+}
+
+bool Decoder::IsSmallInlineNegCached(uint64_t Target) const {
+  if (!Target || SmallInlineNegCache.empty()) {
+    return false;
+  }
+  const size_t Set = ((Target * 0x9E3779B97F4A7C15ULL) >> 53) & (SmallInlineNegCacheSets - 1);
+  const auto& Ways = SmallInlineNegCache[Set];
+  return Ways[0] == Target || Ways[1] == Target;
+}
+
+void Decoder::AddSmallInlineNegCache(uint64_t Target) {
+  if (!Target) {
+    return;
+  }
+  if (SmallInlineNegCache.empty()) {
+    SmallInlineNegCache.resize(SmallInlineNegCacheSets, {0, 0});
+  }
+  const size_t Set = ((Target * 0x9E3779B97F4A7C15ULL) >> 53) & (SmallInlineNegCacheSets - 1);
+  auto& Ways = SmallInlineNegCache[Set];
+  if (Ways[0] == Target) {
+    return;
+  }
+  if (Ways[1] == Target) {
+    std::swap(Ways[0], Ways[1]);
+    return;
+  }
+  Ways[1] = Ways[0];
+  Ways[0] = Target;
+}
+
+void Decoder::ClearSmallInlineNegativeCache() {
+  SmallInlineNegCache.clear();
+}
+
+Decoder::SmallPreScanResult Decoder::PreScanSmallCallee(uint64_t Target, uint64_t ReturnRIP) {
+  const uint32_t Budget = SmallInlineBudget();
+  if (!Budget || !LoopInstStream) {
+    return SmallPreScanResult::RejectUnit;
+  }
+
+  const auto FitsOffset = [this](uint64_t Address) {
+    const auto Offset = static_cast<int64_t>(Address - EntryPoint);
+    return Offset == static_cast<int32_t>(Offset);
+  };
+
+  auto OverlapsUnit = [this, ReturnRIP](uint64_t Start, uint64_t End) -> bool {
+    if ((Start <= ReturnRIP && ReturnRIP < End) || VisitedBlocks.contains(Start) || BlocksToDecode.contains(Start) ||
+        CurrentBlockTargets.contains(Start)) {
+      return true;
+    }
+    auto It = std::upper_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Start,
+                               [](uint64_t Addr, const auto& B) { return Addr < B.Entry; });
+    if (It != BlockInfo.Blocks.begin()) {
+      const auto& Prev = *std::prev(It);
+      if (Prev.Entry + Prev.Size > Start) {
+        return true;
+      }
+    }
+    if (It != BlockInfo.Blocks.end() && It->Entry < End) {
+      return true;
+    }
+    if (auto NextQueued = BlocksToDecode.lower_bound(Start); NextQueued != BlocksToDecode.end() && *NextQueued < End) {
+      return true;
+    }
+    if (auto NextCur = CurrentBlockTargets.lower_bound(Start); NextCur != CurrentBlockTargets.end() && *NextCur < End) {
+      return true;
+    }
+    return false;
+  };
+
+  if (!FitsOffset(Target) || Target >= SectionMaxAddress || OverlapsUnit(Target, Target + 1)) {
+    return SmallPreScanResult::RejectUnit;
+  }
+
+  // Save and restore transient decode cursor state so the pre-scan has zero side effects on the caller unit.
+  struct StateGuard {
+    Decoder* Self;
+    FEXCore::X86Tables::DecodedInst* SavedDecodeInst;
+    DecodeStream SavedInstStream;
+    uint8_t SavedInstructionSize;
+    uint8_t SavedUnfetchedOffset;
+    uint8_t SavedLastEscapePrefix;
+    uint8_t SavedLastFieldReadOffset;
+    uint8_t SavedLastFieldReadSize;
+    bool SavedInWritableRange;
+    bool SavedInstInValidatedRange;
+    bool SavedHitNonExecutableRange;
+    bool SavedHitBadRelocation;
+    uint32_t SavedHitBreakpoint;
+
+    explicit StateGuard(Decoder* D)
+      : Self(D)
+      , SavedDecodeInst(D->DecodeInst)
+      , SavedInstStream(D->InstStream)
+      , SavedInstructionSize(D->InstructionSize)
+      , SavedUnfetchedOffset(D->UnfetchedOffset)
+      , SavedLastEscapePrefix(D->LastEscapePrefix)
+      , SavedLastFieldReadOffset(D->LastFieldReadOffset)
+      , SavedLastFieldReadSize(D->LastFieldReadSize)
+      , SavedInWritableRange(D->BlockInfo.InWritableRange)
+      , SavedInstInValidatedRange(D->InstInValidatedRange)
+      , SavedHitNonExecutableRange(D->HitNonExecutableRange)
+      , SavedHitBadRelocation(D->HitBadRelocation)
+      , SavedHitBreakpoint(D->HitBreakpoint) {}
+
+    ~StateGuard() {
+      Self->DecodeInst = SavedDecodeInst;
+      Self->InstStream = SavedInstStream;
+      Self->InstBytesStart = nullptr;
+      Self->InstructionSize = SavedInstructionSize;
+      Self->UnfetchedOffset = SavedUnfetchedOffset;
+      Self->LastEscapePrefix = SavedLastEscapePrefix;
+      Self->LastFieldReadOffset = SavedLastFieldReadOffset;
+      Self->LastFieldReadSize = SavedLastFieldReadSize;
+      Self->BlockInfo.InWritableRange = SavedInWritableRange;
+      Self->InstInValidatedRange = SavedInstInValidatedRange;
+      Self->HitNonExecutableRange = SavedHitNonExecutableRange;
+      Self->HitBadRelocation = SavedHitBadRelocation;
+      Self->HitBreakpoint = SavedHitBreakpoint;
+    }
+  } Guard(this);
+
+  struct ScannedInst {
+    uint8_t Size {};
+    uint8_t NumSuccs {};
+    std::array<uint64_t, 2> Succ {};
+  };
+  struct WorkItem {
+    uint64_t PC;
+    bool IsEntryBlock;
+    bool IsColdCallReturn;
+  };
+
+  constexpr uint64_t MAX_FORWARD_BRANCH_DIST = FEXCore::Utils::FEX_PAGE_SIZE * 4;
+  const uint64_t RangeStart = std::min(EntryPoint, Target);
+
+  fextl::map<uint64_t, ScannedInst> Scanned;
+  fextl::vector<WorkItem> Work;
+  Work.push_back({Target, true, false});
+
+  X86Tables::DecodedInst TempInst {};
+
+  while (!Work.empty()) {
+    const auto Item = Work.back();
+    Work.pop_back();
+    uint64_t CurPC = Item.PC;
+    bool AtBlockStart = true;
+
+    InstStream = AdjustAddrForSpecialRegion(LoopInstStream, EntryPoint, CurPC);
+
+    while (true) {
+      auto NextIt = Scanned.lower_bound(CurPC);
+      if (NextIt != Scanned.end() && NextIt->first == CurPC) {
+        break;
+      }
+      if (NextIt != Scanned.begin()) {
+        const auto PrevIt = std::prev(NextIt);
+        if (PrevIt->first + PrevIt->second.Size > CurPC) {
+          return SmallPreScanResult::RejectIntrinsic;
+        }
+      }
+      if (Scanned.size() >= Budget) {
+        return SmallPreScanResult::RejectIntrinsic;
+      }
+      if (!FitsOffset(CurPC) || CurPC >= SectionMaxAddress) {
+        return SmallPreScanResult::RejectUnit;
+      }
+
+      const auto OpMinPage = CurPC & FEXCore::Utils::FEX_PAGE_MASK;
+      const auto OpMaxPage = (CurPC + MAX_INST_SIZE) & FEXCore::Utils::FEX_PAGE_MASK;
+      InstructionSize = 0;
+      BlockInfo.InWritableRange = false;
+      InstInValidatedRange = false;
+      if (OpMinPage == OpMaxPage) {
+        const auto B0 = PeekByte(0);
+        const auto B1 = B0 ? PeekByte(1) : std::nullopt;
+        if ((!B0 || *B0 == 0) && (!B1 || *B1 == 0)) {
+          return (!B0 || !B1) ? SmallPreScanResult::RejectUnit : SmallPreScanResult::RejectIntrinsic;
+        }
+      }
+
+      BlockInfo.InWritableRange = false;
+      InstInValidatedRange = false;
+      const auto Status = DecodeInstructionInto(CurPC, &TempInst);
+      if (Status != DecodedBlockStatus::SUCCESS) {
+        if (Item.IsColdCallReturn && AtBlockStart &&
+            (Status == DecodedBlockStatus::INVALID_INST || Status == DecodedBlockStatus::UNIMPLEMENTED_INST)) {
+          break;
+        }
+        if (Status == DecodedBlockStatus::INVALID_INST || Status == DecodedBlockStatus::UNIMPLEMENTED_INST) {
+          return SmallPreScanResult::RejectIntrinsic;
+        }
+        return SmallPreScanResult::RejectUnit;
+      }
+      if (BlockInfo.InWritableRange) {
+        return SmallPreScanResult::RejectIntrinsic;
+      }
+
+      const uint64_t End = CurPC + TempInst.InstSize;
+      if (!FitsOffset(End)) {
+        return SmallPreScanResult::RejectUnit;
+      }
+      if (NextIt != Scanned.end() && NextIt->first < End) {
+        return SmallPreScanResult::RejectIntrinsic;
+      }
+      if (OverlapsUnit(CurPC, End)) {
+        return SmallPreScanResult::RejectUnit;
+      }
+
+      const auto* Info = TempInst.TableInfo;
+      const auto Handler = Info->OpcodeDispatcher.OpDispatch;
+      const auto Flags = Info->Flags;
+      const bool IsAllowedTrap =
+        TempInst.OP == 0xCC || (TempInst.OP == 0xCD && TempInst.Src[0].IsLiteral() && TempInst.Src[0].Literal() == 0x29);
+
+      if (Handler == &IR::OpDispatchBuilder::UnimplementedOp || Handler == &IR::OpDispatchBuilder::PermissionRestrictedOp ||
+          (Handler == &IR::OpDispatchBuilder::INTOp && !IsAllowedTrap)) {
+        return SmallPreScanResult::RejectIntrinsic;
+      }
+
+      ScannedInst Node {.Size = TempInst.InstSize};
+
+      if (!(Flags & (X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_BLOCK_END))) {
+        Node.NumSuccs = 1;
+        Node.Succ[0] = End;
+        Scanned.emplace(CurPC, Node);
+        CurPC = End;
+        InstStream += TempInst.InstSize;
+        AtBlockStart = false;
+        continue;
+      }
+
+      if (Flags & X86Tables::InstFlags::FLAGS_CALL) {
+        if (Item.IsEntryBlock) {
+          return SmallPreScanResult::RejectIntrinsic;
+        }
+        Node.NumSuccs = 1;
+        Node.Succ[0] = End;
+        Scanned.emplace(CurPC, Node);
+        if (TempInst.OP == 0xE8 && End + TempInst.Src[0].Literal() == End) {
+          CurPC = End;
+          InstStream += TempInst.InstSize;
+          AtBlockStart = false;
+          continue;
+        }
+        Work.push_back({End, false, true});
+        break;
+      }
+
+      if (IsAllowedTrap) {
+        Scanned.emplace(CurPC, Node);
+        break;
+      }
+
+      if (Handler == &IR::OpDispatchBuilder::RETOp &&
+          (TempInst.OP == 0xC3 || (TempInst.OP == 0xC2 && TempInst.Src[0].IsLiteral()))) {
+        Scanned.emplace(CurPC, Node);
+        break;
+      }
+
+      auto CheckBranchTarget = [&](uint64_t BranchTarget) -> SmallPreScanResult {
+        if (BranchTarget >= End && BranchTarget - End >= MAX_FORWARD_BRANCH_DIST) {
+          return SmallPreScanResult::RejectIntrinsic;
+        }
+#ifdef ARCHITECTURE_arm64ec
+        if (RtlIsEcCode(BranchTarget)) {
+          return SmallPreScanResult::RejectIntrinsic;
+        }
+#endif
+        if (BranchTarget < RangeStart || BranchTarget >= SectionMaxAddress) {
+          return SmallPreScanResult::RejectUnit;
+        }
+        return SmallPreScanResult::Accept;
+      };
+
+      if (Handler == &IR::OpDispatchBuilder::CondJUMPOp) {
+        const uint64_t BranchTarget = End + TempInst.Src[0].Literal();
+        if (const auto Res = CheckBranchTarget(BranchTarget); Res != SmallPreScanResult::Accept) {
+          return Res;
+        }
+        Node.NumSuccs = 2;
+        Node.Succ = {BranchTarget, End};
+        Scanned.emplace(CurPC, Node);
+        Work.push_back({End, false, false});
+        Work.push_back({BranchTarget, false, false});
+        break;
+      }
+
+      if (Handler == &IR::OpDispatchBuilder::JUMPOp && TempInst.Src[0].IsLiteral()) {
+        const uint64_t BranchTarget = End + TempInst.Src[0].Literal();
+        if (const auto Res = CheckBranchTarget(BranchTarget); Res != SmallPreScanResult::Accept) {
+          return Res;
+        }
+        Node.NumSuccs = 1;
+        Node.Succ[0] = BranchTarget;
+        Scanned.emplace(CurPC, Node);
+        Work.push_back({BranchTarget, false, false});
+        break;
+      }
+
+      return SmallPreScanResult::RejectIntrinsic;
+    }
+  }
+
+  if (Scanned.empty()) {
+    return SmallPreScanResult::RejectIntrinsic;
+  }
+
+  if (TotalInstructions + Scanned.size() > MaxInst) {
+    return SmallPreScanResult::RejectUnit;
+  }
+
+  // Reject any internal cycle in the scanned callee CFG.
+  fextl::map<uint64_t, uint8_t> Color;
+  fextl::vector<std::pair<uint64_t, uint8_t>> Stack;
+  Color[Target] = 1;
+  Stack.emplace_back(Target, 0);
+  while (!Stack.empty()) {
+    auto& [PC, NextIdx] = Stack.back();
+    const auto& Node = Scanned.at(PC);
+    if (NextIdx >= Node.NumSuccs) {
+      Color[PC] = 2;
+      Stack.pop_back();
+      continue;
+    }
+    const uint64_t SuccPC = Node.Succ[NextIdx++];
+    if (!Scanned.contains(SuccPC)) {
+      continue;
+    }
+    const uint8_t SuccColor = Color[SuccPC];
+    if (SuccColor == 1) {
+      return SmallPreScanResult::RejectIntrinsic;
+    }
+    if (SuccColor == 0) {
+      Color[SuccPC] = 1;
+      Stack.emplace_back(SuccPC, 0);
+    }
+  }
+
+  return SmallPreScanResult::Accept;
+}
+
+bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
+  if (Target == ReturnRIP || Target == EntryPoint || InlineRejected.contains(Target) || Target >= SectionMaxAddress) {
+    return false;
+  }
+  const bool Small = !CTX->InlineCallSite(ReturnRIP);
+  if (Small) {
+    if (!Target || !SmallInlineEnabled || !SmallInlineBudget() || SmallInlineRejected.contains(Target) ||
+        IsSmallInlineNegCached(Target) || BlockInfo.InlinedCalls.contains(Target)) {
+      return false;
+    }
   }
 #ifdef ARCHITECTURE_arm64ec
   if (RtlIsEcCode(Target)) {
     return false;
   }
 #endif
+  if (Small) {
+    const auto Scan = PreScanSmallCallee(Target, ReturnRIP);
+    if (Scan != SmallPreScanResult::Accept) {
+      if (Scan == SmallPreScanResult::RejectIntrinsic) {
+        AddSmallInlineNegCache(Target);
+      }
+      return false;
+    }
+    SmallInlineCandidates.insert(Target);
+  }
   // Whether the callee qualifies is checked once the unit is decoded (CheckInlinedCallees)
   BlockInfo.InlinedCalls[Target].push_back(ReturnRIP);
   BlockInfo.InlinedCallSites.emplace(ReturnRIP, Target);
@@ -1435,8 +1813,27 @@ bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
 }
 
 void Decoder::RejectInline(uint64_t Origin) {
-  if (Origin && InlineRejected.insert(Origin).second) {
+  if (!Origin) {
+    return;
+  }
+  if (IsSmallOnlyCallee(Origin)) {
+    RejectSmallInline(Origin);
+    return;
+  }
+  if (InlineRejected.insert(Origin).second) {
     InlineRetry = true;
+  }
+}
+
+void Decoder::RejectSmallInline(uint64_t Origin, bool CacheIntrinsic) {
+  if (!SmallInlineCandidates.contains(Origin)) {
+    return;
+  }
+  if (CacheIntrinsic) {
+    AddSmallInlineNegCache(Origin);
+  }
+  if (SmallInlineRejected.insert(Origin).second) {
+    SmallInlineRetry = true;
   }
 }
 
@@ -1491,6 +1888,21 @@ void Decoder::CheckInlinedCallees() {
       RejectInline(Origin);
       continue;
     }
+    if (SmallInlineCandidates.contains(Origin)) {
+      for (size_t i = 0; i < Block.NumInstructions; ++i) {
+        const auto& Inst = Block.DecodedInstructions[i];
+        const auto* Info = Inst.TableInfo;
+        const auto Handler = Info->OpcodeDispatcher.OpDispatch;
+        const bool IsAllowedTrap =
+          Inst.OP == 0xCC || (Inst.OP == 0xCD && Inst.Src[0].IsLiteral() && Inst.Src[0].Literal() == 0x29);
+        if (((Info->Flags & X86Tables::InstFlags::FLAGS_CALL) && Block.Entry == Origin) ||
+            (Handler == &IR::OpDispatchBuilder::INTOp && !IsAllowedTrap) ||
+            Handler == &IR::OpDispatchBuilder::UnimplementedOp || Handler == &IR::OpDispatchBuilder::PermissionRestrictedOp) {
+          RejectSmallInline(Origin, true);
+          break;
+        }
+      }
+    }
     const auto& Last = Block.DecodedInstructions[Block.NumInstructions - 1];
     const auto Flags = Last.TableInfo ? Last.TableInfo->Flags : 0;
     if (!(Flags & (FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP | FEXCore::X86Tables::InstFlags::FLAGS_BLOCK_END))) {
@@ -1501,8 +1913,14 @@ void Decoder::CheckInlinedCallees() {
       if (auto Site = BlockInfo.InlinedCallSites.find(End); Site != BlockInfo.InlinedCallSites.end() && Last.OP == 0xE8) {
         // The callee's entry is its own block, and the ret has a return site to go back to
         const auto Callee = FindBlock(Site->second);
-        if (Origin || !Callee || BlockOriginOf(Callee->Entry) != Site->second || !FindBlock(End)) {
+        if (Origin || !Callee || BlockOriginOf(Callee->Entry) != Site->second) {
           RejectInline(Site->second);
+        } else if (!FindBlock(End)) {
+          if (CTX->InlineCallSite(End)) {
+            RejectInline(Site->second);
+          } else {
+            RejectSmallInline(Site->second);
+          }
         }
       }
       // The return site, of an inlined call or of an ordinary one
@@ -1544,20 +1962,40 @@ void Decoder::CheckInlinedCallees() {
     }
   }
 
+  // Skip Small inlining for multi-site targets in the same unit so tiny shared leaves never hit ReloadRIP().
+  for (const auto& [Callee, Sites] : BlockInfo.InlinedCalls) {
+    if (Sites.size() > 1 && SmallInlineCandidates.contains(Callee)) {
+      RejectSmallInline(Callee);
+    }
+  }
+
+  const uint64_t FullBudget = CTX->Config.InlineCalls();
+  const uint64_t SmallBudget = SmallInlineBudget();
   for (const auto& [Callee, Count] : Instructions) {
-    if (Count > CTX->Config.InlineCalls()) {
+    if (IsSmallOnlyCallee(Callee)) {
+      if (Count > SmallBudget) {
+        RejectSmallInline(Callee, true);
+      }
+    } else if (FullBudget && Count > FullBudget) {
       RejectInline(Callee);
+    } else if (SmallInlineCandidates.contains(Callee) && Count > SmallBudget) {
+      RejectSmallInline(Callee, true);
     }
   }
 
   for (const auto& Inst : FetchedInsts) {
-    if (!Inst.Writable || Inst.Address >= EntryPoint) {
+    if (!Inst.Writable || (Inst.Address >= EntryPoint && SmallInlineCandidates.empty())) {
       continue;
     }
     auto It = std::upper_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Inst.Address,
                                [](uint64_t Address, const auto& a) { return Address < a.Entry; });
     if (It != BlockInfo.Blocks.begin()) {
-      RejectInline(BlockOriginOf(std::prev(It)->Entry));
+      const auto Origin = BlockOriginOf(std::prev(It)->Entry);
+      if (Inst.Address < EntryPoint) {
+        RejectInline(Origin);
+      } else {
+        RejectSmallInline(Origin, true);
+      }
     }
   }
 }
@@ -1672,6 +2110,9 @@ void Decoder::FindLoopsNeedingSuspendCheck() {
       }
       const size_t Succ = Succs[Node][Next++];
       if (State[Succ] == 1) {
+        if (Blocks[Node].InlineOrigin && Blocks[Node].InlineOrigin == Blocks[Succ].InlineOrigin) {
+          RejectSmallInline(Blocks[Node].InlineOrigin, true);
+        }
         BackEdges.push_back({Node, Succ});
       } else if (!State[Succ]) {
         State[Succ] = 1;
@@ -1959,6 +2400,7 @@ void Decoder::PruneInlinedBranchDataMasks() {
 }
 
 void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+  LoopInstStream = _InstStream;
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
   // For DiskCache::Store, see CodeMatchesDecoded
@@ -2186,27 +2628,37 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   }
 
   const bool HasInlinedCalls = InlineEnabled && !BlockInfo.InlinedCalls.empty();
-  if (HasInlinedCalls) {
-    CheckInlinedCallees();
-    if (InlineRetry) {
-      // Decode again without the callees that don't qualify. Each round rejects at least one more, and after a few the
-      // unit inlines nothing.
+  if (HasInlinedCalls || HasMultiblockLoopOp) {
+    if (HasInlinedCalls) {
+      CheckInlinedCallees();
+      for (auto& Block : BlockInfo.Blocks) {
+        Block.InlineOrigin = BlockOriginOf(Block.Entry);
+      }
+    }
+    if (!InlineRetry && !SmallInlineRetry) {
+      FindLoopsNeedingSuspendCheck();
+    }
+    if (InlineRetry || SmallInlineRetry) {
+      // Decode again without the callees that don't qualify. Small rejections have their own retry budget and never
+      // count against MaxInlineRetries or disable listed FEX_INLINECALLSITES.
       constexpr uint32_t MaxInlineRetries = 8;
+      constexpr uint32_t MaxSmallInlineRetries = 8;
       auto Rejected = std::move(InlineRejected);
-      const auto Retries = InlineRetries + 1;
+      auto SmallRejected = std::move(SmallInlineRejected);
+      const uint32_t NextInlineRetries = InlineRetries + (InlineRetry ? 1 : 0);
+      const uint32_t NextSmallRetries = SmallInlineRetries + (SmallInlineRetry ? 1 : 0);
+      const bool KeepInline = InlineEnabled && NextInlineRetries < MaxInlineRetries;
+      const bool KeepSmall = SmallInlineEnabled && NextSmallRetries < MaxSmallInlineRetries;
       SetupDecodeInstructionsAtEntry(Thread, EntryPoint, MaxInst);
       InlineRejected = std::move(Rejected);
-      InlineRetries = Retries;
-      InlineEnabled = Retries < MaxInlineRetries;
+      SmallInlineRejected = std::move(SmallRejected);
+      InlineRetries = NextInlineRetries;
+      SmallInlineRetries = NextSmallRetries;
+      InlineEnabled = KeepInline;
+      SmallInlineEnabled = KeepSmall;
       DecodeLoop(_InstStream, GuestSizePause);
       return;
     }
-    for (auto& Block : BlockInfo.Blocks) {
-      Block.InlineOrigin = BlockOriginOf(Block.Entry);
-    }
-  }
-  if (HasInlinedCalls || HasMultiblockLoopOp) {
-    FindLoopsNeedingSuspendCheck();
   }
 
   BlockInfo.TotalInstructionCount = TotalInstructions;
@@ -2282,8 +2734,12 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   InvalidBlocks.clear();
   CurrentOrigin = 0;
   InlineRejected.clear();
+  SmallInlineCandidates.clear();
+  SmallInlineRejected.clear();
   InlineRetry = false;
+  SmallInlineRetry = false;
   InlineRetries = 0;
+  SmallInlineRetries = 0;
   HasMultiblockLoopOp = false;
 
   TotalInstructions = 0;
@@ -2319,11 +2775,12 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   EntryBlock = true;
   FinalInstruction = false;
 
-  // GW2 on Mac (jdrly/gw2-on-mac#408): not with the disk cache or code caching, which would have to store a unit that
-  // starts below its entry, and only where multiblock decoding can reach the callee
-  InlineEnabled = CTX->Config.InlineCalls() && CTX->Config.Multiblock() && BlockInfo.Is64BitMode && this->MaxInst > 1 &&
+  // GW2 on Mac (jdrly/gw2-on-mac#408, #528, #533): not with the disk cache or code caching, which would have to store
+  // a unit that starts below its entry, and only where multiblock decoding can reach the callee.
+  InlineEnabled = CTX->AnyInliningEnabled() && CTX->Config.Multiblock() && BlockInfo.Is64BitMode && this->MaxInst > 1 &&
                   !CTX->DiskCache.IsReadingDiskCache() && !CTX->DiskCache.IsWritingDiskCache() && !CTX->GetCodeCache().IsGeneratingCache &&
                   !EnableCodeCaching() && !EnableCodeCacheValidation();
+  SmallInlineEnabled = InlineEnabled && CTX->Config.InlineCallsSmall() != 0;
 }
 
 } // namespace FEXCore::Frontend

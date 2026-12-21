@@ -1530,6 +1530,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
   // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
   Thread->FrontendDecoder->ResetExecutableRangeCache();
+  Thread->FrontendDecoder->ClearSmallInlineNegativeCache();
 
   if (Thread->LookupCache->InvalidateCacheRange(Start, Length)) {
     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
@@ -1605,8 +1606,8 @@ void ContextImpl::AddThunkTrampolineIRHandler(uintptr_t Entrypoint, uintptr_t Gu
 }
 
 void ContextImpl::LoadInlineCallSites(uint64_t ImageBase, uint64_t ImageSize) {
-  // GW2 on Mac (jdrly/gw2-on-mac#408): the call sites a sampler session found hot. A list that is configured but can't be
-  // used leaves the set empty, so nothing inlines and the code can't grow past what the list allowed.
+  // GW2 on Mac (jdrly/gw2-on-mac#408, #533): the call sites a sampler session found hot. A list that is configured but
+  // can't be used leaves the set empty, so listed InlineCalls inlines nothing (FEX_INLINECALLS_SMALL works standalone).
   const auto& Path = Config.InlineCallSites();
   if (!Config.InlineCalls() || Path.empty()) {
     return;
