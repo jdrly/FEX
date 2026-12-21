@@ -174,8 +174,8 @@ env:
   MACH9_COMMIT: 59ead2ede92fcf92b343f36fb065128b18b4fccd
   FEX_SMOKE_SHA256: 1a2f3d6fbf372bfe710a06ed865ec989bbb0dac0cbcae7824d3ed600c3645b1a
   # jdrly/wine's ntdll.so with WINE_HEAT_APFLG=1 (jdrly/gw2-on-mac#463), for positive APFLG activation tests (#397)
-  WINE_APFLG_COMMIT: 936e59e5d20054f68506a3be5b87d720899e1ead
-  WINE_APFLG_SHA256: 77cde3602ed063d1784cb24d4578ec57838b52ef3eb164fd6a5f90c631232c04
+  WINE_APFLG_COMMIT: 6535dac62a54db5c95a349952a44ba37a8a4316c
+  WINE_APFLG_SHA256: ff7baa6abee3618abdd2e8403163ce5949d21cd786cf250cc42b29ade461801b
   CORE_RUNNER: &core_runner ubuntu-24.04-arm
 
 defaults:

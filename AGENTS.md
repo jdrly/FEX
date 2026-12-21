@@ -26,7 +26,7 @@ nothing, so the rule doesn't stop work here. What it does mean:
 - `macos-patched` and `main` mirror athei/FEX and get nothing of mine.
 - The fork has exactly athei/FEX's tags, plus lightweight tags of mine that name an engine's
   commit (`engine-0.3.1` is `9d4fa4b46b1`, `engine-0.4.0` is `597e7ccbedd`, `engine-0.7.0` is
-  `7cfbcc683c8`). I never make an
+  `7cfbcc683c8`, `engine-0.8.1` is `a51beb137fe`). I never make an
   annotated tag here. `git describe --abbrev=7` goes into every built file (`CMakeLists.txt`,
   `GIT_DESCRIBE_STRING`) and it reads annotated tags only, so an annotated tag of mine would
   change the build. No tag of FEX-Emu/FEX is ever fetched into the fork either. I check that
