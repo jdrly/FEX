@@ -218,6 +218,11 @@ namespace DiskCache {
       return Validation;
     }
 
+#ifndef _WIN32
+    void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread);
+    void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child);
+#endif
+
     // Before the process ends and kills the writer wherever it is: waits for the store in progress and stops using the
     // cache, so that no thread needs a lock the writer may hold. Resume undoes it.
     void Pause();
@@ -264,7 +269,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 78;
+  static constexpr uint16_t FormatVersion = 79;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

@@ -1,8 +1,35 @@
 # My FEX fork as a patch series
 
 - Fork: jdrly/FEX, branch `gw2-on-mac`.
-- Base: athei/FEX `7cfbcc683c86a9f239e076437afb44e89a1e3903`, Mach9 v0.7.0
-  (`FEX-2610-392-g7cfbcc6`).
+- Base: athei/FEX `a51beb137fe357bd724a40a4fb5077601fed89fa`, Mach9 v0.8.1
+  (`FEX-2610-397-ga51beb1`).
+
+## Mach9 v0.8.1, 2026-12-21
+
+I rebuilt the 35 commits of my v0.7.0 series through `0f0de2816fe` (#55). All 34 carried
+commits replayed onto `a51beb137fe` with zero conflicts, and `processor-count` came out empty
+because Mach9 v0.8.1 carries upstream `9e159d335`, so I dropped that topic. I kept the v0.7.0
+line through `0f0de2816fe` reachable as the second parent of a move merge. For the next replay
+I start at `a51beb137fe` and skip the old line in the machine blocks.
+
+- Between `7cfbcc683c8` and `a51beb137fe`, upstream moved from FEX-2612 to FEX-2612.1
+  (Linux-only `DiskCache::LockBeforeFork`/`UnlockAfterFork`, Steam temp folder guard, CPU
+  processor count fix `9e159d335`, docs version line) and added `9d3a4697f` in
+  `InvalidationTracker::QueryExecutableRangeLocked` to clamp non-writable ranges against RWX
+  intervals below the address as well as above it. That strictly tightens `Frontend.cpp`'s
+  `EnsureBytesReadable` and `PreScanSmallCallee` writability checks with no conflict against my
+  fork topics.
+- I updated `.github/workflows/gw2.yml` for Mach9 v0.8.1 pins (`a51beb137fe`,
+  `FEX-2610-397-ga51beb1`, `59ead2ede92` and its `smoke/fex.c` adding `validated_page_below`
+  and `processor_count`). Because Mach9 v0.8.0+ places the installed Wine tree under
+  `wine/wine.app/Contents/SharedSupport/wine` with top-level `bin`, `lib` and `share` symlinks,
+  selective engine extraction now reads inside `wine.app` with `--strip-components 5`.
+  `LLVM_MINGW_VERSION` (20261117), `MACOSX_DEPLOYMENT_TARGET` (27.0) and `build-fex.sh` flags
+  are unchanged.
+- I kept the engine's 113 listings (unchanged from v0.7.0) and my 11 option probes under
+  `unittests/InstructionCountCI/FEXOpt/`. My final disk cache bump sets `FormatVersion` and all
+  124 listings to 79, above the engine's 59 and my previous 78, so v0.7.0 caches never mix with
+  v0.8.1's `InvalidationTracker` RWX range change.
 
 ## After Mach9 v0.7.0
 
@@ -278,171 +305,278 @@ My workspace's replay script reads these blocks by their fence label. Paths are 
 matches `/` too, and the first rule that matches wins.
 
 ```series-topics
-3d2c6f343c6290d87e1884a070be46acf3dfe607 kept-0.4.0-history
-9c3053478cf1bb4845442c2eb117d7e4dd22aecf kept-0.4.0-history
-4d6a835796588972ed0b53de99eae7ad7f1abb91 kept-0.4.0-history
-cd72028a4128dd751e555b2b7dcf52fb4e2b0693 kept-0.4.0-history
-fb8eea202d42935539b38e56dd0571bd3b49f04b kept-0.4.0-history
-a6254f3e21648e433c34c9fef60c72afc20ac6e8 kept-0.4.0-history
-6668c5d85af88b79b7c6a4b8950525367e034609 kept-0.4.0-history
-a262e8898f17f5dab8d608d071c5347aff06177d kept-0.4.0-history
-7a75972740d311f73674450cb2e6417077726007 kept-0.4.0-history
-01c51880d3f7731b2d548d34dc1e362c63666767 kept-0.4.0-history
-42f6edd218f23ec1340494a90f52295b868a434b kept-0.4.0-history
-9d8265d665161e5768ac228c850eb8a9a23957b3 kept-0.4.0-history
-9457b9791ba9e8f418a94ef4bea2cdf00a044d48 kept-0.4.0-history
-cb000cbf19d25bce8800474da2a7712d80f2b6b5 kept-0.4.0-history
-1e18f6953ab73b6c85659b4ae2d82cf3de7fc53a kept-0.4.0-history
-6ae5ff672317f8d85d27749ec5186503377030ac kept-0.4.0-history
-d34fd5903b124b3652ef3301c23751ab3dfbb625 kept-0.4.0-history
-0433ca10ac903963c34a2893241abc8ac0214f2a kept-0.4.0-history
-854dc0a9da198cfbdb9d0362f1b2e3bf284466b1 kept-0.4.0-history
-334179bad5df030cb08a078393bb1279b70b1932 kept-0.4.0-history
-a2e25513abd481ef19005650facc893fcedaaa92 kept-0.4.0-history
-fa4f65e2546931869554029cdf1472b49afb6863 kept-0.4.0-history
-d54818145c30f309550ec622de61062abb3fae74 kept-0.4.0-history
-d5e817b25cb693f77b7c2901239820a75099ee66 kept-0.4.0-history
-7b09d36d033f7419004aa6106bb448260a90498f kept-0.4.0-history
-d05c0bac4bc0290b00280643e9708a5f5e95b38a kept-0.4.0-history
-1ee735d48caba9da69782a50bfb804dd11c7eb21 kept-0.4.0-history
-a8de48229ebd48574c56b3c2bb3e6ac9a73688c9 kept-0.4.0-history
-02855c67a94a6d2e66609edf8105c3d58f0f6236 kept-0.4.0-history
-ad0929c4c90cf76635b2d308aa70c4434d3c7353 kept-0.4.0-history
-fd6399bfa06c6c8f2f8fe80e923ca244233e5f88 kept-0.4.0-history
-7d33fe02c346d7995bad1bc6b8326dc02cf44849 kept-0.4.0-history
-61c4904638cdd92c80aef532a394f33ab744b423 kept-0.4.0-history
-551999a36b71fd619a2dffc7ff2fe8d1b00c87da kept-0.4.0-history
-57c7077f176038dc0c4ebb346530fe7dce75ac09 kept-0.4.0-history
-5a3f17aa73269cc59bc4897e561d2f8d6b82b650 kept-0.4.0-history
-e335ad8c816a3c83f1d8c0880d96f1cd8e458b27 kept-0.4.0-history
-56d0e901976c6e55c861cfb5f65d8b553b05f275 kept-0.4.0-history
-45b86a0c4bc974115330ab1168918e81c802a91a kept-0.4.0-history
-2fcc94a88511ddd5d2c0b84eb2a36f1d06577393 kept-0.4.0-history
-d3d73f6737b42a0d6820c190ab99333c750e9873 kept-0.4.0-history
-bd0dc0ae9b4bd4f3016b15789f13e7ee5fd95a59 kept-0.4.0-history
-9b2a5331e52ea9f18f9dbea54511f13d4ffba70b kept-0.4.0-history
-b2ae272d45c853cf1b8f4e03a64bea4071de618e kept-0.4.0-history
-e2e497a4f5f6001c000c4b37453decb0539731ee kept-0.4.0-history
-3119da6ddc9ae6b4f808890adbfbc1493ea7cb29 kept-0.4.0-history
-ddf3ea74f428c54e352cdd8635a94208eadd3e12 kept-0.4.0-history
-3f54eb4d2f3b3879cbf03755af64082b5e6012af kept-0.4.0-history
-e783b860f0a1da5dde091ac00242f815614afa29 kept-0.4.0-history
-597e7ccbedd2b88a19c575bbad2538da447e6c3d kept-0.4.0-history
-2f1eb20b65e0b663ce9c833d1fca2b493c329509 kept-0.4.0-history
-c6f7845f344fbf48757682ac2b5714b85910a439 kept-0.4.0-history
-55d309b97d91ab2a9890f791cfc772a5799d47f4 kept-0.4.0-history
-3cf2f6951c59e11bfed93dd550c2ed5b47076048 kept-0.4.0-history
-a1bfd4fad41b94562640b22c97fb21a6f9ab6c80 kept-0.4.0-history
-c3bbf11bc816b445a2543ffb9f51b76a90dbe2c6 kept-0.4.0-history
-e41915d5a085611941e40083b8d7e1e1c564adf5 kept-0.4.0-history
-00794d3e07e3e41ea0d1b5abaa98c55cdc344558 kept-0.4.0-history
-f05f8d5b133f1b0d58848fa82ba6f338274bb951 kept-0.4.0-history
-9d4fa4b46b1d8d834462a540539f37528883eec4 kept-0.4.0-history
-bff3f7c3686b376a03d6c5700ecaf947008ca2e8 kept-0.4.0-history
-3fcc436a6df3272aca7f1cdf43653d6aa9edbb44 kept-0.4.0-history
-0bea04486a30797de23f95e6e9002b135a771206 kept-0.4.0-history
-d06061da09f1136d3119613b0acd7157067c46ff kept-0.4.0-history
-35a3c305f01ef0f622ef22a5c387e2a0ad0608ac kept-0.4.0-history
-b9e412fdafc6d87a9221588d28dcb05fc361e60b kept-0.4.0-history
-c2e25accebcbdc41b9be06f8b8f87df00b3b737f kept-0.4.0-history
-9fde333b9012df6b37f99378fed09f992eb9ea5e kept-0.4.0-history
-fc6952e3c5d07212667524751a5356879c81f7c8 kept-0.4.0-history
-f1fa75f8fa1f8c61cf0ca9b84bf9629758355ba4 kept-0.4.0-history
-b183e58ab648b39d01d8748d5ea9f5084c0727f1 kept-0.4.0-history
-b14e778e1a9d8efc83d3322c7ae4e1bcadfee4d3 kept-0.4.0-history
-f6b619e72b9f6fc6560307d130888336a962fc85 kept-0.4.0-history
-02b23da05229ac68595d84b3c0bbd4918999fe14 kept-0.4.0-history
-da1f65621a17b42ebcd72053a5df3a3616f11770 kept-0.4.0-history
-8986239c391bf91da36743faade6a3cf03a874c5 kept-0.4.0-history
-b077bcdbd341774d2513683a8af7c532ae960a0d kept-0.4.0-history
-f81e02ef06e2864319cfc40a021fadd154b5d607 kept-0.4.0-history
-d7020b77e16cc88da509562b571d54d637297578 kept-0.4.0-history
-a6e9a772128c7eea3f8c5ac70f56c3554dffe8b4 kept-0.4.0-history
-5ee7f94bb3a4f483dca5df47ffa1b7389a9c758d kept-0.4.0-history
-e6798172a2317cf9a2ca6f50d438218bc2b27553 kept-0.4.0-history
-c7daf3b91bddfbcf99e25fc0adc2fdfb06470382 kept-0.4.0-history
-b9472890fab9d7e99ce90c1367c3ebc950c347ef kept-0.4.0-history
-ead36f2f3e375acb97dad59f26a072b6d3fe8324 kept-0.4.0-history
-0f5ed73f212835bb7acf42968749bb7aa5d6d393 kept-0.4.0-history
-a62f9541e509ebd33e0d2e4c97250c00c375bd17 kept-0.4.0-history
-4bbce871af5f6b7eb1e44260ebe663fe3591fc25 kept-0.4.0-history
-06a94ddc22ee5fcd18c4d40205b321e30d4f519f kept-0.4.0-history
-6cf9467fffe8379ce94bdf01cafb1839e5e3d8eb kept-0.4.0-history
-d6d07750270d23605ddbdd19e97a27a2abae9b6e kept-0.4.0-history
-44967b1eb59de10c15d532f43f719d8d4e7ec0c9 kept-0.4.0-history
-10dc2c98600f18149092641858451c1f41a347c8 kept-0.4.0-history
-07403843f028029279fbeedcd64e41f9fbedca16 kept-0.4.0-history
-1e6c2d51e55011c027c5699a0b156faa1e9b2231 kept-0.4.0-history
-591aa244bbffb9b10b5831fdf28617558cc3bc13 kept-0.4.0-history
-411cf2c59bd55e6969d89619114971e02e32a86b kept-0.4.0-history
-97d0dab86a876eb2fd0f6aa9978b25bf918791cb kept-0.4.0-history
-ff25667bcf89166bfdcd4d0bc5bc6305bd9e6bc4 kept-0.4.0-history
-9886b58f5407362f54c49cbc677275832d106816 kept-0.4.0-history
-5426a51cde20ccea3bd7bcaf868adca0cc5e5cc5 kept-0.4.0-history
-40b4e34eac7f0658e38543d66455c5cb4d1c8fed kept-0.4.0-history
-2fd6673ddefe6be798e2d58770c8514c65b37ccf kept-0.4.0-history
-2dcc85eab384ef897797d15e55d4e37222495924 kept-0.4.0-history
-d119be7878c0b186e5ffc18169e9b32fdb159945 kept-0.4.0-history
-8a969bc741516acd88e7a14b29abb93cc61a8fd1 kept-0.4.0-history
-52cb7a24b38e001f1b76faf44c7495f2cb28d7aa kept-0.4.0-history
-9b0d320f50ea20bb43c30cd2daed76b7a89f2b41 kept-0.4.0-history
-dffbd2aa56cb48637b003935761382db8eb17821 kept-0.4.0-history
-a4aa2cd5a595033b47796dd65351fc1b3ff899da kept-0.4.0-history
-3e0bd23b8c01ee2783c282931363b2f2d12cc093 kept-0.4.0-history
-537a2281c8245ae12a6d9b67101b629226dc0410 kept-0.4.0-history
-3863eae771282ae33add637166d4ee9a81a1ed5f kept-0.4.0-history
-9085ab554ece21175466940e7e9c199469ab9b7d kept-0.4.0-history
-0db2675ee9dcd363ad8642a48366185146dc125c kept-0.4.0-history
-c990d7eeaa000e6411de10e76d851b9a99c8dc7c kept-0.4.0-history
-1319fff81d895d811ea4273c2cba9ac0466eb76c kept-0.4.0-history
-3f2c96ce6087d93f9260002e8979ceea70585e79 kept-0.4.0-history
-467926713f884110ae601f5b422ba6d6365c5b1b kept-0.4.0-history
-67c408b04247db0432f285cd237642aa2583c0ef kept-0.4.0-history
-25d1cdf8647dcda3e98c6186e0c89095cd6cc5c9 kept-0.4.0-history
-74ed19b7d8b438e93e70eea72c0bf946b4c46f5f kept-0.4.0-history
-f39e65aea27531b6487709055747f5ea43a8cac1 kept-0.4.0-history
-56ce5d73e3bdb39a91c22a3dbae733b583202aa9 kept-0.4.0-history
-cb52de185249f8cbbb6f8c2e078d2b2008ac2539 kept-0.4.0-history
-0fb06835d146e17523702d2598fe24636ce8224f kept-0.4.0-history
-08219fc39c37a41870e55a626c369dd91b604ed8 kept-0.4.0-history
-a7b8d6fde18acb0dd56b47748ec89c3eee2619b6 kept-0.4.0-history
-dc66ec4a38ea31ecd733915b644a9d363f005e32 kept-0.4.0-history
-d8fab21bfaab831b7e66a8440614a4c8f7bbe2a3 kept-0.4.0-history
-c061ff7057fd1d477868935ffd40ab9c67254ff5 kept-0.4.0-history
-432dfaba616554379b05ab34381257d8d22d1e4e kept-0.4.0-history
-adf45136d4da95e3a474ea0c05a910733f6773a7 kept-0.4.0-history
-46a21859b5424dc1a64057a5a0f898287f091d41 ci
-010029c6743e3b7f7c44fcc1f62964cefe82e008 options
-ca60cb37fec3e147bb7b9e938e7cd850080f55d1 counters
-74ba015bb61d9c7677671b1229f83d58548e18a4 docs
-d2ff2e9e103dc9280985824093ea5e4b5cac55cb tests
-56690083252859934f9551824e9a59e667e7c021 code-buffer
-f74800ade65df97e82defeb5e1aa98826a34bdfb tso-syscalls
-438599e34b36e56245522e59a86d2315d2c5882b block-lookups
-f79560410be779ecb5f26d983f9c6c8bf1340ce5 entry-compile-lock
-5198e51227e13d9ac262ff33eb014c1742118c8a codegen-cuts
-86e34df3840a3c38fca7b785f3e09e07a0daffc5 avx-hide
-c2b97b7c1e614ff931d421a99b7b81df5c86dbb0 singlestep-fix
-2ab5fb741cfd7e7ed75117d43e0309b34aadd8e6 suspend-fix
-972b8226dccbbbaa99284fdf211e4c4f926f2ed0 return-lookup
-fe166e1accacdd3909a291a66f4df8cda0918168 guest-address-literal
-70a03e185df517bda610c3b0a6291d08015121b8 exit-fpcr
-0361d03f7128178f6766011fe850eb2505c35938 branch-fold
-29c5cdfc7deb0f99727714f8a79f6e2b5f73aabd return-site-suspend
-ea8dbd0178e93a2d2d1658ea6a60e13a33b8f6bd abi-flags
-7febf09a428938d954fd01b1cb79b6f2b64ae52b lookup-cache-unmark
-a6bd940a6569cc60fe1b303e781f2acfea751b43 exit-doorbell
-2efaa07c0565ba7d6efd2339dd9a90e4548aefcb inline-calls
-a5b0fd73bbecce94e1a86aedd8b9513dfef79511 memcpy-tail
-8719d3bae3250d86b8857f6477156caa7694f1a5 bittest-fold
-8715153f73902f10b100981c119566676a8e8932 copy-prop
-28c39ac24146e1ac9359480da9ddfb8c70bf267b inline-ret-elide
-a1b9c24ac59ca3d777952622ce3ddeb02bc7876d singlestep-fix
-1c223de0ef57c0088a55356d0052e1a56ac1cafc indirect-call-cache
-fa442d8a12f83fca7a27db65f9b541b9f9613306 suspend-no-poll
-fdcd0449bfa685f5af1dd0f43f1d7a7144c4cb2d apple-apflg
-232b383c3b1fc51fe417af9ba8740fcdf607b868 processor-count
-22d5d865193d1ba58ae1c9448512ed8099479cce inline-calls
+f7470bacd47111fe2152e8248c69743d3a7d2e30 kept-0.7.0-history
+f9a55bff498f16ad1a4fb8711669d53255bf0fb0 kept-0.7.0-history
+e9e5bb6615f73f7c0b937af59aa126a6752f1477 kept-0.7.0-history
+46b691c62f124b892d76100d39b947934fb62984 kept-0.7.0-history
+ae206ee1b44505f07165ca72b425e5a6058b1afb kept-0.7.0-history
+88bffcf13d1af3c0ec51d9b30a1d2a57d991e480 kept-0.7.0-history
+c81e41685b00399ed263c284e844814a37f8a250 kept-0.7.0-history
+45a2889567fa1040c5da53b93caefd9ed6916e0f kept-0.7.0-history
+578bbfd82ddda6e20636db29cf5767743d225fe0 kept-0.7.0-history
+9737074586d52c9ed105731a3af38368641883c3 kept-0.7.0-history
+6a22a21b40992cea15723114f794d3d3d85139c5 kept-0.7.0-history
+fee38d935790ff99abe57001343c3ed629fb56d4 kept-0.7.0-history
+f77c5b79a8ee391f8dcf7406d3f3b7584335ee1a kept-0.7.0-history
+541a2216e62bbc1228ec5830987b9b27490029a3 kept-0.7.0-history
+98d646789e9e1c36c1bfcdb6c01cb2f48dcfccd2 kept-0.7.0-history
+b3ff06bd17badcbd528b55329ac839d33a4278cc kept-0.7.0-history
+c6db10c42b58841e63af1261973a070904fc81ee kept-0.7.0-history
+acb4bf2b7bc2fcdacb0fe331f6ca227201fb4911 kept-0.7.0-history
+f14afa80c4c253281ae7c26eceb3a26ad266245c kept-0.7.0-history
+53677279de861af361a622b7301a96b9bf295657 kept-0.7.0-history
+130d575ed9944bb2e3a1da77c52033fb727873da kept-0.7.0-history
+1ac4165f7de7934faa7936f894a82103f7f59039 kept-0.7.0-history
+7b2381dc45067666375b41ab8746c1d1d065b0e1 kept-0.7.0-history
+b7f57f7cfa49d343a8d4a2b3ef7a078ba3a1842b kept-0.7.0-history
+732f2c2d4a7e81f330cd644cfb58dd2381b11bef kept-0.7.0-history
+38b322fbea80dea446d0030264681508c25172c5 kept-0.7.0-history
+0ffbeee2311c0dbacb14e7dc6f680eeaa7383d2e kept-0.7.0-history
+64c0a7019cd269da1537383045acaa1b89d7dda7 kept-0.7.0-history
+4f06c749c0b66ac71b08c52a271394ff006f4e67 kept-0.7.0-history
+cdef8cda703f22b9399db44b32f53f089324e2e1 kept-0.7.0-history
+85e017bdafbe0bed4462f5c971086fb260c53a9d kept-0.7.0-history
+d5378e58d995a0394ddf26f31b9debdf976ec75d kept-0.7.0-history
+e7c0626f8d3571501423af4bf54528671dce82fa kept-0.7.0-history
+20fc5ec60d6102442ee31efa7ca6b174ed227792 kept-0.7.0-history
+a86dbf7c1a3571dfef1232dbd309c35183b4abcc kept-0.7.0-history
+a416060047c58c5aed00cff42f8154dcd428e3f2 kept-0.7.0-history
+eba962806f6c4838320eb3e0fbab91d3fdcd9b63 kept-0.7.0-history
+7bfdf4c96cc4d24bbb48e3402f52bcd57fffd122 kept-0.7.0-history
+b585ba9b855037efaa82ee56ee4144187479c86c kept-0.7.0-history
+cf3c977f74c72e56ea287771d60f6daa28595c29 kept-0.7.0-history
+040d153e53790d628e314801a6be2eb56d280193 kept-0.7.0-history
+cef4edbd41630cc510e9d5c620b592f9e5bae231 kept-0.7.0-history
+a5e7c3f22020fd5c4b06b1507b22e304d6f33a61 kept-0.7.0-history
+9ec4beef1f8da137d19cd723fe83565677cfb8c9 kept-0.7.0-history
+25c880532356ed2c10d477adb22fc8a289575560 kept-0.7.0-history
+89d0a18af71afc89db5373d1ccc58b326c48502c kept-0.7.0-history
+eb31374331813318735f3379b32f789181b68aab kept-0.7.0-history
+b6a7eb3a5966b3cd79d683c23a711e3d84eb8e69 kept-0.7.0-history
+406a5dbffb3f3f32cf1f0a79f94ea3c4c639f777 kept-0.7.0-history
+f7effd031e0d6c16018283ea2f9b0d628dcbdb98 kept-0.7.0-history
+3119c52a1746c0ee404f7c324c6f7fc9d3e89325 kept-0.7.0-history
+875295220bb52e1b73d6ee123b583122cd7e1925 kept-0.7.0-history
+79b8f3a5145883a12efd1c267025ce86e326c3ea kept-0.7.0-history
+5ba3db130bd32fc04294579a763b6ee6c79af789 kept-0.7.0-history
+8ac6678339bbe9bcbc05a87e214e8b68b99f5307 kept-0.7.0-history
+e96da3e60aa940d962ac222508f26ec70094008a kept-0.7.0-history
+e08bd8efe9bf23a4ea4dee7ab793e7bf7ec03194 kept-0.7.0-history
+b6862599ec977905d4214b8c6966e1931cce815c kept-0.7.0-history
+237d6460a3e140a206fe7ef30c5252b71b721a35 kept-0.7.0-history
+6ebc3b498754305a85686dcf552d9f31f2a86889 kept-0.7.0-history
+3933d04a0c26c29c026368e2b04b9d38f883f400 kept-0.7.0-history
+7cfbcc683c86a9f239e076437afb44e89a1e3903 kept-0.7.0-history
+46a21859b5424dc1a64057a5a0f898287f091d41 kept-0.7.0-history
+010029c6743e3b7f7c44fcc1f62964cefe82e008 kept-0.7.0-history
+ca60cb37fec3e147bb7b9e938e7cd850080f55d1 kept-0.7.0-history
+74ba015bb61d9c7677671b1229f83d58548e18a4 kept-0.7.0-history
+d2ff2e9e103dc9280985824093ea5e4b5cac55cb kept-0.7.0-history
+56690083252859934f9551824e9a59e667e7c021 kept-0.7.0-history
+f74800ade65df97e82defeb5e1aa98826a34bdfb kept-0.7.0-history
+438599e34b36e56245522e59a86d2315d2c5882b kept-0.7.0-history
+f79560410be779ecb5f26d983f9c6c8bf1340ce5 kept-0.7.0-history
+5198e51227e13d9ac262ff33eb014c1742118c8a kept-0.7.0-history
+86e34df3840a3c38fca7b785f3e09e07a0daffc5 kept-0.7.0-history
+c2b97b7c1e614ff931d421a99b7b81df5c86dbb0 kept-0.7.0-history
+2ab5fb741cfd7e7ed75117d43e0309b34aadd8e6 kept-0.7.0-history
+972b8226dccbbbaa99284fdf211e4c4f926f2ed0 kept-0.7.0-history
+fe166e1accacdd3909a291a66f4df8cda0918168 kept-0.7.0-history
+70a03e185df517bda610c3b0a6291d08015121b8 kept-0.7.0-history
+0361d03f7128178f6766011fe850eb2505c35938 kept-0.7.0-history
+29c5cdfc7deb0f99727714f8a79f6e2b5f73aabd kept-0.7.0-history
+ea8dbd0178e93a2d2d1658ea6a60e13a33b8f6bd kept-0.7.0-history
+7febf09a428938d954fd01b1cb79b6f2b64ae52b kept-0.7.0-history
+a6bd940a6569cc60fe1b303e781f2acfea751b43 kept-0.7.0-history
+2efaa07c0565ba7d6efd2339dd9a90e4548aefcb kept-0.7.0-history
+a5b0fd73bbecce94e1a86aedd8b9513dfef79511 kept-0.7.0-history
+8719d3bae3250d86b8857f6477156caa7694f1a5 kept-0.7.0-history
+8715153f73902f10b100981c119566676a8e8932 kept-0.7.0-history
+28c39ac24146e1ac9359480da9ddfb8c70bf267b kept-0.7.0-history
+a1b9c24ac59ca3d777952622ce3ddeb02bc7876d kept-0.7.0-history
+1c223de0ef57c0088a55356d0052e1a56ac1cafc kept-0.7.0-history
+fa442d8a12f83fca7a27db65f9b541b9f9613306 kept-0.7.0-history
+fdcd0449bfa685f5af1dd0f43f1d7a7144c4cb2d kept-0.7.0-history
+232b383c3b1fc51fe417af9ba8740fcdf607b868 kept-0.7.0-history
+17af5999c06fe49a1508e68adb50b9be102a4dc0 kept-0.7.0-history
+7eeacd61aa4adfb2f0217d5b3db3c9fb0b30ddbc kept-0.7.0-history
+97118a586b6388e7ac62f087523fbd0e130e3bf4 kept-0.7.0-history
+22d5d865193d1ba58ae1c9448512ed8099479cce kept-0.7.0-history
+d998f0eb88e4cc85cd0e4e0f6d33255a13669cb2 kept-0.7.0-history
+da9dc352f89b4adefc6c7c0fa1215cba4f4f9975 kept-0.7.0-history
+3d2c6f343c6290d87e1884a070be46acf3dfe607 kept-0.7.0-history
+9c3053478cf1bb4845442c2eb117d7e4dd22aecf kept-0.7.0-history
+4d6a835796588972ed0b53de99eae7ad7f1abb91 kept-0.7.0-history
+cd72028a4128dd751e555b2b7dcf52fb4e2b0693 kept-0.7.0-history
+fb8eea202d42935539b38e56dd0571bd3b49f04b kept-0.7.0-history
+a6254f3e21648e433c34c9fef60c72afc20ac6e8 kept-0.7.0-history
+6668c5d85af88b79b7c6a4b8950525367e034609 kept-0.7.0-history
+a262e8898f17f5dab8d608d071c5347aff06177d kept-0.7.0-history
+7a75972740d311f73674450cb2e6417077726007 kept-0.7.0-history
+01c51880d3f7731b2d548d34dc1e362c63666767 kept-0.7.0-history
+42f6edd218f23ec1340494a90f52295b868a434b kept-0.7.0-history
+9d8265d665161e5768ac228c850eb8a9a23957b3 kept-0.7.0-history
+9457b9791ba9e8f418a94ef4bea2cdf00a044d48 kept-0.7.0-history
+cb000cbf19d25bce8800474da2a7712d80f2b6b5 kept-0.7.0-history
+1e18f6953ab73b6c85659b4ae2d82cf3de7fc53a kept-0.7.0-history
+6ae5ff672317f8d85d27749ec5186503377030ac kept-0.7.0-history
+d34fd5903b124b3652ef3301c23751ab3dfbb625 kept-0.7.0-history
+0433ca10ac903963c34a2893241abc8ac0214f2a kept-0.7.0-history
+854dc0a9da198cfbdb9d0362f1b2e3bf284466b1 kept-0.7.0-history
+334179bad5df030cb08a078393bb1279b70b1932 kept-0.7.0-history
+a2e25513abd481ef19005650facc893fcedaaa92 kept-0.7.0-history
+fa4f65e2546931869554029cdf1472b49afb6863 kept-0.7.0-history
+d54818145c30f309550ec622de61062abb3fae74 kept-0.7.0-history
+d5e817b25cb693f77b7c2901239820a75099ee66 kept-0.7.0-history
+7b09d36d033f7419004aa6106bb448260a90498f kept-0.7.0-history
+d05c0bac4bc0290b00280643e9708a5f5e95b38a kept-0.7.0-history
+1ee735d48caba9da69782a50bfb804dd11c7eb21 kept-0.7.0-history
+a8de48229ebd48574c56b3c2bb3e6ac9a73688c9 kept-0.7.0-history
+02855c67a94a6d2e66609edf8105c3d58f0f6236 kept-0.7.0-history
+ad0929c4c90cf76635b2d308aa70c4434d3c7353 kept-0.7.0-history
+fd6399bfa06c6c8f2f8fe80e923ca244233e5f88 kept-0.7.0-history
+7d33fe02c346d7995bad1bc6b8326dc02cf44849 kept-0.7.0-history
+61c4904638cdd92c80aef532a394f33ab744b423 kept-0.7.0-history
+551999a36b71fd619a2dffc7ff2fe8d1b00c87da kept-0.7.0-history
+57c7077f176038dc0c4ebb346530fe7dce75ac09 kept-0.7.0-history
+5a3f17aa73269cc59bc4897e561d2f8d6b82b650 kept-0.7.0-history
+e335ad8c816a3c83f1d8c0880d96f1cd8e458b27 kept-0.7.0-history
+56d0e901976c6e55c861cfb5f65d8b553b05f275 kept-0.7.0-history
+45b86a0c4bc974115330ab1168918e81c802a91a kept-0.7.0-history
+2fcc94a88511ddd5d2c0b84eb2a36f1d06577393 kept-0.7.0-history
+d3d73f6737b42a0d6820c190ab99333c750e9873 kept-0.7.0-history
+bd0dc0ae9b4bd4f3016b15789f13e7ee5fd95a59 kept-0.7.0-history
+9b2a5331e52ea9f18f9dbea54511f13d4ffba70b kept-0.7.0-history
+b2ae272d45c853cf1b8f4e03a64bea4071de618e kept-0.7.0-history
+e2e497a4f5f6001c000c4b37453decb0539731ee kept-0.7.0-history
+3119da6ddc9ae6b4f808890adbfbc1493ea7cb29 kept-0.7.0-history
+ddf3ea74f428c54e352cdd8635a94208eadd3e12 kept-0.7.0-history
+3f54eb4d2f3b3879cbf03755af64082b5e6012af kept-0.7.0-history
+e783b860f0a1da5dde091ac00242f815614afa29 kept-0.7.0-history
+597e7ccbedd2b88a19c575bbad2538da447e6c3d kept-0.7.0-history
+2f1eb20b65e0b663ce9c833d1fca2b493c329509 kept-0.7.0-history
+c6f7845f344fbf48757682ac2b5714b85910a439 kept-0.7.0-history
+55d309b97d91ab2a9890f791cfc772a5799d47f4 kept-0.7.0-history
+3cf2f6951c59e11bfed93dd550c2ed5b47076048 kept-0.7.0-history
+a1bfd4fad41b94562640b22c97fb21a6f9ab6c80 kept-0.7.0-history
+c3bbf11bc816b445a2543ffb9f51b76a90dbe2c6 kept-0.7.0-history
+e41915d5a085611941e40083b8d7e1e1c564adf5 kept-0.7.0-history
+00794d3e07e3e41ea0d1b5abaa98c55cdc344558 kept-0.7.0-history
+f05f8d5b133f1b0d58848fa82ba6f338274bb951 kept-0.7.0-history
+9d4fa4b46b1d8d834462a540539f37528883eec4 kept-0.7.0-history
+bff3f7c3686b376a03d6c5700ecaf947008ca2e8 kept-0.7.0-history
+3fcc436a6df3272aca7f1cdf43653d6aa9edbb44 kept-0.7.0-history
+0bea04486a30797de23f95e6e9002b135a771206 kept-0.7.0-history
+d06061da09f1136d3119613b0acd7157067c46ff kept-0.7.0-history
+35a3c305f01ef0f622ef22a5c387e2a0ad0608ac kept-0.7.0-history
+b9e412fdafc6d87a9221588d28dcb05fc361e60b kept-0.7.0-history
+c2e25accebcbdc41b9be06f8b8f87df00b3b737f kept-0.7.0-history
+9fde333b9012df6b37f99378fed09f992eb9ea5e kept-0.7.0-history
+fc6952e3c5d07212667524751a5356879c81f7c8 kept-0.7.0-history
+f1fa75f8fa1f8c61cf0ca9b84bf9629758355ba4 kept-0.7.0-history
+b183e58ab648b39d01d8748d5ea9f5084c0727f1 kept-0.7.0-history
+b14e778e1a9d8efc83d3322c7ae4e1bcadfee4d3 kept-0.7.0-history
+f6b619e72b9f6fc6560307d130888336a962fc85 kept-0.7.0-history
+02b23da05229ac68595d84b3c0bbd4918999fe14 kept-0.7.0-history
+da1f65621a17b42ebcd72053a5df3a3616f11770 kept-0.7.0-history
+8986239c391bf91da36743faade6a3cf03a874c5 kept-0.7.0-history
+b077bcdbd341774d2513683a8af7c532ae960a0d kept-0.7.0-history
+f81e02ef06e2864319cfc40a021fadd154b5d607 kept-0.7.0-history
+d7020b77e16cc88da509562b571d54d637297578 kept-0.7.0-history
+a6e9a772128c7eea3f8c5ac70f56c3554dffe8b4 kept-0.7.0-history
+5ee7f94bb3a4f483dca5df47ffa1b7389a9c758d kept-0.7.0-history
+e6798172a2317cf9a2ca6f50d438218bc2b27553 kept-0.7.0-history
+c7daf3b91bddfbcf99e25fc0adc2fdfb06470382 kept-0.7.0-history
+b9472890fab9d7e99ce90c1367c3ebc950c347ef kept-0.7.0-history
+ead36f2f3e375acb97dad59f26a072b6d3fe8324 kept-0.7.0-history
+0f5ed73f212835bb7acf42968749bb7aa5d6d393 kept-0.7.0-history
+a62f9541e509ebd33e0d2e4c97250c00c375bd17 kept-0.7.0-history
+4bbce871af5f6b7eb1e44260ebe663fe3591fc25 kept-0.7.0-history
+06a94ddc22ee5fcd18c4d40205b321e30d4f519f kept-0.7.0-history
+6cf9467fffe8379ce94bdf01cafb1839e5e3d8eb kept-0.7.0-history
+d6d07750270d23605ddbdd19e97a27a2abae9b6e kept-0.7.0-history
+44967b1eb59de10c15d532f43f719d8d4e7ec0c9 kept-0.7.0-history
+10dc2c98600f18149092641858451c1f41a347c8 kept-0.7.0-history
+07403843f028029279fbeedcd64e41f9fbedca16 kept-0.7.0-history
+1e6c2d51e55011c027c5699a0b156faa1e9b2231 kept-0.7.0-history
+591aa244bbffb9b10b5831fdf28617558cc3bc13 kept-0.7.0-history
+411cf2c59bd55e6969d89619114971e02e32a86b kept-0.7.0-history
+97d0dab86a876eb2fd0f6aa9978b25bf918791cb kept-0.7.0-history
+ff25667bcf89166bfdcd4d0bc5bc6305bd9e6bc4 kept-0.7.0-history
+9886b58f5407362f54c49cbc677275832d106816 kept-0.7.0-history
+5426a51cde20ccea3bd7bcaf868adca0cc5e5cc5 kept-0.7.0-history
+40b4e34eac7f0658e38543d66455c5cb4d1c8fed kept-0.7.0-history
+2fd6673ddefe6be798e2d58770c8514c65b37ccf kept-0.7.0-history
+2dcc85eab384ef897797d15e55d4e37222495924 kept-0.7.0-history
+d119be7878c0b186e5ffc18169e9b32fdb159945 kept-0.7.0-history
+8a969bc741516acd88e7a14b29abb93cc61a8fd1 kept-0.7.0-history
+52cb7a24b38e001f1b76faf44c7495f2cb28d7aa kept-0.7.0-history
+9b0d320f50ea20bb43c30cd2daed76b7a89f2b41 kept-0.7.0-history
+dffbd2aa56cb48637b003935761382db8eb17821 kept-0.7.0-history
+a4aa2cd5a595033b47796dd65351fc1b3ff899da kept-0.7.0-history
+3e0bd23b8c01ee2783c282931363b2f2d12cc093 kept-0.7.0-history
+537a2281c8245ae12a6d9b67101b629226dc0410 kept-0.7.0-history
+3863eae771282ae33add637166d4ee9a81a1ed5f kept-0.7.0-history
+9085ab554ece21175466940e7e9c199469ab9b7d kept-0.7.0-history
+0db2675ee9dcd363ad8642a48366185146dc125c kept-0.7.0-history
+c990d7eeaa000e6411de10e76d851b9a99c8dc7c kept-0.7.0-history
+1319fff81d895d811ea4273c2cba9ac0466eb76c kept-0.7.0-history
+3f2c96ce6087d93f9260002e8979ceea70585e79 kept-0.7.0-history
+467926713f884110ae601f5b422ba6d6365c5b1b kept-0.7.0-history
+67c408b04247db0432f285cd237642aa2583c0ef kept-0.7.0-history
+25d1cdf8647dcda3e98c6186e0c89095cd6cc5c9 kept-0.7.0-history
+74ed19b7d8b438e93e70eea72c0bf946b4c46f5f kept-0.7.0-history
+f39e65aea27531b6487709055747f5ea43a8cac1 kept-0.7.0-history
+56ce5d73e3bdb39a91c22a3dbae733b583202aa9 kept-0.7.0-history
+cb52de185249f8cbbb6f8c2e078d2b2008ac2539 kept-0.7.0-history
+0fb06835d146e17523702d2598fe24636ce8224f kept-0.7.0-history
+08219fc39c37a41870e55a626c369dd91b604ed8 kept-0.7.0-history
+a7b8d6fde18acb0dd56b47748ec89c3eee2619b6 kept-0.7.0-history
+dc66ec4a38ea31ecd733915b644a9d363f005e32 kept-0.7.0-history
+d8fab21bfaab831b7e66a8440614a4c8f7bbe2a3 kept-0.7.0-history
+c061ff7057fd1d477868935ffd40ab9c67254ff5 kept-0.7.0-history
+432dfaba616554379b05ab34381257d8d22d1e4e kept-0.7.0-history
+adf45136d4da95e3a474ea0c05a910733f6773a7 kept-0.7.0-history
+05c4611f8e8ba070e998e748ae6a263cefa21535 kept-0.7.0-history
+5ddbbc48c936ccb549b1d431f11884ba7a9af9f7 kept-0.7.0-history
+a461b6a96a4f66cf3ede57ef096ae5e98557cf98 kept-0.7.0-history
+e4ec2a2ba716b6ce1ccaa92be6270dfd6ddce273 kept-0.7.0-history
+300c47fce4d44f09893d2122c8c20c1912fc95e0 kept-0.7.0-history
+1386b7a4ce52d0c09d8d41fd715ec83947be5393 kept-0.7.0-history
+0f0de2816fe245fe0d708316819b2d10cbf91a1f kept-0.7.0-history
+1c16d7f3b3b6241324412b8fba416bfe44512947 ci
+c0805d72afde53cb71c69a6ea60481d48f1fa0d8 options
+f8f7ef9e0d2b0b0099bd5bff0184b04631b6e231 counters
+44f8208f4a504ae347c4a30c5c8496b7ce16eb42 docs
+64271373b3c522336c56893b883ffde3d5b84fe1 tests
+bd39a24343c6cb6f3827aef9573f04199c7914d9 code-buffer
+2ef09eb4e3bcc30d2fb25569a05da4d264e7fb38 tso-syscalls
+d08f35bd51eba4d89f128ee2d871500a9ca9d87d block-lookups
+82767fa11f1c5364559ede1efa8417363c70686f entry-compile-lock
+080a39c9ed597451e3dfc91718032d6beb581945 codegen-cuts
+8dc4da5c5800327a11bda5622654686fa9c66603 avx-hide
+1bc480d545035300d4153a0d85436e395477a229 singlestep-fix
+924ab5399d1fd9dca8f7f6519ffa1c197fa29e47 suspend-fix
+dcd7f87f95c3bf54de5f14b26b026e8fb991b504 return-lookup
+3d956a81d01d884b4fd31e43c1df470334c63067 guest-address-literal
+d0c57cd2359bfe909b2ecd0720c36aa61c1e37e1 exit-fpcr
+eaf454e89f2f6a2a282353eb5d0e711d17453480 branch-fold
+c5873c08a0d45eb053c27eb10ca7da0a038a96c0 return-site-suspend
+596dc7a7f173a3959be70e3620688bfa30a9a2fa abi-flags
+142312395283218d1dad4f975bc57b70cbbcc367 lookup-cache-unmark
+76ea0b803609533c2eade0cae87e9f558353a7d5 exit-doorbell
+872f3da98cc1b24d14c1ac69824bf6d40780fb85 inline-calls
+7d03e688fc5fcfdf50ddf780fee7c35c65917227 memcpy-tail
+21aa419449253bfca9a0b9c3b05e59e330a3a5e1 bittest-fold
+f8113fefbf359ba98899d22ce78e4c8e8137cd2c copy-prop
+816bd143d19e8642cd37411d45b41d3937f97d6e inline-ret-elide
+8b7bde10b97096587c1f81199098f0fe415896ef singlestep-fix
+81838b8dfbafc83b87f05eb8994b4a4bc21796a4 indirect-call-cache
+fba947b2b6f61d780fa78de2ebd04dd5df3f59dd suspend-no-poll
+7ed5b473b3127e39814e803a5406b68a593b9c31 apple-apflg
+e7145e471b2afb121b769628b63cd37060f82292 inline-calls
+81de038091c9a5fa4c42d4f61e667098b815714d tight-cas
+3a50dd442e2a13c7c4bfdc131e0b318176dd5842 inline-calls
 ```
 
 ```series-rules
@@ -488,12 +622,12 @@ inline-ret-elide
 indirect-call-cache
 suspend-no-poll
 apple-apflg
-processor-count
+tight-cas
 engine-pins
 ```
 
 ```series-skip
-kept-0.4.0-history
+kept-0.7.0-history
 ```
 
 ```series-titles
@@ -526,8 +660,8 @@ inline-ret-elide Calls: Single-site safe inlined leaves elide the return check, 
 indirect-call-cache Indirect calls: An indirect call or memory jump arms once into a guarded direct branch, behind a switch
 suspend-no-poll Suspend: A thread suspends without a poll at every block entry, behind a switch
 apple-apflg Flags: Apple hardware PF/AF in NZCV and two reclaimed ARM64EC GPRs, behind a switch
-processor-count Windows: Report the CPUID logical processor count without adding one
-engine-pins Engine pins: Keep the Mach9 v0.7.0 listings and my probes at my disk cache version
+tight-cas Tight CAS: Tight LSE lowering for memory CMPXCHG and XADD
+engine-pins Engine pins: Keep the Mach9 v0.8.1 listings and my probes at my disk cache version
 ```
 
 ## Rules
