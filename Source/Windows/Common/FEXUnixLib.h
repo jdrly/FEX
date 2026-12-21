@@ -82,4 +82,7 @@ bool InstallSuspendHandler(FEXUnixLib_SuspendProcessConfig* Config);
 FEXUnixLib_SuspendThreadState* RegisterSuspendThread(const uint8_t* CpuArea);
 void UnregisterSuspendThread(FEXUnixLib_SuspendThreadState* State, bool IsSelf);
 
+// Apple hardware APFLG (jdrly/gw2-on-mac#397): checks whether the host is a macOS VM (kern.hv_vmm_present).
+bool CheckAPFLGHost(FEXUnixLib_CheckAPFLGHostArgs& Args);
+
 } // namespace FEX::Windows::UnixLib

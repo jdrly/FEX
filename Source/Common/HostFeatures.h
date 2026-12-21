@@ -753,4 +753,5 @@ FEX::CPUFeatures FetchCPUFeatures();
 
 // Fetches host CPU features only through the EL1 identification registers.
 FEX::CPUFeatures GetCPUFeaturesFromIDRegisters();
+bool ProbeHardwareAPFLG();
 } // namespace FEX
