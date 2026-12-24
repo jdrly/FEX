@@ -13,6 +13,11 @@
 #                                   it FEX-<tag>-<n>-g<the commit's first 7 digits>.
 #   fex.zsh record <dir>            ninja's dependency records, link inputs and compile commands of
 #                                   the three trees into <dir>, for compare.py record
+#   fex.zsh saved <dir> <identity file> <engine> <strict | structural> <report>
+#                                   whether <dir>, sealed by cache.py, is the build of the engine's
+#                                   commit this run would make: cache.py check, compare.py baseline
+#                                   against the engine's files again, and the same report as then.
+#                                   The new report goes to <report>. Exits 1 when it isn't.
 #   fex.zsh notices <file>          the licences of what the four files are built from, besides
 #                                   FEX's own: every directory under External/ whose files an
 #                                   object of theirs includes or links, as $RECORD says
@@ -26,6 +31,7 @@ setopt err_exit pipe_fail no_unset extended_glob
 
 : ${SRC:=/Users/runner/work/mach9/mach9/src-fex} ${BUILD:=/Users/runner/work/mach9/mach9/build/fex}
 : ${MINGW_DIR:=/Users/runner/llvm-mingw}
+here=${0:A:h}
 trees=(wow64 arm64ec unixlib)
 # the CMake targets of the four files, by tree
 typeset -A targets=(wow64 wow64fex arm64ec arm64ecfex unixlib 'wow64fex_unixlib arm64ecfex_unixlib')
@@ -136,6 +142,16 @@ record() {
   done
 }
 
+saved() {
+  local dir=$1 identity=$2 engine=$3 gate=$4 report=$5
+  python3 -I "$here/cache.py" check "$dir" "$identity" || return 1
+  if ! python3 -I "$here/compare.py" baseline "$dir/files" "$engine" "$gate" >"$report"; then
+    cat "$report"
+    return 1
+  fi
+  diff "$dir/baseline.md" "$report"
+}
+
 notices() {
   local out=$1 names name dir lic url commit
   : ${RECORD:?the record directory of compare.py record}
@@ -179,6 +195,6 @@ print("\n".join(sorted(names)))' "$RECORD/record.json")"})
 }
 
 case ${1:-}:$# in
-  checkout:2 | build:2 | build:3 | record:2 | notices:2) "$@" ;;
-  *) print -u2 "usage: fex.zsh checkout <commit> | build <dist> [<version>] | record <dir> | notices <file>"; exit 2 ;;
+  checkout:2 | build:2 | build:3 | record:2 | saved:6 | notices:2) "$@" ;;
+  *) print -u2 "usage: fex.zsh checkout <commit> | build <dist> [<version>] | record <dir> | saved <dir> <identity file> <engine> <gate> <report> | notices <file>"; exit 2 ;;
 esac

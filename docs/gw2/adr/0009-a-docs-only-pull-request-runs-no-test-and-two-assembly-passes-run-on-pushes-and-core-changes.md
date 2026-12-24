@@ -1,6 +1,16 @@
 # A docs-only pull request runs no test, and two assembly passes run on pushes and Core changes
 
-Decided 2026-11-19. Status: accepted.
+Decided 2026-11-19. Status: accepted, amended 2026-12-24 by ADR 0027 (jdrly/gw2-on-mac#572).
+
+What ADR 0027 changes here:
+
+- A pull request of documents only runs lint. It no longer builds, compares or runs the smoke
+  program, and a Markdown file under Core is a document like any other.
+- `asm-lookup-off` is now one of the passes a pull request may leave out, and `asm-inline`, which
+  came later, has a rule of its own.
+- A green documents-only run no longer lets the push that merges it skip the engine test stage.
+  Under the rules below it did, though that run had run only the smoke program.
+- The rest stands: every push runs every assembly pass, and any doubt runs everything.
 
 The Linux job runs FEX's 7,695 assembly tests four times, 377 of its 398 s. Two of the four
 passes, `asm-l1lookup-off` (the dispatcher's L1 lookup off) and `asm-cuts` (#164's two

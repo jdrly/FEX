@@ -3,3 +3,8 @@
 self-hosted-runner:
   labels:
     - xcode-27
+# and queue: max lets every waiting job keep its place in line, which actionlint 1.7.12 doesn't know
+paths:
+  .github/workflows/gw2.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'
