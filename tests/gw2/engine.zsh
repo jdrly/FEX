@@ -41,6 +41,10 @@
 #
 # With GW2_LANE=long or GW2_LANE=short in the environment it runs a part of the cases, so the
 # workflow can run two of these side by side (see "lane" below). Unset, it runs every case.
+#
+# GW2_SCOPE=fast is an ordinary pull request's short list (docs/gw2/adr/0027): under my FEX only,
+# every case but the ones in full_only below. A case in full_only runs too when it sets one of the
+# FEX_* names in GW2_SWITCHES, the switches the pull request touches. Unset or full, every case.
 emulate -L zsh
 setopt err_exit pipe_fail no_unset extended_glob
 
@@ -52,7 +56,7 @@ tests=${3:A} work=${4:A}
 here=${0:A:h}
 integer failed=0
 # GW2_LANE: unset, every case in this one process, as before. "long", only my FEX's cases of the
-# programs in long_programs, in the prefix <work dir>/mine-long, plus the cases in both_lanes,
+# programs in long_programs (two more in the short list, see below), in the prefix <work dir>/mine-long, plus the cases in both_lanes,
 # whose answers their checks read. "short", every other case. The workflow runs the two side by
 # side, each with a copy of my engine of its own: run.zsh tells a run's processes by the engine
 # they run from.
@@ -60,6 +64,19 @@ lane=${GW2_LANE:-all}
 [[ $lane == (all|long|short) ]] || { print -u2 "engine.zsh: GW2_LANE is long or short, or unset"; exit 2 }
 long_programs=(counters.exe codebuf.exe)
 both_lanes=(smoke-log hardware-tso)
+# GW2_SCOPE and GW2_SWITCHES, see the top. A new case is in the short list unless its label matches
+# here: the four rerun sets, the repeats of counters.exe, codebuf.exe, tsoqueue.exe and Mach9's
+# smoke program, and hang, which waits for its limit and tests run.zsh. smoke-tso-keep-log stays,
+# since the checks of tsocalls.exe read its answer.
+scope=${GW2_SCOPE:-full}
+[[ $scope == (full|fast) ]] || { print -u2 "engine.zsh: GW2_SCOPE is full or fast, or unset"; exit 2 }
+switches=(${=GW2_SWITCHES:-})
+full_only=('*-dev' '*-engine-like' '*-inline' '*-suspfree' 'counters-*' 'codebuf-*~codebuf-unset' 'tsoqueue-*'
+  'smoke-*~smoke-default~smoke-smcchecks-full~smoke-log~smoke-tso-keep-log' hang)
+# The short list has too little for the long lane, so there it also takes the two programs that run
+# under GW2_APFLG_WINE. Both, since that engine must never have two lanes' processes. The report on
+# apflg-log is then only in a full run.
+[[ $scope == full ]] || long_programs+=(apflg.exe avx.exe)
 # the labels of the check and stats cases this process ran, for the checks in cases.zsh
 typeset -A ran
 
@@ -90,10 +107,24 @@ in_lane() {
   if (( ${long_programs[(I)${2:-}]} )); then [[ $lane == long ]]; else [[ $lane == short ]]; fi
 }
 
+# in_scope <label> [<VAR=value>...]: whether this scope has that case, which sets those variables
+in_scope() {
+  [[ $scope == fast ]] || return 0
+  local label=$1 p
+  shift
+  for p in "$@"; do
+    (( ! ${switches[(Ie)${p%%=*}]} )) || return 0
+  done
+  for p in $full_only; do
+    [[ $label != $~p ]] || return 1
+  done
+  return 0
+}
+
 check() {
   local label=$1 engines=$2 secs=$3 program=$4 line=$5
   shift 5
-  applies $engines && in_lane $label $program || return 0
+  applies $engines && in_lane $label $program && in_scope $label "$@" || return 0
   ran[$label]=1
   begin_case $label
   "$here/run.zsh" "$wine" "$prefix" "$label" "$secs" "$line" "$tests/$program" "$@" || failed+=1
@@ -102,7 +133,7 @@ check() {
 stats() {
   local label=$1 engines=$2 secs=$3 program=$4 line=$5 pattern=${6//\{version\}/$versions[$which]}
   shift 6
-  applies $engines && in_lane $label $program || return 0
+  applies $engines && in_lane $label $program && in_scope $label "$@" FEX_PROFILESTATS=1 || return 0
   ran[$label]=1
   begin_case $label
   GW2_TEST_READER="$tests/fexstats ${GW2_STATS_OPTIONS:-}" "$here/run.zsh" "$wine" "$prefix" "$label" "$secs" "$line" \
@@ -134,6 +165,8 @@ version() {
 report() {
   local label=$1 of=$2 pattern=$3 answer=no
   in_lane $label || return 0
+  # in the short list the case may not have run
+  [[ $scope == full ]] || (( ${+ran[$of]} )) || return 0
   local lines=(${(f)"$(tr -d '\r' <"$prefix/$of.log")"})
   (( ${lines[(I)$~pattern]} )) && answer=yes
   print -- $answer >"$prefix/$label"
@@ -144,6 +177,12 @@ report() {
 
 passes=(engine mine) note=
 if [[ $lane == long ]]; then passes=(mine) note=", the long cases"; fi
+if [[ $scope == fast ]]; then
+  # the engine's FEX is the same file in every run, and a pull request that changes a program it
+  # runs has the full scope
+  passes=(mine)
+  note+=", the short list${switches:+ and every case that sets one of: $switches}"
+fi
 for which in $passes; do
   ran=()
   wine=$wines[$which] prefix=$work/$which

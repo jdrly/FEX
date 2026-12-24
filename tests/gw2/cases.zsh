@@ -1,6 +1,8 @@
 # gw2 (jdrly/gw2-on-mac#109): the test stage's cases, run under the engine's FEX and under mine by
 # tests/gw2/engine.zsh, which says what check, stats and report do. A new test is a program
-# (tests/gw2/<name>.c, built for Win64 x86_64 as <name>.exe) and a line here.
+# (tests/gw2/<name>.c, built for Win64 x86_64 as <name>.exe) and a line here. An ordinary pull request
+# runs a short list of these (engine.zsh, GW2_SCOPE); a case that runs run.zsh itself asks in_scope,
+# and tests/gw2/scope-check.zsh shows what each scope runs.
 
 # Mach9's FEX smoke test (athei/mach9 smoke/fex.c), in FEX's default mode and with
 # FEX_SMCCHECKS=full, as bin/bundle-wine.sh's run_fex runs it. The limits are Mach9's, 10 and
@@ -154,7 +156,7 @@ check smoke-smcchecks-full-128 mine 160 fex.exe "$smoke" FEX_SMCCHECKS=full FEX_
 hang_check() {
   local out f head rc=0 files tools=() program=no slept=no
   integer stacks=0
-  in_lane hang hang.exe || return 0
+  in_lane hang hang.exe && in_scope hang || return 0
   begin_case hang
   out=$("$here/run.zsh" "$wine" "$prefix" hang 10 'gw2 test hang: never' "$tests/hang.exe" 2>&1) || rc=$?
   [[ -f $prefix/hang.log ]] && tr -d '\r' <"$prefix/hang.log" | grep -xF 'gw2 test hang: sleeping' >/dev/null && slept=yes
@@ -304,7 +306,7 @@ check smoke-l1lookup-off-smcchecks-full mine 160 fex.exe "$smoke" FEX_DISPATCHER
 crash_check() {
   local label=${1:-crash} out rc=0 crashed=no backtrace=no
   (( $# )) && shift
-  in_lane $label crash.exe || return 0
+  in_lane $label crash.exe && in_scope $label "$@" || return 0
   begin_case $label
   integer start=$SECONDS took
   out=$("$here/run.zsh" "$wine" "$prefix" $label 60 'gw2 test crash: never' "$tests/crash.exe" "$@" 2>&1) || rc=$?
@@ -756,7 +758,7 @@ apflg_vm_refuse_check() {
   local label=apflg-vm-refuse
   (( apflg_in_vm )) || return 0
   [[ $which == mine && -n ${GW2_APFLG_WINE:-} ]] || return 0
-  in_lane $label apflg.exe || return 0
+  in_lane $label apflg.exe && in_scope $label $apflgon || return 0
   local aprefix=$work/mine-apflg
   mkdir -p "$aprefix"
   begin_case $label
@@ -778,7 +780,7 @@ apflg_active_check() {
   local label=$1
   shift
   [[ $which == mine && -n ${GW2_APFLG_WINE:-} ]] || return 0
-  in_lane $label apflg.exe || return 0
+  in_lane $label apflg.exe && in_scope $label $apflgon "$@" || return 0
   local aprefix=$work/mine-apflg
   local -a vm_env=()
   if (( apflg_in_vm )); then

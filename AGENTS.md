@@ -73,13 +73,29 @@ checks them against the engine's files:
   so the `.so` files get a structural gate: the engine's exports, imports, libraries, `minos`,
   segments, sections and functions by name. Which functions differ in their bytes is reported,
   not failed. Going back is one edit, `RUNNER` and `XCODE_VERSION` at the top of the workflow;
-- for a later commit, every object none of whose inputs changed has to be the base build's, from
-  the same run and the same toolchain.
+- for a later commit, every object none of whose inputs changed has to be the base build's. That
+  build is from the same run, or, for an ordinary pull request, a saved one from the same runner
+  image and toolchain.
 
 The scripts it runs are in `.github/gw2/`. A push to `gw2-on-mac` publishes
 `fex-arm64-<commit>.tar.xz` to the pre-release `arm64-builds`.
 
-On the runners, one run at a time in this repository and one push per pull request. Never
+What a run tests follows from what changed (`.github/gw2/scope.py`, `docs/gw2/adr/0027`):
+
+- A pull request of documents only (`*.md`, `docs/`) runs lint and nothing else.
+- An ordinary pull request runs a short list of the engine cases under my FEX, plus every case that
+  sets a `FEX_*` switch its diff touches. `tests/gw2/scope-check.zsh --list [<FEX_* name>...]`
+  shows that list. It may use a saved build of the engine's commit, which is compared with the
+  engine's files again each time.
+- A change to `.github/`, `tests/gw2/` or a submodule runs everything, and so does anything the
+  scope can't read. Every push runs all of FEX's own tests, and all engine cases unless a green
+  pull request run ran them all on the same tree. A fast run never counts for that.
+- Every night everything runs from an empty compiler cache, and nothing is published. A red
+  nightly run is a finding to look at like a red push.
+- A new engine case is in the short list unless its label matches `full_only` in
+  `tests/gw2/engine.zsh`.
+
+On the runners, one run at a time in this repository (the nightly run aside) and one push per pull request. Never
 `gh run rerun`. Nothing of FEX builds on my Mac or on my Linux server.
 
 `Source/Windows/Common/GW2Contract.h` holds every offset in FEX's memory that my Wine fork's
