@@ -28,6 +28,10 @@
 # the reads from 1. Exit 0 is a read; anything else fails the run, with the exit in that file.
 # Either way the file is created then, and the program deletes it and goes on.
 #
+# With GW2_TEST_AGAIN=<line>, a run that exits non-zero and prints that line is run again, ten runs
+# at most: the program says there that it had no chance to check something. Any other failure is
+# final. It has no effect with a reader.
+#
 # Afterwards the prefix's wineserver is stopped (30 seconds at most for each of its two calls), and
 # no process this script started may be left.
 # This run's processes are the ones of this user that weren't there when the script started, and
@@ -252,10 +256,15 @@ if [[ -n ${GW2_TEST_READER:-} ]]; then
     failed=1
   fi
 else
-  (
-    hang_samples=$prefix/$label.hang
-    run_limited "$secs" "$log" "$@" "$wine/bin/wine" "$exe"
-  ) || rc=$?
+  for run in {1..10}; do
+    rc=0
+    (
+      hang_samples=$prefix/$label.hang
+      run_limited "$secs" "$log" "$@" "$wine/bin/wine" "$exe"
+    ) || rc=$?
+    (( rc )) && [[ -n ${GW2_TEST_AGAIN:-} ]] && said "$GW2_TEST_AGAIN" || break
+    print "      $label, run $run: $GW2_TEST_AGAIN"
+  done
 fi
 
 if (( rc != 0 )) || ! said "$want"; then
