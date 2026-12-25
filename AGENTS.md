@@ -59,20 +59,22 @@ nothing, so the rule doesn't stop work here. What it does mean:
 
 ## The build
 
-`.github/workflows/gw2.yml` is the only workflow. FEX's own workflows are gone: they name
+`.depot/workflows/gw2.yml` is the workflow that runs, on Depot CI (`docs/gw2/adr/0028`).
+`.github/workflows/gw2.yml` is its fallback on GitHub's runners and starts only by hand, for the
+stress run. There is no other. FEX's own workflows are gone: they name
 self-hosted runners I don't have, and GitHub disabled my Wine fork's workflows once for wasted
 compute. Mine builds the four files Mach9 ships (`libarm64ecfex.dll`, `libwow64fex.dll`,
-`libarm64ecfex.so`, `libwow64fex.so`) on GitHub's `macos-26` runner the way Mach9 built them, and
+`libarm64ecfex.so`, `libwow64fex.so`) on the `depot-macos-27` runner the way Mach9 built them, and
 checks them against the engine's files:
 
 - the engine's commit, rebuilt, has to match the engine's two DLLs byte for byte apart from
   their link times (llvm-mingw builds them);
 - the two `.so` files are byte for byte the engine's only when the build runs on the engine's
-  runner and Xcode (`macos-26`, Xcode 26.6). Since 2026-11-12 it runs on GitHub's `xcode-27`
-  image, because `macos-26` runners weren't being assigned. Xcode 27's clang isn't the engine's,
-  so the `.so` files get a structural gate: the engine's exports, imports, libraries, `minos`,
+  runner and Xcode (`macos-26`, Xcode 26.6). It runs on macOS 27 with
+  Xcode 27.2, on Depot since 2026-12-25 and on GitHub's `xcode-27` image before that. Xcode 27's
+  clang isn't the engine's, so the `.so` files get a structural gate: the engine's exports, imports, libraries, `minos`,
   segments, sections and functions by name. Which functions differ in their bytes is reported,
-  not failed. Going back is one edit, `RUNNER` and `XCODE_VERSION` at the top of the workflow;
+  not failed. `RUNNER` and `XCODE_VERSION` at the top of the workflow choose both;
 - for a later commit, every object none of whose inputs changed has to be the base build's. That
   build is from the same run, or, for an ordinary pull request, a saved one from the same runner
   image and toolchain.
@@ -87,7 +89,7 @@ What a run tests follows from what changed (`.github/gw2/scope.py`, `docs/gw2/ad
   sets a `FEX_*` switch its diff touches. `tests/gw2/scope-check.zsh --list [<FEX_* name>...]`
   shows that list. It may use a saved build of the engine's commit, which is compared with the
   engine's files again each time.
-- A change to `.github/`, `tests/gw2/` or a submodule runs everything, and so does anything the
+- A change to `.depot/`, `.github/`, `tests/gw2/` or a submodule runs everything, and so does anything the
   scope can't read. Every push runs all of FEX's own tests, and all engine cases unless a green
   pull request run ran them all on the same tree. A fast run never counts for that.
 - Every night everything runs from an empty compiler cache, and nothing is published. A red
@@ -96,7 +98,8 @@ What a run tests follows from what changed (`.github/gw2/scope.py`, `docs/gw2/ad
   `tests/gw2/engine.zsh`.
 
 On the runners, one run at a time in this repository (the nightly run aside) and one push per pull request. Never
-`gh run rerun`. Nothing of FEX builds on my Mac or on my Linux server.
+`gh run rerun` or `depot ci rerun`. `depot ci status <run>` and `depot ci logs <attempt>` show a run.
+Nothing of FEX builds on my Mac or on my Linux server.
 
 `Source/Windows/Common/GW2Contract.h` holds every offset in FEX's memory that my Wine fork's
 sampler reads (jdrly/wine, `dlls/ntdll/unix/heatprof.h`). If a change moves one, the build

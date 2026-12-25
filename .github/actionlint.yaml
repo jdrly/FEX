@@ -1,8 +1,11 @@
 # xcode-27 is GitHub's Xcode 27 image (GitHub-hosted, not a self-hosted runner), which actionlint
-# doesn't know yet
+# doesn't know yet, and the depot-* ones are Depot's
 self-hosted-runner:
   labels:
     - xcode-27
+    - depot-macos-27
+    - depot-ubuntu-24.04
+    - depot-ubuntu-24.04-arm-4
 # and queue: max lets every waiting job keep its place in line, which actionlint 1.7.12 doesn't know
 paths:
   .github/workflows/gw2.yml:

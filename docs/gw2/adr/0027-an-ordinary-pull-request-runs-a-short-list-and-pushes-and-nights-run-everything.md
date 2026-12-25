@@ -1,6 +1,6 @@
 # An ordinary pull request runs a short list, and pushes and nights run everything
 
-Decided 2026-12-24. Status: accepted. Amends ADR 0009.
+Decided 2026-12-24. Status: accepted, amended 2026-12-25 by ADR 0028. Amends ADR 0009.
 
 A pull request took 23 to 26 minutes, nearly all of it on the macOS runner. In run 50892358418
 the build job took 22:46. 190 s of it went into the build of the engine's commit, which is the

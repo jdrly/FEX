@@ -30,7 +30,7 @@ EVERYTHING = {"docs": "0", "tests": "full", "switches": "", "baseline": "fresh",
 # GitHub's compare lists this many files at most
 CAP = 300
 # what decides what runs and how it is judged
-MACHINERY = (".github/", "tests/gw2/")
+MACHINERY = (".depot/", ".github/", "tests/gw2/")
 CORE = ("FEXCore/Source/Interface/Core/", "FEXCore/Source/Interface/IR/")
 # where FEX_INLINECALLS and its siblings live
 INLINING = {"FEXCore/Source/Interface/Core/Frontend.cpp", "FEXCore/Source/Interface/Core/Frontend.h",
@@ -198,7 +198,8 @@ def selftest():
         pr("switches a document or a listing names",
            [change(jit), change("docs/a.md", "@@ -1 +1 @@\n-a\n+FEX_COPYPROP"),
             change("unittests/InstructionCountCI/Primary.json", "@@ -1,2 +1,2 @@\n FEX_COPYPROP\n-78\n+79")], **fast, switches="")
-        for p in ("tests/gw2/slots.c", ".github/gw2/fex.zsh", ".github/gw2/compare.py", ".github/workflows/gw2.yml"):
+        for p in ("tests/gw2/slots.c", ".github/gw2/fex.zsh", ".github/gw2/compare.py", ".github/workflows/gw2.yml",
+                  ".depot/workflows/gw2.yml"):
             pr(f"{p}", [change(jit), change(p)], **everything)
         pr("a test renamed away", [change("Source/a.c", previous_filename="tests/gw2/a.c")], **everything)
         pr("a patch GitHub left out", [change(jit, None, additions=9000, changes=9000)], **everything)
