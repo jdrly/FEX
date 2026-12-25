@@ -131,15 +131,10 @@
 #   build, and a refused one never takes a macOS runner.
 name: GW2
 
+# Depot CI runs .depot/workflows/gw2.yml on pull requests, pushes and nights (jdrly/gw2-on-mac#673).
+# Here only a manual run starts, and it runs budget and stress. The other jobs stay so that I can
+# go back by giving this file the Depot file's triggers.
 on:
-  pull_request:
-    branches: [gw2-on-mac]
-  push:
-    branches: [gw2-on-mac]
-  # the nightly run, on gw2-on-mac's head: everything, without a cache, and nothing published. Off
-  # the hour, where GitHub starts scheduled runs late or drops them.
-  schedule:
-    - cron: "17 4 * * *"
   workflow_dispatch:
     inputs:
       fex:
