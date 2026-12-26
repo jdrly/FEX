@@ -94,9 +94,13 @@ limited() {
   # running (sample, lldb and lldb's own watchdog) end with it.
   (
     typeset -a kids
-    trap 'kill_tree $nap $kids; exit 0' TERM
+    integer over=0
+    # the command may end before nap is set, and then its sleep has to end too
+    trap 'over=1' TERM
     sleep "$s" &
     nap=$!
+    trap 'kill_tree $nap $kids; exit 0' TERM
+    (( !over )) || { kill_tree $nap; exit 0 }
     wait $nap
     [[ -z ${hang_samples:-} ]] || sample_hang "$hang_samples" $pid
     kill -KILL $pid 2>/dev/null || true

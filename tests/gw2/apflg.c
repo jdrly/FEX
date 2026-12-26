@@ -4,12 +4,12 @@
  * Exercises every flag path that APFLG changes:
  *   negimm    32/64-bit add/sub with negative immediates (-31, -1) where add<->sub rewriting would
  *             produce the wrong AF
- *   narrow    8/16-bit add, sub, cmp, test, and, inc, dec, adc, sbb checking exact PF and AF
- *   shifts    immediate and variable (cl) shl/shr/sar including cl==0 preserving PF and AF
+ *   narrow    8/16-bit add, sub, inc and dec and 8-bit test checking exact PF and AF
+ *   shifts    8-bit shl and 32-bit shr by cl, including cl==0 preserving PF and AF
  *   adx       adcx/adox loops preserving PF and AF across loop back-edges and jrcxz/loop exits
  *   ucomiss   ordered (<, =, >) and unordered (NaN) float compares with setp/jp and pushfq
  *   cmps      repe/repne cmpsb/w/d/q with DF=0, DF=1, and RCX=0 (uses CmpsLoopOperands under APFLG)
- *   popfq     pushfq/popfq and lahf/sahf round-tripping all four (PF, AF) combinations
+ *   popfq     pushfq/popfq round-tripping all four (PF, AF) combinations
  *   veh       data access violation mid-block: checks PF/AF survive into ContextRecord->EFlags and
  *             back into guest code after resuming
  *   spin      50ms pure spin with no SuspendThread carrying all six arithmetic flags (OF/SF/ZF/CF/PF/AF)

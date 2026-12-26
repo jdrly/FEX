@@ -55,6 +55,8 @@
 #include <string.h>
 #include <windows.h>
 
+#include "suspend.h"
+
 typedef long long (*loop_fn)(volatile long long *counter, volatile LONG *stop);
 long long il_loop_above(volatile long long *counter, volatile LONG *stop);
 long long il_loop_below(volatile long long *counter, volatile LONG *stop);
@@ -389,26 +391,6 @@ static DWORD WINAPI spinner(void *arg)
     return 0;
 }
 
-static HANDLE target, request, done;
-static CONTEXT seen;
-static BOOL seen_ok;
-static DWORD seen_error;
-
-static DWORD WINAPI suspender(void *arg)
-{
-    (void)arg;
-    for (;;)
-    {
-        WaitForSingleObject(request, INFINITE);
-        CONTEXT ctx = {.ContextFlags = CONTEXT_FULL};
-        BOOL ok = SuspendThread(target) != (DWORD)-1 && GetThreadContext(target, &ctx);
-        seen_error = ok ? 0 : GetLastError();
-        seen = ctx;
-        seen_ok = ok;
-        SetEvent(done);
-    }
-}
-
 enum expect_mode
 {
     EXPECT_OFF,
@@ -443,14 +425,13 @@ static void suspend_loop(const struct loop *l, enum expect_mode mode)
     for (int i = 1; i <= SUSPENDS; i++)
     {
         ULONGLONG start = GetTickCount64();
-        SetEvent(request);
-        DWORD w = WaitForSingleObject(done, LIMIT_MS);
+        int r = suspend_once(LIMIT_MS);
         ULONGLONG took = GetTickCount64() - start;
         if (took > longest)
             longest = took;
-        if (w != WAIT_OBJECT_0 || !seen_ok)
+        if (r <= 0)
         {
-            if (w == WAIT_TIMEOUT)
+            if (r == 0)
                 printf("gw2 test inlinecall: suspend %s FAILED at %d: not suspended within %d ms\n", l->name, i, LIMIT_MS);
             else
                 printf("gw2 test inlinecall: suspend %s FAILED at %d: error %lu\n", l->name, i, seen_error);
@@ -723,9 +704,7 @@ int main(void)
                (unsigned long long)(sites[i].ret - base));
     fflush(stdout);
 
-    request = CreateEventW(NULL, FALSE, FALSE, NULL);
-    done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!request || !done || !CreateThread(NULL, 0, suspender, NULL, 0, NULL) || !AddVectoredExceptionHandler(1, handler))
+    if (!start_suspender() || !AddVectoredExceptionHandler(1, handler))
     {
         printf("gw2 test inlinecall: FAILED: setup error %lu\n", GetLastError());
         return 1;

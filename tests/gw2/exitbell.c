@@ -21,6 +21,8 @@
 #include <string.h>
 #include <windows.h>
 
+#include "suspend.h"
+
 typedef long long (*next_fn)(long long);
 typedef long long (*through_fn)(next_fn, long long);
 
@@ -53,38 +55,6 @@ static DWORD WINAPI caller(void *arg)
     }
     result = n;
     return 0;
-}
-
-/* The helper: on each request, suspends the target and reads its context. */
-static HANDLE target, request, done;
-static CONTEXT seen;
-static BOOL seen_ok;
-static DWORD seen_error;
-
-static DWORD WINAPI suspender(void *arg)
-{
-    (void)arg;
-    for (;;)
-    {
-        WaitForSingleObject(request, INFINITE);
-        CONTEXT ctx = {.ContextFlags = CONTEXT_FULL};
-        BOOL ok = SuspendThread(target) != (DWORD)-1 && GetThreadContext(target, &ctx);
-        seen_error = ok ? 0 : GetLastError();
-        seen = ctx;
-        seen_ok = ok;
-        SetEvent(done);
-    }
-}
-
-/* 1 when the target was suspended within limit and seen holds its context, 0 when the limit ran
- * out first, -1 on an error */
-static int suspend_once(DWORD limit)
-{
-    SetEvent(request);
-    DWORD w = WaitForSingleObject(done, limit);
-    if (w == WAIT_TIMEOUT)
-        return 0;
-    return w == WAIT_OBJECT_0 && seen_ok ? 1 : -1;
 }
 
 enum
@@ -217,9 +187,7 @@ int main(void)
     }
     eb_target = (void *)next;
     printf("gw2 test exitbell: FEX's DLL is %s\n", fex ? "loaded" : "not found");
-    request = CreateEventW(NULL, FALSE, FALSE, NULL);
-    done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!request || !done || !CreateThread(NULL, 0, suspender, NULL, 0, NULL))
+    if (!start_suspender())
     {
         printf("gw2 test exitbell: FAILED: setup error %lu\n", GetLastError());
         return 1;

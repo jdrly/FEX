@@ -593,6 +593,7 @@ e7145e471b2afb121b769628b63cd37060f82292 inline-calls
 .depot/* ci
 .github/* ci
 tests/gw2/* tests
+FEXCore/unittests/APITests/TestContext.h tests
 docs/gw2/* docs
 AGENTS.md docs
 CLAUDE.md docs

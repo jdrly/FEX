@@ -36,7 +36,7 @@
 # The summary ends with a table of every case and whether it passed under each FEX. A case is
 # open from its check or stats line (or begin_case, for a check in cases.zsh that runs run.zsh
 # itself) until the next one, and fails when anything failed while it was open, its own checks
-# included. A label that ends in -dev or -engine-like is a case of that rerun set
+# included. A label that ends in -dev, -engine-like, -inline or -suspfree is a case of that rerun set
 # (jdrly/gw2-on-mac#325), and the table names the set.
 #
 # With GW2_LANE=long or GW2_LANE=short in the environment it runs a part of the cases, so the
@@ -215,6 +215,7 @@ for label in $result_labels; do
     (*-engine-like) in_set=engine-like ;;
     (*-dev) in_set=dev ;;
     (*-inline) in_set=inline ;;
+    (*-suspfree) in_set=suspfree ;;
   esac
   print "| $label | $in_set | ${results[$label/engine]:--} | ${results[$label/mine]:--} |"
 done

@@ -3,6 +3,8 @@
 // (Source/Windows/Common/SuspendRelocator.h) and JIT safe-point tail metadata (LookupSuspendBlockInfo).
 #include <catch2/catch_test_macros.hpp>
 
+#include "TestContext.h"
+
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
@@ -50,19 +52,6 @@ std::string DisasmOne(uint64_t Addr, uint32_t Word) {
   Decoder.Decode(reinterpret_cast<const vixl::aarch64::Instruction*>(&Word));
   return Disasm.GetOutput();
 }
-
-class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
-public:
-  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
-  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return {0, UINT64_MAX, false};
-  }
-  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return std::nullopt;
-  }
-};
-
-class DummySignalDelegator final : public FEXCore::SignalDelegator {};
 
 size_t g_AllocCallbacks = 0;
 void TestOnCodeBufferAlloc(uint64_t Begin, uint64_t End) {
@@ -422,13 +411,7 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
 
     FEXCore::Core::CPUState::gdt_segment Gdt[32] {};
     auto* Frame = Thread->CurrentFrame;
-    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Gdt[0];
-    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Gdt[0];
-    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
-    auto GDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
-    FEXCore::Core::CPUState::SetGDTBase(GDT, 0);
-    GDT->L = 1;
-    GDT->D = 0;
+    Init64BitGDT(Frame->State, Gdt);
 
     const std::array<std::pair<const uint8_t*, const char*>, 2> Cases {{
       {GuestLoop, "loop+repmovsb"},
@@ -465,13 +448,12 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
         CHECK(ReconstructedRIP < GuestRIP + 16);
       }
 
-      // First instruction inside the loop body (past entry) should NOT be a safe point.
+      // The instruction after the entry must not be a safe point. Only a spill's sub from the stack pointer could
+      // sit between the two safe points of an entry, and neither snippet spills.
       if (Info.SubblocksEnd > HostEntry + 8) {
         FEXCore::Context::Context::SuspendBlockInfo MidInfo;
         REQUIRE(CTX->LookupSuspendBlockInfo(Thread, HostEntry + 4, MidInfo));
-        if (!detail::ContainsSorted(Info.SafePoints, HostEntry + 4)) {
-          CHECK(!MidInfo.IsAtSafePoint);
-        }
+        CHECK(!MidInfo.IsAtSafePoint);
       }
     }
 
@@ -496,9 +478,7 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
       auto* X87Thread = X87CTX->CreateThread(nullptr);
       REQUIRE(X87Thread != nullptr);
       auto* X87Frame = X87Thread->CurrentFrame;
-      X87Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Gdt[0];
-      X87Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Gdt[0];
-      X87Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+      Init64BitGDT(X87Frame->State, Gdt);
 
       const uint64_t GuestRIP = reinterpret_cast<uint64_t>(GuestX87Call);
       const uint64_t ExpectedReturnRIP = GuestRIP + 0x0b;
@@ -559,9 +539,7 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
       auto* ICThread = ICCTX->CreateThread(nullptr);
       REQUIRE(ICThread != nullptr);
       auto* ICFrame = ICThread->CurrentFrame;
-      ICFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Gdt[0];
-      ICFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Gdt[0];
-      ICFrame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
+      Init64BitGDT(ICFrame->State, Gdt);
 
       const uint64_t GuestRIP = reinterpret_cast<uint64_t>(GuestIndirectCall);
       const uintptr_t HostEntry = ICImpl->CompileBlock(ICFrame, GuestRIP, 0);

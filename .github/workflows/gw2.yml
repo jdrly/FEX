@@ -7,131 +7,6 @@
 #     mode=stress    the jobs budget and stress and nothing else, with fex=<commit> and rounds=<n>
 # .github/gw2/workflows.py says where the two may differ, and .github/workflows/lint.yml, which is
 # free, checks that on every pull request and push.
-#
-# scope: what the run owes (docs/gw2/adr/0027, .github/gw2/scope.py, jdrly/gw2-on-mac#572):
-#   - on gw2-on-mac everything, always
-#   - on a work branch what its diff to gw2-on-mac calls for: documents only (*.md, docs/) run lint
-#     and nothing else, and an ordinary diff runs the fast engine test stage and only the assembly
-#     passes its files call for, and may use a saved build of $BASE_COMMIT
-#   - one that changes .depot/, .github/, tests/gw2/ or a submodule, or whose changes I can't read
-#     whole, owes everything
-# build: the three CMake trees of Mach9's bin/build-fex.sh (.github/gw2/fex.zsh), in the engine's
-#   paths, on $RUNNER with Xcode $XCODE_VERSION, macOS 27.0 and llvm-mingw $LLVM_MINGW_VERSION,
-#   through ccache as Mach9 compiled. Each build makes libarm64ecfex.dll, libwow64fex.dll
-#   (stripped as Mach9's bundle strips them), libarm64ecfex.so and libwow64fex.so. In the trees,
-#   one after the other:
-#   - $BASE_COMMIT, the commit the engine's FEX was built from, which has to say $BASE_VERSION. A
-#     work branch may use the build a run on gw2-on-mac saved (.github/gw2/cache.py): same
-#     toolchain, scripts and commit, every file as it was saved, and the compare below run again on
-#     it. Then the two broken builds below are skipped. They run whenever $BASE_COMMIT was built.
-#     .github/gw2/compare.py baseline compares each file with the engine's: the same exports and
-#     imports; the DLLs every byte but the two link times, with the build id on a line of its own;
-#     the .so files with the strict gate (jdrly/wine's byte gate) when the runner and Xcode are the
-#     engine's ($ENGINE_RUNNER, Xcode $ENGINE_XCODE_VERSION), and otherwise with the structural
-#     gate: the engine's shape and functions by name, other function bytes only a report
-#   - the same with one line of BTCpu64NotifyMemoryDirty changed (ARM64EC only): the compare has to
-#     fail on libarm64ecfex.dll alone and its listing has to name the function. Then with one line
-#     of FEXUnixLib_GetPIDHandler changed (both .so files): the object compare against the base
-#     build, with no changed input, has to fail on exactly the two FEXUnixLib.cpp objects, and with
-#     the strict gate the baseline compare on exactly the two .so files
-#   - this commit, every object compiled again, compared by compare.py patched: each object the
-#     four files link, none of whose inputs (ninja's dependency record: its source and every header
-#     the compiler read) the commit changes and whose compile command is the base's, is the base
-#     build's byte for byte; the summary lists the others with the changed inputs that touched them
-#   - this commit with callret_sp moved in CPUState: Source/Windows/Common/GW2Contract.h has to
-#     stop the build and name the constant in jdrly/wine that has to follow
-#   The function listing after a failed DLL gate only names what differs; it is not the gate.
-#   Artifact fex-arm64-<commit>: aarch64-windows/ and aarch64-unix/ as the engine has them,
-#   VERSION, LICENSE and NOTICES, kept 7 days. VERSION's line "switches: …" names every FEX_*
-#   option this commit adds to Config.json.in over the base, then each value of one of upstream's
-#   options that works only in my fork (FEX_HOSTFEATURES=disableavx, jdrly/gw2-on-mac#118). Its
-#   line "fixes: …" names the fixes of mine the app keys on (docs/gw2/adr/0011).
-#   Then, in the same job (so it stays one macOS job at a time), the test stage on the engine:
-#   the release tarball unpacked twice, once as it is and once with my libarm64ecfex.dll (also as
-#   xtajit64.dll) and libarm64ecfex.so, and tests/gw2/engine.zsh runs every case of
-#   tests/gw2/cases.zsh under each, in a scratch prefix, without a window. The fast stage runs a
-#   short list under my FEX only, plus every case that sets a FEX_* switch the diff touches
-#   (engine.zsh, GW2_SCOPE; tests/gw2/scope-check.zsh --list shows it). It runs twice at once,
-#   in the same step: the cases of counters.exe and codebuf.exe under my FEX in one lane, with a
-#   second copy of my engine, and every other case in the other (jdrly/gw2-on-mac#235).
-#   Today: Mach9's
-#   smoke/fex.c (athei/mach9 at $MACH9_COMMIT, by its sha256) in FEX's default mode and with
-#   FEX_SMCCHECKS=full; the same with FEX's log on, which says whether hardware TSO works on this
-#   runner (the summary's Reports); and tests/gw2/native/fexstats, which reads the FEX version out
-#   of FEX_PROFILESTATS's stats object: $BASE_VERSION under the engine's files, this commit's under
-#   mine.
-#   To add a test: the program as tests/gw2/<name>.c (built for Win64 x86_64 as <name>.exe, with
-#   tests/gw2/gw2test.h when the reader has to look at it; a native ARM64EC DLL it loads as
-#   tests/gw2/arm64ec/<name>.c, built as <name>.dll next to it) and one line in tests/gw2/cases.zsh:
-#   check (a line it has to print), stats (the same, plus a pattern the reader's last read has to
-#   match) or report (a yes or no from a case's log). engine.zsh's header says how each works.
-# core: FEX's own tests on GitHub's arm64 Linux runner ($CORE_RUNNER), FEX built natively, with
-#   FEX_DISPATCHERL1LOOKUP and FEX_ENTRYHEADERLOOKUP on, their default (jdrly/gw2-on-mac#266): the
-#   assembly tests (unittests/ASM, unittests/32Bit_ASM) with FEX_HOSTFEATURES=disablesve,disableafp,
-#   since that host has SVE and my Mac doesn't, the assembly tests again with
-#   FEX_DISPATCHERL1LOOKUP=0, whose failures have to be the first pass's, and the instruction count tests
-#   (unittests/InstructionCountCI), with each listing whose numbers this commit's JIT changes. The
-#   assembly and instruction count tests run once more with FEX_ENTRYHEADERLOOKUP=0
-#   (jdrly/gw2-on-mac#162), and a block's entry, as CodeSizeValidation measures it, has to be two
-#   instructions shorter with it at 1 than at 0, and unset the same as at 1. A return's exit, as
-#   CodeSizeValidation prints a ret block, has to be eight instructions shorter at its site with
-#   FEX_RETURNLOOKUPOUTOFLINE at 1 than at 0, and unset the same code as at 0 (jdrly/gw2-on-mac#343).
-#   Three instructions CodeSizeValidation compiles above 4 GB, a [rip + …] load, a call's push of its
-#   return address and add [rip + …], rax, have to be 2, 2 and 5 instructions shorter with
-#   FEX_GUESTADDRESSLITERALS at 1 than at 0, and unset the same code as at 0 (jdrly/gw2-on-mac#391).
-#   The assembly tests run once more with #343's, #391's, #395's, #390's, #393's, #454's, #455's and
-#   #394's switches on (FEX_RETURNLOOKUPOUTOFLINE, FEX_GUESTADDRESSLITERALS,
-#   FEX_FOLDBRANCHPASTMARKERS, FEX_ABIFLAGS=both, FEX_MEMCPYTAIL, FEX_BITTESTFOLD, FEX_COPYPROP,
-#   FEX_INDIRECTCALLCACHE), as a dev build of my app runs them. That pass is asm-cuts, named for
-#   #164's two switches, which it ran too until I dropped them on 2026-11-27 (docs/gw2/adr/0013).
-#   TestHarnessRunner gives FEX_ABIFLAGS the test's code as its range, and no test reads an
-#   arithmetic flag across a call or a return (docs/gw2/adr/0017). asm-inline is asm-cuts with
-#   FEX_INLINECALLS=64 and no list, so every direct call whose callee qualifies compiles into its
-#   caller's unit, and it has to fail what asm-cuts fails (jdrly/gw2-on-mac#408, docs/gw2/adr/0019).
-#   FEX_INLINERETELIDE (jdrly/gw2-on-mac#456, docs/gw2/adr/0023) acts on ARM64EC only, where async
-#   Linux signals cannot resume inside a leaf; CodeSizeValidation probes safe and memory-writing
-#   inlined leaves under HostType=Arm64ec and asserts that FEX_INLINERETELIDE=1 drops the return
-#   check and miss exit on the safe leaf while keeping the push and leaving the writer unchanged.
-#   FEXCore's API tests check the lookup cache's unmark-before-free order (LookupCache.cpp,
-#   jdrly/gw2-on-mac#406), FEX_SUSPENDWITHOUTPOLL's ARM64 out-of-line relocator and safe-point
-#   tail decoding (SuspendWithoutPoll.cpp, jdrly/gw2-on-mac#410), and Apple APFLG flag state and
-#   codegen (APFLG.cpp, jdrly/gw2-on-mac#397). CodeSizeValidation also checks
-#   FEX_HOSTFEATURES=enableapflg drops software parity folding on add+setp while unset matches
-#   disableapflg.
-#   FEX_SKIPRETURNSITESUSPENDCHECK (jdrly/gw2-on-mac#389) and FEX_SUSPENDWITHOUTPOLL
-#   (jdrly/gw2-on-mac#410) change JIT polling only on Windows: on Linux the asm passes run with
-#   them off.
-#   Of the assembly passes, only asm runs in every core job. The others all run on gw2-on-mac
-#   and on a branch with the full scope. An ordinary branch runs asm-cuts
-#   when it changes FEXCore/Source/Interface/Core or IR, asm-inline too when it changes a file the
-#   inliner is in, and a pass that turns a lookup off when it touches that lookup's switch
-#   (jdrly/gw2-on-mac#326, #572). Everything else in this job always runs.
-#   The failures are compared with tests/gw2/core-failures.txt, the
-#   engine's commit's, whose lines count for the runs with the options too: a test that isn't on
-#   that list may not fail; one on it that passes now is reported.
-# Since 2026-11-12 it runs on GitHub's Xcode 27 image: macos-26 runners weren't being assigned, and I
-# have no Mac of my own for it. Xcode 27's clang isn't the engine's, so the .so files get the
-# structural gate. Going back is one edit: RUNNER and XCODE_VERSION below to the engine's values.
-# lint: .github/gw2/lint.sh, everything Linux can check without a build.
-# publish: with publish=true on gw2-on-mac, after the others are green, packs
-#   fex-arm64-<commit>.tar.xz, prints its sha256 and adds it to the pre-release arm64-builds, the one
-#   release this workflow makes, never marked latest. It keeps the 30 newest and every commit in
-#   .github/gw2/protected-pins.txt (.github/gw2/prune.py).
-# stress: on my word only, mode=stress
-#   (jdrly/gw2-on-mac#132). It builds nothing of FEX: it takes the build of my FEX that a run
-#   published (fex-arm64-<commit>.tar.xz on arm64-builds) or, failing that, the artifact a run
-#   left (kept 7 days). tests/gw2/stress.zsh starts counters.exe and Mach9's smoke
-#   program under the engine's FEX, under mine (both lookups on, the default) and under mine with
-#   both lookups at 0, with FEX_DYNAMICL1CACHE unset and at 0,
-#   for <rounds> rounds (5 unless the run says otherwise). Its time limits come from
-#   stress.zsh --budget <rounds>: the seconds after which no run starts are
-#   <rounds> times a round's planned time plus the prefixes, the step gets one longest run and a
-#   minute more, the job 5 minutes more than the step. With 12 combinations and 5 rounds that is
-#   no run after 2010 s, the step at 37 minutes and the job at 42. The summary has the table of
-#   passes, crashes and hangs and which combinations got fewer runs; the artifact stress-<run id>
-#   the logs and samples. The job budget, on Linux, works out the limits and stops the run at once
-#   when another run of this workflow is queued or running: a manual run takes no slot from a
-#   build, and a refused one never takes a macOS runner.
 name: GW2
 
 on:
@@ -334,6 +209,7 @@ jobs:
           mkdir -p toolchains
           curl -fsSL --retry 3 -o toolchains/mach9.tar.xz \
             "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz"
+          echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | shasum -a 256 -c
       - name: Save Mach9
         if: steps.mach9.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -459,8 +335,7 @@ jobs:
           "$GW2/fex.zsh" build "$BASE/files" "$BASE_VERSION"
           "$GW2/fex.zsh" record "$RUNNER_TEMP/base-record"
           python3 -I "$GW2/compare.py" record "$RUNNER_TEMP/base-record" "$SRC" "$BUILD"
-          # all that compare.py patched reads: it has each object's sha256, and the copies of the
-          # objects stay out of the cache
+          # all that compare.py patched reads: it has each object's sha256
           cp "$RUNNER_TEMP/base-record/record.json" "$BASE/record/"
           ccache --show-stats
       - name: Baseline compare
@@ -632,22 +507,12 @@ jobs:
         if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         run: |
           t=$RUNNER_TEMP/tests
-          mkdir -p "$t"
-          curl -fsSL --retry 3 -o "$t/fex.c" "https://raw.githubusercontent.com/athei/mach9/$MACH9_COMMIT/smoke/fex.c"
-          echo "$FEX_SMOKE_SHA256  $t/fex.c" | shasum -a 256 -c
-          # as Mach9's check_fex_runs builds it
-          "$MINGW_DIR/bin/x86_64-w64-mingw32-clang" -O2 -o "$t/fex.exe" "$t/fex.c"
-          for c in "$SRC"/tests/gw2/*.c; do
-            "$MINGW_DIR/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Werror -o "$t/$(basename "$c" .c).exe" "$c"
-          done
+          "$GW2/fex.zsh" programs "$t" "$SRC"/tests/gw2/*.c
           # native ARM64EC DLLs that a program loads, such as fpcr.dll for fpcr.exe (jdrly/gw2-on-mac#392).
           for c in "$SRC"/tests/gw2/arm64ec/*.c; do
             [[ -f $c ]] || continue
             "$MINGW_DIR/bin/arm64ec-w64-mingw32-clang" -O2 -Wall -Werror -shared -o "$t/$(basename "$c" .c).dll" "$c"
           done
-          # FEX's arm64 path in SHMStats.h; CMake sets ARCHITECTURE_arm64 for FEX's own builds
-          /usr/bin/clang++ -std=c++20 -O2 -Wall -Werror -DARCHITECTURE_arm64 -o "$t/fexstats" "$SRC/tests/gw2/native/fexstats.cpp" \
-            -I"$SRC/FEXCore/include" -I"$SRC/Source"
           ls -l "$t"
       # Two copies of the engine: its own, and one with my ARM64EC FEX (the app installs that half
       # only; the WoW64 half stays the engine's). APFS clones, so the copy is free.
@@ -656,14 +521,7 @@ jobs:
         if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
         run: |
           e=$RUNNER_TEMP/engine-own m=$RUNNER_TEMP/engine-mine
-          mkdir -p "$e"
-          tar -xf toolchains/mach9.tar.xz -C "$e"
-          cp -Rc "$e" "$m"
-          w=$m/wine/lib/wine
-          install -m 755 dist/fex/aarch64-windows/libarm64ecfex.dll "$w/aarch64-windows/libarm64ecfex.dll"
-          install -m 755 dist/fex/aarch64-windows/libarm64ecfex.dll "$w/aarch64-windows/xtajit64.dll"
-          install -m 755 dist/fex/aarch64-unix/libarm64ecfex.so "$w/aarch64-unix/libarm64ecfex.so"
-          xattr -drs com.apple.quarantine "$e" "$m"
+          "$GW2/fex.zsh" engines toolchains/mach9.tar.xz dist/fex "$e" "$m"
           for d in "$e" "$m"; do
             shasum -a 256 "$d"/wine/lib/wine/aarch64-windows/{libarm64ecfex,xtajit64}.dll "$d"/wine/lib/wine/aarch64-unix/libarm64ecfex.so
           done
@@ -689,24 +547,19 @@ jobs:
           export GW2_SCOPE=$TESTS GW2_SWITCHES=$SWITCHES
           mine=$(LC_ALL=C grep -aoE 'FEX-[0-9]+(\.[0-9]+)?-[0-9]+-g[0-9a-f]{7,}' dist/fex/aarch64-windows/libarm64ecfex.dll | sort -u)
           status=0
-          # stage <lane> <copy of my engine>: engine.zsh with that copy, in that lane (none: every case)
+          # stage <lane> <copy of my engine>: engine.zsh with that copy, in that lane
           stage() {
             GW2_LANE=$1 GW2_APFLG_WINE=$RUNNER_TEMP/engine-mine-apflg/wine \
               "$SRC/tests/gw2/engine.zsh" "$RUNNER_TEMP/engine-own/wine" "$RUNNER_TEMP/$2/wine" "$RUNNER_TEMP/tests" \
               "$RUNNER_TEMP/engine-tests" "$BASE_VERSION" "$mine"
           }
-          if grep -q GW2_LANE "$SRC/tests/gw2/engine.zsh"; then
-            # two lanes side by side (jdrly/gw2-on-mac#235): counters.exe and codebuf.exe under
-            # my FEX in one, every other case in the other
-            stage long engine-mine-long >"$RUNNER_TEMP/engine-tests-long.md" &
-            long=$!
-            stage short engine-mine >"$RUNNER_TEMP/engine-tests.md" || status=1
-            wait "$long" || status=1
-            cat "$RUNNER_TEMP/engine-tests-long.md" >>"$RUNNER_TEMP/engine-tests.md"
-          else
-            # a branch from before the lanes: its engine.zsh runs every case in one process
-            stage "" engine-mine >"$RUNNER_TEMP/engine-tests.md" || status=1
-          fi
+          # two lanes side by side (jdrly/gw2-on-mac#235): counters.exe and codebuf.exe under
+          # my FEX in one, every other case in the other
+          stage long engine-mine-long >"$RUNNER_TEMP/engine-tests-long.md" &
+          long=$!
+          stage short engine-mine >"$RUNNER_TEMP/engine-tests.md" || status=1
+          wait "$long" || status=1
+          cat "$RUNNER_TEMP/engine-tests-long.md" >>"$RUNNER_TEMP/engine-tests.md"
           tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/engine-tests.md"
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -888,95 +741,69 @@ jobs:
           # Verify FEX_HOSTFEATURES=enableapflg gracefully falls back on non-Apple Linux arm64
           suite asm-apflg-fallback 'Flags/(AF_negative_imm|APFLG_loop_passthrough|APFLG_repe_cmps)\.asm$' FEX_HOSTFEATURES=disablesve,disableafp,enableapflg
           LC_ALL=C sort "$out"/*.failed >"$out/failures"
-          # a block's entry, from CodeSizeValidation's NOP block, with FEX_ENTRYHEADERLOOKUP off, on
-          # and unset, which has to be on
-          for v in 0 1 unset; do
-            if [[ $v == unset ]]; then vars=(-u FEX_ENTRYHEADERLOOKUP); else vars=("FEX_ENTRYHEADERLOOKUP=$v"); fi
-            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/Primary.json.instcountci 2>&1 |
-              grep -m 1 '^Block entry: ' >"$out/entry-$v" || true
-            echo "FEX_ENTRYHEADERLOOKUP=$v: $(cat "$out/entry-$v")" | tee -a "$out/totals"
-          done
-          off=$(sed -n 's/^Block entry: \([0-9]*\) .*/\1/p' "$out/entry-0") on=$(sed -n 's/^Block entry: \([0-9]*\) .*/\1/p' "$out/entry-1")
-          default=$(sed -n 's/^Block entry: \([0-9]*\) .*/\1/p' "$out/entry-unset")
-          if [[ -z $off || -z $on ]] || (( on != off - 2 )); then
-            echo "::error::a block's entry has to be two instructions shorter with FEX_ENTRYHEADERLOOKUP=1: ${off:-none} off, ${on:-none} on"
-            status=1
-          fi
-          if [[ -z $default || $default != "$on" ]]; then
-            echo "::error::FEX_ENTRYHEADERLOOKUP unset has to be on: ${default:-none} unset, ${on:-none} on"
-            status=1
-          fi
-          # a return's exit, from CodeSizeValidation's ret block, with FEX_RETURNLOOKUPOUTOFLINE off, on and
-          # unset, which has to be off and the same code (jdrly/gw2-on-mac#343). On, the eight instructions of
-          # the L1 lookup leave the return site for the end of the unit.
-          for v in 0 1 unset; do
-            if [[ $v == unset ]]; then vars=(-u FEX_RETURNLOOKUPOUTOFLINE); else vars=("FEX_RETURNLOOKUPOUTOFLINE=$v"); fi
-            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/Primary.json.instcountci 2>&1 |
-              grep -E '^Return (site|rest): ' >"$out/return-$v" || true
-            sed "s/^/FEX_RETURNLOOKUPOUTOFLINE=$v: /" "$out/return-$v" | tee -a "$out/totals"
-          done
-          off=$(sed -n 's/^Return site: \([0-9]*\) .*/\1/p' "$out/return-0") on=$(sed -n 's/^Return site: \([0-9]*\) .*/\1/p' "$out/return-1")
-          if [[ -z $off || -z $on ]] || (( off == 0 || on == 0 || on != off - 8 )); then
-            echo "::error::a return site has to be eight instructions shorter with FEX_RETURNLOOKUPOUTOFLINE=1: ${off:-none} off, ${on:-none} on"
-            status=1
-          fi
-          # the site only: the rest ends in the exit linker's address, which changes from run to run
-          if ! grep '^Return site: ' "$out/return-0" >"$out/site-0" || ! grep '^Return site: ' "$out/return-unset" | cmp -s "$out/site-0" -; then
-            echo "::error::FEX_RETURNLOOKUPOUTOFLINE unset has to emit the return as at 0"
-            status=1
-          fi
-          # three instructions above 4 GB, from CodeSizeValidation's probes, with FEX_GUESTADDRESSLITERALS off,
-          # on and unset, which has to be off and the same code (jdrly/gw2-on-mac#391). On, the address is one
-          # ldr of a literal in place of three moves, and add [rip + …], rax builds it once in place of twice.
-          # A listing that counts other numbers with the switch on exits 1; a signal (128 and up) fails the check.
-          for v in 0 1 unset; do
-            if [[ $v == unset ]]; then vars=(-u FEX_GUESTADDRESSLITERALS); else vars=("FEX_GUESTADDRESSLITERALS=$v"); fi
-            rc=0
-            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/Primary.json.instcountci \
-              >"$out/address-all-$v" 2>&1 || rc=$?
-            grep -E '^Guest address (load|call|rmw): ' "$out/address-all-$v" >"$out/address-$v" || true
-            sed "s/^/FEX_GUESTADDRESSLITERALS=$v: /" "$out/address-$v" | tee -a "$out/totals"
-            if (( rc >= 128 )); then
-              echo "::error::CodeSizeValidation ended with $rc with FEX_GUESTADDRESSLITERALS=$v"
-              tail -n 20 "$out/address-all-$v"
+          # probe <name> <lines> <listing> <switch> <values> [<VAR=value>...]: CodeSizeValidation's lines that
+          # match <lines>, with <switch> at each of <values> and unset, into $out/<name>-<value>. A listing
+          # that counts other numbers with the switch on exits 1; a signal (128 and up) fails the check.
+          probe() {
+            local name=$1 lines=$2 listing=$3 switch=$4 values=$5 v rc vars
+            shift 5
+            for v in $values unset; do
+              if [[ $v == unset ]]; then vars=(-u "$switch" "$@"); else vars=("$@" "$switch=$v"); fi
+              rc=0
+              env "${vars[@]}" build/Bin/CodeSizeValidation "build/unittests/InstructionCountCI/$listing.json.instcountci" \
+                >"$out/$name-all-$v" 2>&1 || rc=$?
+              grep -E "$lines" "$out/$name-all-$v" >"$out/$name-$v" || true
+              sed "s/^/$switch=$v: /" "$out/$name-$v" | tee -a "$out/totals"
+              if (( rc >= 128 )); then
+                echo "::error::CodeSizeValidation ended with $rc with $switch=$v"
+                tail -n 20 "$out/$name-all-$v"
+                status=1
+              fi
+            done
+          }
+          # count <name>-<value> <label>: the instructions that probe line counts
+          count() { sed -n "s/^$2: \([0-9]*\) .*/\1/p" "$out/$1"; }
+          # shorter <name> <switch> <label> <n> [<least>]: <label> has to be <n> instructions shorter at 1
+          # than at 0, and at least <least> long there (1)
+          shorter() {
+            local off on
+            off=$(count "$1-0" "$3") on=$(count "$1-1" "$3")
+            if [[ -z $off || -z $on ]] || (( on < ${5:-1} || on != off - $4 )); then
+              echo "::error::${3,} has to be $4 instructions shorter with $2=1: ${off:-none} off, ${on:-none} on"
               status=1
             fi
-          done
-          for probe in load:2 call:2 rmw:5; do
-            name=${probe%:*} fewer=${probe#*:}
-            off=$(sed -n "s/^Guest address $name: \([0-9]*\) .*/\1/p" "$out/address-0")
-            on=$(sed -n "s/^Guest address $name: \([0-9]*\) .*/\1/p" "$out/address-1")
-            if [[ -z $off || -z $on ]] || (( on == 0 || on != off - fewer )); then
-              echo "::error::the $name above 4 GB has to be $fewer instructions shorter with FEX_GUESTADDRESSLITERALS=1: ${off:-none} off, ${on:-none} on"
+          }
+          # unset_is <name> <switch> <value>: unset has to emit the same code as at <value>
+          unset_is() {
+            if [[ ! -s $out/$1-$3 ]] || ! cmp -s "$out/$1-$3" "$out/$1-unset"; then
+              echo "::error::$2 unset has to emit the $1 probes as at $3"
               status=1
             fi
-          done
-          if [[ ! -s $out/address-0 ]] || ! cmp -s "$out/address-0" "$out/address-unset"; then
-            echo "::error::FEX_GUESTADDRESSLITERALS unset has to emit the probes as at 0"
-            status=1
-          fi
-          # two inlined single-site leaves under ARM64EC, from CodeSizeValidation's probes, with FEX_INLINECALLS=16
-          # and FEX_INLINERETELIDE off, on and unset (jdrly/gw2-on-mac#456). On, the read-only leaf drops its
-          # return check and miss exit while keeping the call-site push, and the pointer-writing callee stays unchanged.
-          for v in 0 1 unset; do
-            if [[ $v == unset ]]; then vars=(-u FEX_INLINERETELIDE FEX_INLINECALLS=16); else vars=(FEX_INLINECALLS=16 "FEX_INLINERETELIDE=$v"); fi
-            rc=0
-            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/Primary.json.instcountci \
-              >"$out/inline-ret-all-$v" 2>&1 || rc=$?
-            grep -E '^Inline ret (safe|write): ' "$out/inline-ret-all-$v" >"$out/inline-ret-$v" || true
-            sed "s/^/FEX_INLINERETELIDE=$v: /" "$out/inline-ret-$v" | tee -a "$out/totals"
-            if (( rc >= 128 )); then
-              echo "::error::CodeSizeValidation ended with $rc with FEX_INLINERETELIDE=$v"
-              tail -n 20 "$out/inline-ret-all-$v"
-              status=1
-            fi
-          done
-          if [[ ! -s $out/inline-ret-0 ]] || ! cmp -s "$out/inline-ret-0" "$out/inline-ret-unset"; then
-            echo "::error::FEX_INLINERETELIDE unset has to emit the inline ret probes as at 0"
-            status=1
-          fi
-          safe_off=$(sed -n 's/^Inline ret safe: \([0-9]*\) .*/\1/p' "$out/inline-ret-0")
-          safe_on=$(sed -n 's/^Inline ret safe: \([0-9]*\) .*/\1/p' "$out/inline-ret-1")
+          }
+          # a block's entry, from CodeSizeValidation's NOP block, which may be empty with the switch on. Unset has to be on.
+          probe entry '^Block entry: ' Primary FEX_ENTRYHEADERLOOKUP "0 1"
+          shorter entry FEX_ENTRYHEADERLOOKUP "Block entry" 2 0
+          unset_is entry FEX_ENTRYHEADERLOOKUP 1
+          # a return's exit, from its ret block (jdrly/gw2-on-mac#343). On, the eight instructions of the L1
+          # lookup leave the return site for the end of the unit. Unset is compared at the site only: the
+          # rest ends in the exit linker's address, which changes from run to run.
+          probe return '^Return (site|rest): ' Primary FEX_RETURNLOOKUPOUTOFLINE "0 1"
+          shorter return FEX_RETURNLOOKUPOUTOFLINE "Return site" 8
+          for v in 0 unset; do grep '^Return site: ' "$out/return-$v" >"$out/return-site-$v" || true; done
+          unset_is return-site FEX_RETURNLOOKUPOUTOFLINE 0
+          # three instructions above 4 GB (jdrly/gw2-on-mac#391). On, the address is one ldr of a literal in
+          # place of three moves, and add [rip + …], rax builds it once in place of twice.
+          probe address '^Guest address (load|call|rmw): ' Primary FEX_GUESTADDRESSLITERALS "0 1"
+          shorter address FEX_GUESTADDRESSLITERALS "Guest address load" 2
+          shorter address FEX_GUESTADDRESSLITERALS "Guest address call" 2
+          shorter address FEX_GUESTADDRESSLITERALS "Guest address rmw" 5
+          unset_is address FEX_GUESTADDRESSLITERALS 0
+          # two inlined single-site leaves under ARM64EC, with FEX_INLINECALLS=16 (jdrly/gw2-on-mac#456). On,
+          # the read-only leaf drops its return check and miss exit while keeping the call-site push, and the
+          # pointer-writing callee stays unchanged.
+          probe inline-ret '^Inline ret (safe|write): ' Primary FEX_INLINERETELIDE "0 1" FEX_INLINECALLS=16
+          unset_is inline-ret FEX_INLINERETELIDE 0
+          safe_off=$(count inline-ret-0 "Inline ret safe") safe_on=$(count inline-ret-1 "Inline ret safe")
           safe_line=$(grep '^Inline ret safe: ' "$out/inline-ret-1" || true)
           safe_tail=${safe_line#*\[ret x1\]}
           udf_off=$(grep '^Inline ret safe: ' "$out/inline-ret-0" | grep -o '\[udf #0x420f\]' | wc -l | tr -d ' ')
@@ -998,58 +825,18 @@ jobs:
             echo "::error::FEX_INLINERETELIDE=1 must leave the pointer-writing callee unchanged"
             status=1
           fi
-          # three indirect exits, from CodeSizeValidation's probes, with FEX_INDIRECTCALLCACHE off, on
-          # and unset, which has to be off and the same code (jdrly/gw2-on-mac#394). On, an indirect call
-          # drops from 11 to 6 instructions, a non-indexed memory jump from 9 to 4, and a register jump
-          # stays at 9.
-          for v in 0 1 unset; do
-            if [[ $v == unset ]]; then vars=(-u FEX_INDIRECTCALLCACHE); else vars=("FEX_INDIRECTCALLCACHE=$v"); fi
-            rc=0
-            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/Primary.json.instcountci \
-              >"$out/icache-all-$v" 2>&1 || rc=$?
-            grep -E '^Indirect (call|mem jump|reg jump): ' "$out/icache-all-$v" >"$out/icache-$v" || true
-            sed "s/^/FEX_INDIRECTCALLCACHE=$v: /" "$out/icache-$v" | tee -a "$out/totals"
-            if (( rc >= 128 )); then
-              echo "::error::CodeSizeValidation ended with $rc with FEX_INDIRECTCALLCACHE=$v"
-              tail -n 20 "$out/icache-all-$v"
-              status=1
-            fi
-          done
-          for probe in "call:5" "mem jump:5" "reg jump:0"; do
-            name=${probe%:*} fewer=${probe#*:}
-            off=$(sed -n "s/^Indirect $name: \([0-9]*\) .*/\1/p" "$out/icache-0")
-            on=$(sed -n "s/^Indirect $name: \([0-9]*\) .*/\1/p" "$out/icache-1")
-            if [[ -z $off || -z $on ]] || (( on == 0 || on != off - fewer )); then
-              echo "::error::the indirect $name has to be $fewer instructions shorter with FEX_INDIRECTCALLCACHE=1: ${off:-none} off, ${on:-none} on"
-              status=1
-            fi
-          done
-          if [[ ! -s $out/icache-0 ]] || ! cmp -s "$out/icache-0" "$out/icache-unset"; then
-            echo "::error::FEX_INDIRECTCALLCACHE unset has to emit the probes as at 0"
-            status=1
-          fi
-          # two APFLG probes, from CodeSizeValidation on FlagM/Primary (APFLG requires FlagM), with
-          # FEX_HOSTFEATURES=disableapflg, enableapflg and unset (jdrly/gw2-on-mac#397). Unset has to
-          # match disableapflg, and enableapflg has to drop software parity folding and shorten add-setp.
-          for v in disableapflg enableapflg unset; do
-            if [[ $v == unset ]]; then vars=(-u FEX_HOSTFEATURES); else vars=("FEX_HOSTFEATURES=$v"); fi
-            rc=0
-            env "${vars[@]}" build/Bin/CodeSizeValidation build/unittests/InstructionCountCI/FlagM/Primary.json.instcountci \
-              >"$out/apflg-all-$v" 2>&1 || rc=$?
-            grep -E '^APFLG (add-setp|neg-imm): ' "$out/apflg-all-$v" >"$out/apflg-$v" || true
-            sed "s/^/FEX_HOSTFEATURES=$v: /" "$out/apflg-$v" | tee -a "$out/totals"
-            if (( rc >= 128 )); then
-              echo "::error::CodeSizeValidation ended with $rc with FEX_HOSTFEATURES=$v"
-              tail -n 20 "$out/apflg-all-$v"
-              status=1
-            fi
-          done
-          if [[ ! -s $out/apflg-disableapflg ]] || ! cmp -s "$out/apflg-disableapflg" "$out/apflg-unset"; then
-            echo "::error::FEX_HOSTFEATURES unset has to emit the APFLG probes as with disableapflg"
-            status=1
-          fi
-          apflg_off=$(sed -n 's/^APFLG add-setp: \([0-9]*\) .*/\1/p' "$out/apflg-disableapflg")
-          apflg_on=$(sed -n 's/^APFLG add-setp: \([0-9]*\) .*/\1/p' "$out/apflg-enableapflg")
+          # three indirect exits (jdrly/gw2-on-mac#394). On, an indirect call drops from 11 to 6 instructions,
+          # a non-indexed memory jump from 9 to 4, and a register jump stays at 9.
+          probe icache '^Indirect (call|mem jump|reg jump): ' Primary FEX_INDIRECTCALLCACHE "0 1"
+          shorter icache FEX_INDIRECTCALLCACHE "Indirect call" 5
+          shorter icache FEX_INDIRECTCALLCACHE "Indirect mem jump" 5
+          shorter icache FEX_INDIRECTCALLCACHE "Indirect reg jump" 0
+          unset_is icache FEX_INDIRECTCALLCACHE 0
+          # two APFLG probes on FlagM/Primary, since APFLG requires FlagM (jdrly/gw2-on-mac#397). enableapflg
+          # has to drop software parity folding and shorten add-setp.
+          probe apflg '^APFLG (add-setp|neg-imm): ' FlagM/Primary FEX_HOSTFEATURES "disableapflg enableapflg"
+          unset_is apflg FEX_HOSTFEATURES disableapflg
+          apflg_off=$(count apflg-disableapflg "APFLG add-setp") apflg_on=$(count apflg-enableapflg "APFLG add-setp")
           apflg_off_line=$(grep '^APFLG add-setp: ' "$out/apflg-disableapflg" || true)
           apflg_on_line=$(grep '^APFLG add-setp: ' "$out/apflg-enableapflg" || true)
           if [[ -z $apflg_off || -z $apflg_on ]] || (( apflg_on == 0 || apflg_on >= apflg_off )) \
@@ -1188,7 +975,7 @@ jobs:
           echo "releases/latest: ${latest:-none}"
           [[ $latest != "$RELEASE" ]]
 
-  # The jobs of mode=stress (jdrly/gw2-on-mac#132, #172), see the top. Not in the builds' group
+  # The jobs of mode=stress (jdrly/gw2-on-mac#132, #172). Not in the builds' group
   # gw2-macos-build, where a build would have to wait for it. budget checks for other runs instead,
   # and works out stress's time limits, which an expression can't compute.
   budget:
@@ -1248,6 +1035,7 @@ jobs:
     env:
       FEX: ${{ inputs.fex || github.sha }}
       ROUNDS: ${{ inputs.rounds }}
+      SRC: ${{ github.workspace }}/src
       MINGW_DIR: /Users/runner/llvm-mingw
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -1309,24 +1097,8 @@ jobs:
       # as the build job builds them
       - name: The programs
         run: |
-          echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | shasum -a 256 -c
-          t=$RUNNER_TEMP/tests
-          mkdir -p "$t"
-          curl -fsSL --retry 3 -o "$t/fex.c" "https://raw.githubusercontent.com/athei/mach9/$MACH9_COMMIT/smoke/fex.c"
-          echo "$FEX_SMOKE_SHA256  $t/fex.c" | shasum -a 256 -c
-          "$MINGW_DIR/bin/x86_64-w64-mingw32-clang" -O2 -o "$t/fex.exe" "$t/fex.c"
-          "$MINGW_DIR/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Werror -o "$t/counters.exe" src/tests/gw2/counters.c
-          /usr/bin/clang++ -std=c++20 -O2 -Wall -Werror -DARCHITECTURE_arm64 -o "$t/fexstats" src/tests/gw2/native/fexstats.cpp \
-            -Isrc/FEXCore/include -Isrc/Source
-          e=$RUNNER_TEMP/engine-own m=$RUNNER_TEMP/engine-mine
-          mkdir -p "$e"
-          tar -xf toolchains/mach9.tar.xz -C "$e"
-          cp -Rc "$e" "$m"
-          w=$m/wine/lib/wine
-          install -m 755 "$RUNNER_TEMP/fex/aarch64-windows/libarm64ecfex.dll" "$w/aarch64-windows/libarm64ecfex.dll"
-          install -m 755 "$RUNNER_TEMP/fex/aarch64-windows/libarm64ecfex.dll" "$w/aarch64-windows/xtajit64.dll"
-          install -m 755 "$RUNNER_TEMP/fex/aarch64-unix/libarm64ecfex.so" "$w/aarch64-unix/libarm64ecfex.so"
-          xattr -drs com.apple.quarantine "$e" "$m"
+          src/.github/gw2/fex.zsh programs "$RUNNER_TEMP/tests" src/tests/gw2/counters.c
+          src/.github/gw2/fex.zsh engines toolchains/mach9.tar.xz "$RUNNER_TEMP/fex" "$RUNNER_TEMP/engine-own" "$RUNNER_TEMP/engine-mine"
       - name: Run them
         id: run
         timeout-minutes: ${{ fromJSON(needs.budget.outputs.step_minutes) }}

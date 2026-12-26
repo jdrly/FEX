@@ -31,6 +31,8 @@
 #include <stdio.h>
 #include <windows.h>
 
+#include "fault.h"
+
 typedef int (*int_fn)(uint64_t value, const volatile int *p, uint64_t unused, uint64_t late);
 typedef int (*float_fn)(float a, float b, const volatile int *p);
 
@@ -101,31 +103,6 @@ DECLARE(ae, float_fn)
 DECLARE(b, float_fn)
 DECLARE(be, float_fn)
 DECLARE(le, float_fn)
-
-/* x86's arithmetic flags: CF, PF, AF, ZF, SF, OF */
-#define ARITH_FLAGS 0x8d5
-
-static volatile DWORD64 expected_rip, fault_length;
-static volatile LONG faults, wrong_faults;
-static volatile DWORD64 wrong_address, wrong_rip, seen_flags;
-
-static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
-{
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !expected_rip)
-        return EXCEPTION_CONTINUE_SEARCH;
-    DWORD64 address = (DWORD64)e->ExceptionRecord->ExceptionAddress, rip = e->ContextRecord->Rip;
-    InterlockedIncrement(&faults);
-    seen_flags = e->ContextRecord->EFlags & ARITH_FLAGS;
-    if (address != expected_rip || rip != expected_rip)
-    {
-        InterlockedIncrement(&wrong_faults);
-        wrong_address = address;
-        wrong_rip = rip;
-    }
-    /* past the load, also after a wrong answer, so the case can report it */
-    e->ContextRecord->Rip = expected_rip + fault_length;
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
 
 static int failed;
 static volatile int readable = 7;

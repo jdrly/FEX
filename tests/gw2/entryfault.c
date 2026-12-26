@@ -35,6 +35,8 @@
 #include <string.h>
 #include <windows.h>
 
+#include "fault.h"
+
 int ef_first(const volatile int *nowhere);
 int ef_return(const volatile int *nowhere);
 int ef_deep1(const volatile int *nowhere);
@@ -119,28 +121,6 @@ __asm__(".text\n"
         ".globl ef_spin_end\n"
         "ef_spin_end:\n"
         "  ret\n");
-
-static volatile DWORD64 expected_rip;
-static volatile DWORD64 fault_length;
-static volatile LONG faults, wrong_faults;
-static volatile DWORD64 wrong_address, wrong_rip;
-
-static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
-{
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !expected_rip)
-        return EXCEPTION_CONTINUE_SEARCH;
-    DWORD64 address = (DWORD64)e->ExceptionRecord->ExceptionAddress, rip = e->ContextRecord->Rip;
-    InterlockedIncrement(&faults);
-    if (address != expected_rip || rip != expected_rip)
-    {
-        InterlockedIncrement(&wrong_faults);
-        wrong_address = address;
-        wrong_rip = rip;
-    }
-    /* past the faulting instruction, also after a wrong answer, so the case can report it */
-    e->ContextRecord->Rip = expected_rip + fault_length;
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
 
 static int failed;
 

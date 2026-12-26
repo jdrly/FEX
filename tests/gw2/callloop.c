@@ -32,6 +32,8 @@
 #include <string.h>
 #include <windows.h>
 
+#include "suspend.h"
+
 typedef long long (*loop_fn)(volatile long long *counter, volatile LONG *stop, void *leaf);
 long long cl_direct(volatile long long *counter, volatile LONG *stop, void *leaf);
 long long cl_indirect(volatile long long *counter, volatile LONG *stop, void *leaf);
@@ -97,38 +99,6 @@ static DWORD WINAPI spinner(void *arg)
     (void)arg;
     result = running(&counter, &stop, (void *)cl_leaf);
     return 0;
-}
-
-/* The helper: on each request, suspends the target and reads its context. */
-static HANDLE target, request, done;
-static CONTEXT seen;
-static BOOL seen_ok;
-static DWORD seen_error;
-
-static DWORD WINAPI suspender(void *arg)
-{
-    (void)arg;
-    for (;;)
-    {
-        WaitForSingleObject(request, INFINITE);
-        CONTEXT ctx = {.ContextFlags = CONTEXT_FULL};
-        BOOL ok = SuspendThread(target) != (DWORD)-1 && GetThreadContext(target, &ctx);
-        seen_error = ok ? 0 : GetLastError();
-        seen = ctx;
-        seen_ok = ok;
-        SetEvent(done);
-    }
-}
-
-/* 1 when the target was suspended within limit and seen holds its context, 0 when the limit ran
- * out first (the helper still waits), -1 on an error */
-static int suspend_once(DWORD limit)
-{
-    SetEvent(request);
-    DWORD w = WaitForSingleObject(done, limit);
-    if (w == WAIT_TIMEOUT)
-        return 0;
-    return w == WAIT_OBJECT_0 && seen_ok ? 1 : -1;
 }
 
 static int failed;
@@ -273,9 +243,7 @@ int main(void)
         printf("gw2 test callloop: FAILED: GW2_CALLLOOP_EXPECT has to be leaf, both or any\n");
         return 1;
     }
-    request = CreateEventW(NULL, FALSE, FALSE, NULL);
-    done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!request || !done || !CreateThread(NULL, 0, suspender, NULL, 0, NULL))
+    if (!start_suspender())
     {
         printf("gw2 test callloop: FAILED: setup error %lu\n", GetLastError());
         return 1;

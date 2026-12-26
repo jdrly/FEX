@@ -37,6 +37,8 @@
 #include <string.h>
 #include <windows.h>
 
+#include "suspend.h"
+
 #define SUSPENDS 1000
 #define LIVE_GETCTX 200
 #define SUSPEND_LIMIT_MS 10000
@@ -226,41 +228,6 @@ static DWORD WINAPI spinner(void *arg)
         break;
     }
     return 0;
-}
-
-static HANDLE target, request, done;
-static BOOL request_suspend;
-static CONTEXT seen;
-static BOOL seen_ok;
-static DWORD seen_error;
-
-static DWORD WINAPI suspender(void *arg)
-{
-    (void)arg;
-    for (;;)
-    {
-        WaitForSingleObject(request, INFINITE);
-        CONTEXT ctx = {.ContextFlags = CONTEXT_FULL};
-        BOOL ok;
-        if (request_suspend)
-            ok = SuspendThread(target) != (DWORD)-1 && GetThreadContext(target, &ctx);
-        else
-            ok = GetThreadContext(target, &ctx);
-        seen_error = ok ? 0 : GetLastError();
-        seen = ctx;
-        seen_ok = ok;
-        SetEvent(done);
-    }
-}
-
-static int query_once(BOOL do_suspend, DWORD limit)
-{
-    request_suspend = do_suspend;
-    SetEvent(request);
-    DWORD w = WaitForSingleObject(done, limit);
-    if (w == WAIT_TIMEOUT)
-        return 0;
-    return w == WAIT_OBJECT_0 && seen_ok ? 1 : -1;
 }
 
 static BOOL wait_counter_move(long long was)
@@ -478,32 +445,25 @@ int main(void)
     const char *expect = getenv("GW2_SUSPFREE_EXPECT");
     BOOL run_all = (expect && strcmp(expect, "all") == 0);
 
-    request = CreateEventA(NULL, FALSE, FALSE, NULL);
-    done = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (!request || !done || !CreateThread(NULL, 0, suspender, NULL, 0, NULL))
+    if (!start_suspender())
     {
         printf("gw2 test suspfree: helper setup failed (%lu)\n", GetLastError());
         return 1;
     }
 
-    int rc = 0;
+    /* The first failure ends the run: its thread may still spin or be suspended, and the next case
+     * would share its counter, stop and result. */
+    int failed;
     if (run_all)
-    {
-        rc |= run_suspend_loop("cond-loop", LOOP_COND, sf_cond_loop, sf_cond_end, TRUE);
-        rc |= run_suspend_loop("jmp-loop", LOOP_JMP, sf_jmp_loop, sf_jmp_end, TRUE);
-        rc |= run_suspend_loop("lock-loop", LOOP_LOCK, sf_lock_loop, sf_lock_end, TRUE);
-        rc |= run_suspend_loop("rep-loop", LOOP_REP, sf_rep_loop, sf_rep_end, FALSE);
-        rc |= run_suspend_loop("cpuid-loop", LOOP_CPUID, sf_cpuid_loop, sf_cpuid_end, FALSE);
-        rc |= run_live_getctx();
-        rc |= run_setctx_redirect(LOOP_COND);
-    }
+        failed = run_suspend_loop("cond-loop", LOOP_COND, sf_cond_loop, sf_cond_end, TRUE) ||
+                 run_suspend_loop("jmp-loop", LOOP_JMP, sf_jmp_loop, sf_jmp_end, TRUE) ||
+                 run_suspend_loop("lock-loop", LOOP_LOCK, sf_lock_loop, sf_lock_end, TRUE) ||
+                 run_suspend_loop("rep-loop", LOOP_REP, sf_rep_loop, sf_rep_end, FALSE) ||
+                 run_suspend_loop("cpuid-loop", LOOP_CPUID, sf_cpuid_loop, sf_cpuid_end, FALSE) ||
+                 run_live_getctx() || run_setctx_redirect(LOOP_COND);
     else
-    {
-        rc |= run_suspend_loop("jmp-loop", LOOP_JMP, sf_jmp_loop, sf_jmp_end, TRUE);
-        rc |= run_setctx_redirect(LOOP_JMP);
-    }
-
-    if (rc != 0)
+        failed = run_suspend_loop("jmp-loop", LOOP_JMP, sf_jmp_loop, sf_jmp_end, TRUE) || run_setctx_redirect(LOOP_JMP);
+    if (failed)
         return 1;
 
     printf("gw2 test suspfree: passed\n");
