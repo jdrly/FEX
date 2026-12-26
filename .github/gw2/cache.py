@@ -91,9 +91,11 @@ def check(directory, ident):
         raise Bad("it was built from or with something else")
     with open(os.path.join(directory, "manifest.json")) as f:
         want = json.load(f)
+    if not isinstance(want, dict):
+        raise Bad("manifest.json isn't a JSON object")
     have = manifest(directory)
-    if not isinstance(want, dict) or have != want:
-        bad = sorted(n for n in set(have) | set(want) if not isinstance(want, dict) or have.get(n) != want.get(n))
+    if have != want:
+        bad = sorted(n for n in set(have) | set(want) if have.get(n) != want.get(n))
         raise Bad(f"{len(bad)} files aren't what was saved: {', '.join(map(str, bad[:5]))}")
     print(f"the saved build of the engine's commit is whole, {len(have)} files, and its identity is this run's")
 
@@ -179,8 +181,8 @@ def selftest():
         broken("no manifest", "manifest.json", lambda d: os.remove(os.path.join(d, "manifest.json")))
         broken("no identity", "identity.txt", lambda d: os.remove(os.path.join(d, "identity.txt")))
         broken("a manifest that isn't JSON", "", lambda d: reseal(d, "{"))
-        broken("a manifest that is a list", "", lambda d: reseal(d, "[]"))
-        broken("a manifest that is a number", "", lambda d: reseal(d, "5"))
+        broken("a manifest that is a list", "isn't a JSON object", lambda d: reseal(d, "[]"))
+        broken("a manifest that is a number", "isn't a JSON object", lambda d: reseal(d, "5"))
         broken("a manifest that leaves a file out", "a.dll",
                lambda d: reseal(d, json.dumps({n: sha256(os.path.join(d, n)) for n in NEEDS})))
     print(f"\nselftest: {sum(status)} of {len(status)} passed")

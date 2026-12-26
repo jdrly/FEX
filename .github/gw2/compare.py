@@ -34,7 +34,7 @@
 #   the build's VERSION.
 # record: after a build, what the patched compare needs of it, from the files fex.zsh record
 #   wrote (<tree>.deps, <tree>.inputs and <tree>.compdb.json, from ninja's -t deps, -t inputs and
-#   -t compdb): each object the four files link, a copy of it, its compile command and its inputs
+#   -t compdb): each object the four files link: its sha256, its compile command and its inputs
 #   (ninja's dependency record: its source and every header the compiler read), and the sha256 of
 #   every input that is a file of the build tree (generated headers). With <since> (seconds since
 #   the epoch), every object has to be newer, so none is one an earlier build left behind.
@@ -383,7 +383,6 @@ class PE:
         opt = pe + 24
         if struct.unpack_from("<H", d, opt)[0] != 0x20b:
             raise SystemExit(f"{path}: not a PE32+ file")
-        self.image_base = struct.unpack_from("<Q", d, opt + 24)[0]
         self.size_of_image = struct.unpack_from("<I", d, opt + 56)[0]
         ndirs = struct.unpack_from("<I", d, opt + 108)[0]
         self.dirs = [struct.unpack_from("<II", d, opt + 112 + 8 * i) for i in range(ndirs)]
@@ -684,9 +683,6 @@ def record(out, src, build, since=None):
             e = compdb.get(obj)
             inputs = sorted({norm(p, tdir, src, build) for p in deps.get(obj, [])}
                             | ({norm(e["file"], e.get("directory", tdir), src, build)} if e else set()))
-            dst = os.path.join(out, "objects", tree, obj)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(path, dst)
             objs[obj] = {"sha256": sha256(path), "command": e["command"] if e else None, "inputs": inputs}
             for i in inputs:
                 if i.startswith("build:") and i not in rec["generated"]:

@@ -384,10 +384,19 @@ struct stress_ctx {
     volatile LONG inval_count;
 };
 
-static DWORD WINAPI worker_a(LPVOID param)
+/* One caller through the shared sites: fn returns tag + its argument. */
+struct stress_worker {
+    struct stress_ctx *c;
+    fn_u64 fn;
+    uint64_t tag;
+    volatile LONG *errors;
+};
+
+static DWORD WINAPI worker(LPVOID param)
 {
-    struct stress_ctx *c = (struct stress_ctx *)param;
-    fn_u64 slot = c->fn_a;
+    const struct stress_worker *w = param;
+    struct stress_ctx *c = w->c;
+    fn_u64 slot = w->fn;
     InterlockedIncrement(&c->ready);
     while (!InterlockedCompareExchange(&c->go, 0, 0))
     {
@@ -399,40 +408,10 @@ static DWORD WINAPI worker_a(LPVOID param)
     LONG err = 0;
     for (uint64_t i = 0; i < STRESS_ROUNDS; i++)
     {
-        uint64_t got = ic_stress_call(c->fn_a, i);
-        if (got != (0x11110000ULL + i))
-            err++;
-        got = ic_stress_jmp(&slot, i);
-        if (got != (0x11110000ULL + i))
-            err++;
+        err += ic_stress_call(w->fn, i) != w->tag + i;
+        err += ic_stress_jmp(&slot, i) != w->tag + i;
     }
-    InterlockedExchange(&c->errors_a, err);
-    return 0;
-}
-
-static DWORD WINAPI worker_b(LPVOID param)
-{
-    struct stress_ctx *c = (struct stress_ctx *)param;
-    fn_u64 slot = c->fn_b;
-    InterlockedIncrement(&c->ready);
-    while (!InterlockedCompareExchange(&c->go, 0, 0))
-    {
-        if (InterlockedCompareExchange(&c->abort, 0, 0))
-            return 0;
-        YieldProcessor();
-    }
-
-    LONG err = 0;
-    for (uint64_t i = 0; i < STRESS_ROUNDS; i++)
-    {
-        uint64_t got = ic_stress_call(c->fn_b, i);
-        if (got != (0x22220000ULL + i))
-            err++;
-        got = ic_stress_jmp(&slot, i);
-        if (got != (0x22220000ULL + i))
-            err++;
-    }
-    InterlockedExchange(&c->errors_b, err);
+    InterlockedExchange(w->errors, err);
     return 0;
 }
 
@@ -466,46 +445,25 @@ typedef uint64_t (*site_fn)(void *, uint64_t);
 
 struct arm_race_ctx {
     uint8_t *sites_mem;
-    void *fn_a;
-    void *fn_b;
-    uint64_t expect_a;
-    uint64_t expect_b;
-    int is_native_b;
     volatile LONG round;
     volatile LONG abort;
-    volatile LONG done_a;
-    volatile LONG done_b;
     volatile LONG errors;
 };
 
-static DWORD WINAPI arm_racer_a(LPVOID param)
-{
-    struct arm_race_ctx *c = (struct arm_race_ctx *)param;
-    LONG err = 0;
-    for (int r = 0; r < ARM_RACE_SITES; r++)
-    {
-        while (InterlockedCompareExchange(&c->round, 0, 0) < r + 1)
-        {
-            if (InterlockedCompareExchange(&c->abort, 0, 0))
-                return 0;
-            YieldProcessor();
-        }
-        site_fn site = (site_fn)(c->sites_mem + (size_t)r * 32);
-        for (int k = 0; k < 8; k++)
-        {
-            uint64_t got = site(c->fn_a, (uint64_t)(r + k));
-            if (got != c->expect_a + (uint64_t)(r + k))
-                err++;
-        }
-        InterlockedExchange(&c->done_a, r + 1);
-    }
-    InterlockedExchangeAdd(&c->errors, err);
-    return 0;
-}
+/* One of the two threads that call each fresh site: fn returns expect + its argument, or the
+ * thread's id when it is native. */
+struct arm_racer {
+    struct arm_race_ctx *c;
+    void *fn;
+    uint64_t expect;
+    int is_native;
+    volatile LONG done;
+};
 
-static DWORD WINAPI arm_racer_b(LPVOID param)
+static DWORD WINAPI arm_race(LPVOID param)
 {
-    struct arm_race_ctx *c = (struct arm_race_ctx *)param;
+    struct arm_racer *a = param;
+    struct arm_race_ctx *c = a->c;
     LONG err = 0;
     DWORD my_tid = GetCurrentThreadId();
     for (int r = 0; r < ARM_RACE_SITES; r++)
@@ -519,14 +477,11 @@ static DWORD WINAPI arm_racer_b(LPVOID param)
         site_fn site = (site_fn)(c->sites_mem + (size_t)r * 32);
         for (int k = 0; k < 8; k++)
         {
-            uint64_t got = site(c->fn_b, (uint64_t)(r + k));
-            uint64_t want = c->is_native_b ? (uint64_t)my_tid : (c->expect_b + (uint64_t)(r + k));
-            if (c->is_native_b)
-                got = (uint32_t)got;
-            if (got != want)
+            uint64_t got = site(a->fn, (uint64_t)(r + k));
+            if (a->is_native ? (uint32_t)got != my_tid : got != a->expect + (uint64_t)(r + k))
                 err++;
         }
-        InterlockedExchange(&c->done_b, r + 1);
+        InterlockedExchange(&a->done, r + 1);
     }
     InterlockedExchangeAdd(&c->errors, err);
     return 0;
@@ -534,17 +489,12 @@ static DWORD WINAPI arm_racer_b(LPVOID param)
 
 static int run_arm_race(const char *label, uint8_t *sites_mem, void *fn_a, uint64_t expect_a, void *fn_b, uint64_t expect_b, int is_native_b)
 {
-    struct arm_race_ctx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.sites_mem = sites_mem;
-    ctx.fn_a = fn_a;
-    ctx.fn_b = fn_b;
-    ctx.expect_a = expect_a;
-    ctx.expect_b = expect_b;
-    ctx.is_native_b = is_native_b;
+    struct arm_race_ctx ctx = {.sites_mem = sites_mem};
+    struct arm_racer a = {.c = &ctx, .fn = fn_a, .expect = expect_a};
+    struct arm_racer b = {.c = &ctx, .fn = fn_b, .expect = expect_b, .is_native = is_native_b};
 
-    HANDLE t1 = CreateThread(NULL, 0, arm_racer_a, &ctx, 0, NULL);
-    HANDLE t2 = CreateThread(NULL, 0, arm_racer_b, &ctx, 0, NULL);
+    HANDLE t1 = CreateThread(NULL, 0, arm_race, &a, 0, NULL);
+    HANDLE t2 = CreateThread(NULL, 0, arm_race, &b, 0, NULL);
     if (!t1 || !t2)
     {
         InterlockedExchange(&ctx.abort, 1);
@@ -565,8 +515,8 @@ static int run_arm_race(const char *label, uint8_t *sites_mem, void *fn_a, uint6
     for (int r = 0; r < ARM_RACE_SITES; r++)
     {
         InterlockedExchange(&ctx.round, r + 1);
-        while (InterlockedCompareExchange(&ctx.done_a, 0, 0) < r + 1 ||
-               InterlockedCompareExchange(&ctx.done_b, 0, 0) < r + 1)
+        while (InterlockedCompareExchange(&a.done, 0, 0) < r + 1 ||
+               InterlockedCompareExchange(&b.done, 0, 0) < r + 1)
             YieldProcessor();
     }
 
@@ -749,8 +699,10 @@ int main(void)
         warm_wrong += ic_stress_jmp(&warm_slot_a, k) != (0x11110000ULL + k);
     }
 
-    HANDLE th_a = CreateThread(NULL, 0, worker_a, &sc, 0, NULL);
-    HANDLE th_b = CreateThread(NULL, 0, worker_b, &sc, 0, NULL);
+    struct stress_worker worker_a = {&sc, sc.fn_a, 0x11110000ULL, &sc.errors_a};
+    struct stress_worker worker_b = {&sc, sc.fn_b, 0x22220000ULL, &sc.errors_b};
+    HANDLE th_a = CreateThread(NULL, 0, worker, &worker_a, 0, NULL);
+    HANDLE th_b = CreateThread(NULL, 0, worker, &worker_b, 0, NULL);
     HANDLE th_i = CreateThread(NULL, 0, invalidator, &sc, 0, NULL);
     if (!th_a || !th_b || !th_i)
     {

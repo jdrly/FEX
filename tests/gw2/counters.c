@@ -25,16 +25,11 @@
  *   gw2 test counters: tid <main thread id>
  *   gw2 test counters: workers <thread id>...    the 200 others
  * and "gw2 test counters: passed" at the end. The exit status is 0 with "passed", 1 otherwise. */
-#include <stdint.h>
-#include <string.h>
-
 #include "gw2test.h"
 
 #define THREADS 200
 #define FUNCTIONS 196608u
 #define STRIDE 64u
-
-typedef uint32_t (*function)(void);
 
 static HANDLE done;
 static volatile LONG started;
@@ -46,20 +41,6 @@ static DWORD WINAPI wait_for_done(void *arg)
     InterlockedIncrement(&started);
     WaitForSingleObject(done, INFINITE);
     return 0;
-}
-
-static uint32_t value(uint32_t i)
-{
-    return i * 2654435761u ^ 0x5a5a5a5au;
-}
-
-static uint64_t pass(const uint8_t *code)
-{
-    /* FNV-1a over the results */
-    uint64_t sum = 0xcbf29ce484222325ull;
-    for (uint32_t i = 0; i < FUNCTIONS; i++)
-        sum = (sum ^ ((function)(code + (size_t)i * STRIDE))()) * 0x100000001b3ull;
-    return sum;
 }
 
 int main(void)
@@ -101,28 +82,18 @@ int main(void)
     if (gw2_test_wait_for_reader())
         return 1;
 
-    code = VirtualAlloc(NULL, (size_t)FUNCTIONS * STRIDE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    code = gw2_test_functions(FUNCTIONS, STRIDE);
     if (!code)
     {
         printf("gw2 test counters: VirtualAlloc failed, error %lu\n", GetLastError());
         return 1;
     }
-    memset(code, 0xcc, (size_t)FUNCTIONS * STRIDE);
-    for (uint32_t f = 0; f < FUNCTIONS; f++)
-    {
-        uint8_t *p = code + (size_t)f * STRIDE;
-        uint32_t v = value(f);
-        p[0] = 0xb8; /* mov eax, imm32 */
-        memcpy(p + 1, &v, sizeof(v));
-        p[5] = 0xc3; /* ret */
-    }
-    FlushInstructionCache(GetCurrentProcess(), code, (size_t)FUNCTIONS * STRIDE);
-    first = pass(code);
-    ok &= pass(code) == first;
+    first = gw2_test_pass(code, FUNCTIONS, STRIDE);
+    ok &= gw2_test_pass(code, FUNCTIONS, STRIDE) == first;
     start = GetTickCount64();
     do
     {
-        ok &= pass(code) == first;
+        ok &= gw2_test_pass(code, FUNCTIONS, STRIDE) == first;
         passes++;
     } while (GetTickCount64() - start < 3000);
     printf("gw2 test counters: %d passes in 3 seconds after the first two, %s\n", passes, ok ? "same sums" : "different sums");

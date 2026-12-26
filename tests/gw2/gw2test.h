@@ -10,8 +10,10 @@
 #ifndef GW2TEST_H
 #define GW2TEST_H
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <windows.h>
 
 /* 0 once run.zsh's reader has read, 1 without GW2_TEST_FLAG, when the file never came or when it
@@ -39,6 +41,37 @@ static int gw2_test_wait_for_reader(void)
     }
     printf("gw2 test: %s never came\n", flag);
     return 1;
+}
+
+/* count functions, each "mov eax, imm32; ret" on its own stride bytes of one executable
+ * allocation, all written before the first call: FEX write-protects a page once it has compiled
+ * code from it. NULL when there is no memory. */
+static inline uint8_t *gw2_test_functions(uint32_t count, uint32_t stride)
+{
+    const size_t size = (size_t)count * stride;
+    uint8_t *code = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!code)
+        return NULL;
+    memset(code, 0xcc, size);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        uint8_t *f = code + (size_t)i * stride;
+        uint32_t v = i * 2654435761u ^ 0x5a5a5a5au;
+        f[0] = 0xb8; /* mov eax, imm32 */
+        memcpy(f + 1, &v, sizeof(v));
+        f[5] = 0xc3; /* ret */
+    }
+    FlushInstructionCache(GetCurrentProcess(), code, size);
+    return code;
+}
+
+/* calls each of them once: FNV-1a over the results */
+static inline uint64_t gw2_test_pass(const uint8_t *code, uint32_t count, uint32_t stride)
+{
+    uint64_t sum = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < count; i++)
+        sum = (sum ^ ((uint32_t (*)(void))(code + (size_t)i * stride))()) * 0x100000001b3ull;
+    return sum;
 }
 
 #endif

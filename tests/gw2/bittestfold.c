@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <windows.h>
 
+#include "fault.h"
+
 typedef int (*bit_fn)(uint64_t value, const volatile int *p, uint64_t unused, uint64_t late);
 typedef int (*flag_fn)(uint64_t value);
 
@@ -149,30 +151,7 @@ int bt_live_pf(uint64_t);
 int bt_live_ofcf(uint64_t);
 int bt_live_zf_bt(uint64_t);
 
-static volatile DWORD64 expected_rip;
-static volatile LONG faults, wrong_faults;
-static volatile DWORD64 wrong_address, wrong_rip;
 static volatile int *nowhere;
-
-static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
-{
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !expected_rip)
-        return EXCEPTION_CONTINUE_SEARCH;
-    if (e->ExceptionRecord->NumberParameters < 2 || e->ExceptionRecord->ExceptionInformation[0] != 0 ||
-        e->ExceptionRecord->ExceptionInformation[1] != (ULONG_PTR)nowhere)
-        return EXCEPTION_CONTINUE_SEARCH;
-    DWORD64 address = (DWORD64)e->ExceptionRecord->ExceptionAddress, rip = e->ContextRecord->Rip;
-    InterlockedIncrement(&faults);
-    if (address != expected_rip || rip != expected_rip)
-    {
-        InterlockedIncrement(&wrong_faults);
-        wrong_address = address;
-        wrong_rip = rip;
-    }
-    e->ContextRecord->Rip = expected_rip + 2;
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
 static int failed;
 static volatile int readable = 7;
 
@@ -236,6 +215,9 @@ int main(void)
         printf("gw2 test bittestfold: no no-access page (error %lu)\n", GetLastError());
         return 1;
     }
+    /* the load both exits start with, movl (%rdx), %eax */
+    expected_read = (DWORD64)nowhere;
+    fault_length = 2;
     if (!AddVectoredExceptionHandler(1, on_fault))
     {
         printf("gw2 test bittestfold: no vectored handler\n");

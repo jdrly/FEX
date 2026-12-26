@@ -21,6 +21,15 @@
 #   fex.zsh notices <file>          the licences of what the four files are built from, besides
 #                                   FEX's own: every directory under External/ whose files an
 #                                   object of theirs includes or links, as $RECORD says
+#   fex.zsh programs <dir> <c file>...
+#                                   the test stage's programs into <dir>: Mach9's smoke/fex.c
+#                                   (athei/mach9 at $MACH9_COMMIT, by $FEX_SMOKE_SHA256) and each
+#                                   <c file> for Win64 x86_64, and fexstats natively against $SRC's
+#                                   headers
+#   fex.zsh engines <tarball> <fex> <own> <mine>
+#                                   Mach9's release (by $MACH9_SHA256) unpacked into <own>, and a
+#                                   copy of it in <mine> with <fex>'s ARM64EC half. The app installs
+#                                   that half only; the WoW64 half stays the engine's.
 #
 # $SRC and $BUILD are the engine's own paths. Mach9 compiled through ccache with CCACHE_BASEDIR
 # set to its checkout's parent, so the compiler saw paths relative to the tree
@@ -192,7 +201,11 @@ print("\n".join(sorted(names)))' "$RECORD/record.json")"})
       url=$(git -C "$SRC" config -f .gitmodules --get "submodule.External/$name.url" 2>/dev/null || true)
       commit=$(git -C "$SRC" ls-tree HEAD "External/$name" | awk '$2 == "commit" { print $3 }')
       print "\n================================================================================"
-      print "External/$name${url:+ ($url${commit:+ at $commit})}${url:-, in FEX's tree}"
+      if [[ -n $url ]]; then
+        print "External/$name ($url${commit:+ at $commit})"
+      else
+        print "External/$name, in FEX's tree"
+      fi
       print "================================================================================\n"
       lic=($dir/(#i)(licen[cCsS]e|copying)*(N.))
       if (( ${#lic} )); then
@@ -209,7 +222,34 @@ print("\n".join(sorted(names)))' "$RECORD/record.json")"})
   print "${(j:, :)names}"
 }
 
+programs() {
+  local dir=$1 c cc=$MINGW_DIR/bin/x86_64-w64-mingw32-clang
+  shift
+  mkdir -p "$dir"
+  curl -fsSL --retry 3 -o "$dir/fex.c" "https://raw.githubusercontent.com/athei/mach9/$MACH9_COMMIT/smoke/fex.c"
+  print "$FEX_SMOKE_SHA256  $dir/fex.c" | shasum -a 256 -c
+  # as Mach9's check_fex_runs builds it
+  "$cc" -O2 -o "$dir/fex.exe" "$dir/fex.c"
+  for c in "$@"; do "$cc" -O2 -Wall -Werror -o "$dir/${c:t:r}.exe" "$c"; done
+  # FEX's arm64 path in SHMStats.h; CMake sets ARCHITECTURE_arm64 for FEX's own builds
+  /usr/bin/clang++ -std=c++20 -O2 -Wall -Werror -DARCHITECTURE_arm64 -o "$dir/fexstats" "$SRC/tests/gw2/native/fexstats.cpp" \
+    -I"$SRC/FEXCore/include" -I"$SRC/Source"
+}
+
+engines() {
+  local tarball=$1 fex=$2 own=$3 mine=$4 w=$4/wine/lib/wine
+  print "$MACH9_SHA256  $tarball" | shasum -a 256 -c
+  mkdir -p "$own"
+  tar -xf "$tarball" -C "$own"
+  # APFS clones, so the copy is free
+  cp -Rc "$own" "$mine"
+  install -m 755 "$fex/aarch64-windows/libarm64ecfex.dll" "$w/aarch64-windows/libarm64ecfex.dll"
+  install -m 755 "$fex/aarch64-windows/libarm64ecfex.dll" "$w/aarch64-windows/xtajit64.dll"
+  install -m 755 "$fex/aarch64-unix/libarm64ecfex.so" "$w/aarch64-unix/libarm64ecfex.so"
+  xattr -drs com.apple.quarantine "$own" "$mine"
+}
+
 case ${1:-}:$# in
-  checkout:2 | build:2 | build:3 | record:2 | saved:6 | notices:2) "$@" ;;
-  *) print -u2 "usage: fex.zsh checkout <commit> | build <dist> [<version>] | record <dir> | saved <dir> <identity file> <engine> <gate> <report> | notices <file>"; exit 2 ;;
+  checkout:2 | build:2 | build:3 | record:2 | saved:6 | notices:2 | programs:<2-> | engines:5) "$@" ;;
+  *) print -u2 "usage: fex.zsh checkout <commit> | build <dist> [<version>] | record <dir> | saved <dir> <identity file> <engine> <gate> <report> | notices <file> | programs <dir> <c file>... | engines <tarball> <fex> <own> <mine>"; exit 2 ;;
 esac

@@ -24,18 +24,14 @@
 namespace FEX::Windows::SuspendRelocator {
 
 static constexpr uint32_t kNopInsn = 0xD503201FU;
-static constexpr uint16_t kRedirectTrapImm = 0xCAF0U;
 static constexpr uint16_t kXOLTrapImm = 0xCAF1U;
-static constexpr uint16_t kDispatcherTrapImm = 0xCAF2U;
 static constexpr uint16_t kHelperRetTrapImm = 0xCAF3U;
 
 static constexpr uint32_t EncodeBrk(uint16_t Imm) {
   return 0xD4200000U | (static_cast<uint32_t>(Imm) << 5);
 }
 
-static constexpr uint32_t kRedirectTrapInsn = EncodeBrk(kRedirectTrapImm);
 static constexpr uint32_t kXOLTrapInsn = EncodeBrk(kXOLTrapImm);
-static constexpr uint32_t kDispatcherTrapInsn = EncodeBrk(kDispatcherTrapImm);
 static constexpr uint32_t kHelperRetTrapInsn = EncodeBrk(kHelperRetTrapImm);
 
 static constexpr size_t kScratchBufferSize = 64 * 1024;
