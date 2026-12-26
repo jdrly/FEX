@@ -1,6 +1,23 @@
 # An option that won in play becomes the default
 
-Decided 2026-11-19. Status: accepted.
+Decided 2026-11-19. Status: accepted, amended 2026-12-26: no option becomes a default because it won
+in one game.
+
+## Amended 2026-12-26: single-game promotions are frozen
+
+GW2 on Mac and SWTOR on Mac now ship FEX from this one branch, each at a commit of its own. A
+default reaches every process of every game, and a win in GW2 says nothing about the others. So:
+
+- `FEX_DISPATCHERL1LOOKUP` and `FEX_ENTRYHEADERLOOKUP` stay on by default. Both games run them.
+- Every other option, and every new JIT optimization, stays off by default. An app turns on what won
+  in its game with a rule for that game's executable.
+- An option becomes a default only when it is verified in every active ARM64 game, not in one.
+- Nothing else here changes. A default keeps its off value, and an option that lost everywhere goes.
+
+The rest of this ADR is the decision as I made it for GW2 alone. The reasons for one shared branch
+are in my workspace's ADR 0020 (jdrly/gw2-on-mac#690).
+
+## The decision of 2026-11-19
 
 ADR 0002 puts every change to what FEX does behind a `FEX_*` option that is off in the fork, and my
 dev builds turn the options on for `Gw2-64.exe`. That is how a change gets tested in play. It says

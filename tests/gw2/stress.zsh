@@ -2,8 +2,8 @@
 # gw2 (jdrly/gw2-on-mac#132): how often counters.exe and Mach9's smoke program crash or hang, under
 # the engine's FEX and under mine, with FEX_DYNAMICL1CACHE unset and at 0. Mine runs twice: as it
 # is, which has FEX_ENTRYHEADERLOOKUP and FEX_DISPATCHERL1LOOKUP on (jdrly/gw2-on-mac#266), and
-# with both of them at 0 ("off" in the table and the work dir). The manual job of
-# .github/workflows/gw2.yml runs it, on my word only.
+# with both of them at 0 ("off" in the table and the work dir). The GW2
+# workflow's mode=stress runs it, on my word only.
 #
 #   stress.zsh <engine wine> <my wine> <tests dir> <work dir> <rounds> <report>
 #   stress.zsh --budget <rounds>

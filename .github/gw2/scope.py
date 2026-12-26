@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-# gw2 (jdrly/gw2-on-mac#572): what a run of the GW2 workflow owes, from what a pull request
+# gw2 (jdrly/gw2-on-mac#572): what a run of the GW2 workflow owes, from what a work branch
 # changes. docs/gw2/adr/0027 has the reasons. It reads files and runs nothing.
 #
-#   scope.py pull-request <compare.json> <cases.zsh>
-#   scope.py push <green>
-#   scope.py schedule
+#   scope.py branch <compare.json> <cases.zsh>
+#   scope.py gw2-on-mac
 #   scope.py selftest
 #
-# <compare.json> is GitHub's compare of the pull request's base with its head, <cases.zsh> the test
-# stage's cases, whose FEX_* names are the switches I look for. <green> is 1 when a green pull
-# request run that ran every engine case tested the pushed tree. Prints name=value lines for
-# $GITHUB_OUTPUT, and why on stderr:
+# <compare.json> is GitHub's compare of gw2-on-mac with the branch, <cases.zsh> the test stage's
+# cases, whose FEX_* names are the switches I look for. A run on gw2-on-mac owes everything. Prints
+# name=value lines for $GITHUB_OUTPUT, and why on stderr:
 #
 #   docs=1       only documents change (*.md, docs/): lint is all that runs
 #   tests=full   every case of the engine test stage
 #        =fast   the short list of tests/gw2/engine.zsh, GW2_SCOPE=fast
-#        =smoke  a push whose tree a full pull request run tested: Mach9's smoke program
 #   switches=…   the FEX_* names the diff touches. The fast stage runs every case that sets one
 #   baseline=cache | fresh   whether a saved build of the engine's commit may stand in for a build
 #   passes=all | none | cuts | inline …   the core job's assembly passes besides asm itself
@@ -81,7 +78,7 @@ def squash(text):
     return text.lower().replace("_", "")
 
 
-def pull_request(compare, cases):
+def branch(compare, cases):
     files = compare["files"]
     if not 0 < len(files) < CAP:
         raise Unreadable(f"{len(files)} files in GitHub's compare, which lists {CAP} at most")
@@ -117,22 +114,18 @@ def pull_request(compare, cases):
 
 def decide(args):
     """(outputs, why)"""
-    if args[0] == "push":
-        if args[1] == "1":
-            return dict(EVERYTHING, tests="smoke"), "a push whose tree a full pull request run tested"
-        return dict(EVERYTHING), "a push whose tree no full pull request run tested"
-    if args[0] == "schedule":
-        return dict(EVERYTHING), "the nightly run"
+    if args[0] == "gw2-on-mac":
+        return dict(EVERYTHING), "a run on gw2-on-mac"
     try:
         with open(args[1]) as f:
             compare = json.load(f)
         with open(args[2]) as f:
             cases = f.read()
-        return pull_request(compare, cases)
+        return branch(compare, cases)
     except Unreadable as e:
         return dict(EVERYTHING), str(e)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-        return dict(EVERYTHING), f"I can't read what this pull request changes ({type(e).__name__}: {e})"
+        return dict(EVERYTHING), f"I can't read what this branch changes ({type(e).__name__}: {e})"
 
 
 # selftest
@@ -166,62 +159,59 @@ def selftest():
             status.append(good)
             print(f"{'ok' if good else 'FAIL'}: {label}: {got} ({why})")
 
-        def pr(label, files, text=cases, **want):
-            expect(label, ["pull-request", put("compare", json.dumps({"files": files})), put("cases", text)], **want)
+        def case(label, files, text=cases, **want):
+            expect(label, ["branch", put("compare", json.dumps({"files": files})), put("cases", text)], **want)
 
         everything = EVERYTHING
         jit = "FEXCore/Source/Interface/Core/JIT/ALUOps.cpp"
         fast = dict(docs="0", tests="fast", baseline="cache")
 
-        pr("documents only", [change("AGENTS.md"), change("docs/gw2/x.png", None), change("FEXCore/Readme.md")], docs="1")
-        pr("a document renamed to code", [change("Source/a.cpp", previous_filename="docs/a.md")], **fast)
-        pr("code renamed to a document", [change("docs/a.md", None, status="renamed", previous_filename="Source/a.cpp")],
+        case("documents only", [change("AGENTS.md"), change("docs/gw2/x.png", None), change("FEXCore/Readme.md")], docs="1")
+        case("a document renamed to code", [change("Source/a.cpp", previous_filename="docs/a.md")], **fast)
+        case("code renamed to a document", [change("docs/a.md", None, status="renamed", previous_filename="Source/a.cpp")],
            docs="0", tests="full")
-        pr("a pure rename of code", [change("Source/b.cpp", None, status="renamed", previous_filename="Source/a.cpp")],
+        case("a pure rename of code", [change("Source/b.cpp", None, status="renamed", previous_filename="Source/a.cpp")],
            **fast, passes="none")
-        pr("code outside Core", [change("Source/Windows/ARM64EC/Module.cpp")], **fast, switches="", passes="none")
-        pr("the JIT", [change(jit), change("docs/a.md")], **fast, switches="", passes="cuts")
-        pr("an IR pass", [change("FEXCore/Source/Interface/IR/Passes/IRValidation.cpp")], **fast, passes="cuts")
-        pr("a file the inliner is in", [change("FEXCore/Source/Interface/Core/Frontend.cpp")], **fast, passes="cuts inline")
-        pr("a switch by its option's name", [change(jit, "@@ -1,2 +1,2 @@ void CopyProp()\n if (Config.CopyProp())\n-a\n+b")],
+        case("code outside Core", [change("Source/Windows/ARM64EC/Module.cpp")], **fast, switches="", passes="none")
+        case("the JIT", [change(jit), change("docs/a.md")], **fast, switches="", passes="cuts")
+        case("an IR pass", [change("FEXCore/Source/Interface/IR/Passes/IRValidation.cpp")], **fast, passes="cuts")
+        case("a file the inliner is in", [change("FEXCore/Source/Interface/Core/Frontend.cpp")], **fast, passes="cuts inline")
+        case("a switch by its option's name", [change(jit, "@@ -1,2 +1,2 @@ void CopyProp()\n if (Config.CopyProp())\n-a\n+b")],
            **fast, switches="FEX_COPYPROP", passes="cuts")
-        pr("a switch with an underscore, written without", [change(jit, "@@ -1 +1 @@\n-a\n+TightCAS")],
+        case("a switch with an underscore, written without", [change(jit, "@@ -1 +1 @@\n-a\n+TightCAS")],
            **fast, switches="FEX_TIGHT_CAS")
-        pr("an inlining switch elsewhere", [change("Source/a.cpp", "@@ -1 +1 @@\n-a\n+INLINECALLS_SMALL")], **fast,
+        case("an inlining switch elsewhere", [change("Source/a.cpp", "@@ -1 +1 @@\n-a\n+INLINECALLS_SMALL")], **fast,
            switches="FEX_INLINECALLS FEX_INLINECALLS_SMALL", passes="cuts inline")
-        pr("the two lookups", [change("Source/a.cpp", "@@ -1 +1 @@\n-DispatcherL1Lookup\n+EntryHeaderLookup")], **fast,
+        case("the two lookups", [change("Source/a.cpp", "@@ -1 +1 @@\n-DispatcherL1Lookup\n+EntryHeaderLookup")], **fast,
            passes="l1lookup-off lookup-off")
         options = "FEXCore/Source/Interface/Config/Config.json.in"
-        pr("a switch beside a new option", [change(options, "@@ -1,2 +1,3 @@\n CopyProp\n+NewOption")], **fast, switches="")
-        pr("a switch whose default changes", [change(options, "@@ -1 +1 @@\n-CopyProp 0\n+CopyProp 1")], **fast,
+        case("a switch beside a new option", [change(options, "@@ -1,2 +1,3 @@\n CopyProp\n+NewOption")], **fast, switches="")
+        case("a switch whose default changes", [change(options, "@@ -1 +1 @@\n-CopyProp 0\n+CopyProp 1")], **fast,
            switches="FEX_COPYPROP")
-        pr("switches a document or a listing names",
+        case("switches a document or a listing names",
            [change(jit), change("docs/a.md", "@@ -1 +1 @@\n-a\n+FEX_COPYPROP"),
             change("unittests/InstructionCountCI/Primary.json", "@@ -1,2 +1,2 @@\n FEX_COPYPROP\n-78\n+79")], **fast, switches="")
         for p in ("tests/gw2/slots.c", ".github/gw2/fex.zsh", ".github/gw2/compare.py", ".github/workflows/gw2.yml",
                   ".depot/workflows/gw2.yml"):
-            pr(f"{p}", [change(jit), change(p)], **everything)
-        pr("a test renamed away", [change("Source/a.c", previous_filename="tests/gw2/a.c")], **everything)
-        pr("a patch GitHub left out", [change(jit, None, additions=9000, changes=9000)], **everything)
-        pr("a binary file", [change("Data/a.bin", None)], **everything)
-        pr("a patch GitHub cut", [change(jit, additions=2)], **everything)
-        pr("a submodule", [change("External/fmt", "@@ -1 +1 @@\n-Subproject commit 1\n+Subproject commit 2")], **everything)
-        pr("a list at GitHub's cap", [change(f"docs/{i}.md") for i in range(CAP)], **everything)
-        pr("a list one under it", [change(f"docs/{i}.md") for i in range(CAP - 1)], docs="1")
-        pr("no files", [], **everything)
-        pr("cases without a switch", [change(jit)], "check a mine\n", **everything)
+            case(f"{p}", [change(jit), change(p)], **everything)
+        case("a test renamed away", [change("Source/a.c", previous_filename="tests/gw2/a.c")], **everything)
+        case("a patch GitHub left out", [change(jit, None, additions=9000, changes=9000)], **everything)
+        case("a binary file", [change("Data/a.bin", None)], **everything)
+        case("a patch GitHub cut", [change(jit, additions=2)], **everything)
+        case("a submodule", [change("External/fmt", "@@ -1 +1 @@\n-Subproject commit 1\n+Subproject commit 2")], **everything)
+        case("a list at GitHub's cap", [change(f"docs/{i}.md") for i in range(CAP)], **everything)
+        case("a list one under it", [change(f"docs/{i}.md") for i in range(CAP - 1)], docs="1")
+        case("no files", [], **everything)
+        case("cases without a switch", [change(jit)], "check a mine\n", **everything)
         good = put("cases", cases)
         for label, text in (("an empty answer", ""), ("not JSON", "<html>"), ("an error message", '{"message": "Not Found"}'),
                             ("a list", "[]"), ("files that aren't a list", '{"files": 5}'), ("files without names", '{"files": [{}]}'),
                             ("null", "null")):
-            expect(label, ["pull-request", put("bad", text), good], **everything)
-        expect("no answer at all", ["pull-request", os.path.join(t, "none"), good], **everything)
-        expect("no cases at all", ["pull-request", put("one", json.dumps({"files": [change(jit)]})), os.path.join(t, "none")],
+            expect(label, ["branch", put("bad", text), good], **everything)
+        expect("no answer at all", ["branch", os.path.join(t, "none"), good], **everything)
+        expect("no cases at all", ["branch", put("one", json.dumps({"files": [change(jit)]})), os.path.join(t, "none")],
                **everything)
-        expect("a push nothing tested", ["push", "0"], **everything)
-        expect("a push whose lookup said nothing", ["push", ""], **everything)
-        expect("a push a full run tested", ["push", "1"], **dict(everything, tests="smoke"))
-        expect("the nightly run", ["schedule"], **everything)
+        expect("a run on gw2-on-mac", ["gw2-on-mac"], **everything)
     print(f"\nselftest: {sum(status)} of {len(status)} passed")
     return 0 if all(status) else 1
 
@@ -230,8 +220,8 @@ def main():
     a = sys.argv[1:]
     if a == ["selftest"]:
         return selftest()
-    if {"pull-request": 3, "push": 2, "schedule": 1}.get(a[0] if a else None) != len(a):
-        print("usage: scope.py pull-request <compare.json> <cases.zsh> | push <green> | schedule | selftest", file=sys.stderr)
+    if {"branch": 3, "gw2-on-mac": 1}.get(a[0] if a else None) != len(a):
+        print("usage: scope.py branch <compare.json> <cases.zsh> | gw2-on-mac | selftest", file=sys.stderr)
         return 2
     outputs, why = decide(a)
     for k, v in outputs.items():

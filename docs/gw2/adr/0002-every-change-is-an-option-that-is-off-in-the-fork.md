@@ -6,7 +6,7 @@ Status: accepted.
 My FEX replaces the engine's for every x86_64 process, Steam and the launcher included. A change to
 what FEX does therefore sits behind a `FEX_*` option that is off by default. It is an entry in
 `FEXCore/Source/Interface/Config/Config.json.in`, so a rule in my app can set it for one program.
-Until an option wins in play, it stays off. Then it becomes the default (ADR 0008). My dev builds turn the options on for
+It stays off here, also after it won in one game: each app turns on what won for its own game (ADR 0008, amended 2026-12-26). My dev builds turn the options on for
 `Gw2-64.exe` from `dev-switches.conf`, because I debug from everything on backwards. A release build
 keeps the fork's defaults.
 

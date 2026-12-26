@@ -31,6 +31,15 @@ I start at `a51beb137fe` and skip the old line in the machine blocks.
   124 listings to 79, above the engine's 59 and my previous 78, so v0.7.0 caches never mix with
   v0.8.1's `InvalidationTracker` RWX range change.
 
+### After it
+
+On 2026-12-26 I mapped what came since (jdrly/gw2-on-mac#690). `361851d84d3` (#58) is a topic of its
+own, `disk-cache-memory`: with `FEX_DISKCACHEMEMORYSIZE` above 0, the copy a disk hit leaves in memory
+starts at the blob's header, so the next lookup can use it. It has no switch, since it fixes a read
+past the buffer in code that is off by default. The rules place `b1c21f77622` (#57) and
+`ea432e9c332` (#59), with a new one for `.depot/`. The series builds into 35 commits for 32 topics,
+and its tree and its replay onto `a51beb137fe` are both `gw2-on-mac`'s at `ea432e9c332`.
+
 ## After Mach9 v0.7.0
 
 For jdrly/gw2-on-mac#533 I harden `FEX_INLINECALLS_SMALL`, broaden `FEX_INLINECALLS_FALLTHROUGH`
@@ -577,9 +586,11 @@ fba947b2b6f61d780fa78de2ebd04dd5df3f59dd suspend-no-poll
 e7145e471b2afb121b769628b63cd37060f82292 inline-calls
 81de038091c9a5fa4c42d4f61e667098b815714d tight-cas
 3a50dd442e2a13c7c4bfdc131e0b318176dd5842 inline-calls
+361851d84d3dbb2c2cd31388f220672332353168 disk-cache-memory
 ```
 
 ```series-rules
+.depot/* ci
 .github/* ci
 tests/gw2/* tests
 docs/gw2/* docs
@@ -623,6 +634,7 @@ indirect-call-cache
 suspend-no-poll
 apple-apflg
 tight-cas
+disk-cache-memory
 engine-pins
 ```
 
@@ -661,6 +673,7 @@ indirect-call-cache Indirect calls: An indirect call or memory jump arms once in
 suspend-no-poll Suspend: A thread suspends without a poll at every block entry, behind a switch
 apple-apflg Flags: Apple hardware PF/AF in NZCV and two reclaimed ARM64EC GPRs, behind a switch
 tight-cas Tight CAS: Tight LSE lowering for memory CMPXCHG and XADD
+disk-cache-memory Disk cache: A disk hit's copy in memory starts at the blob's header
 engine-pins Engine pins: Keep the Mach9 v0.8.1 listings and my probes at my disk cache version
 ```
 
@@ -668,7 +681,7 @@ engine-pins Engine pins: Keep the Mach9 v0.8.1 listings and my probes at my disk
 
 - A commit needs no line in `series-topics` when the rules place every path it changes. That
   covers the commit that adds this file, and later commits that only touch CI, tests or docs.
-- Any other commit gets its line when the series is next rebuilt, and the build refuses one
-  without it.
+- Any other commit gets its line in the next pull request after its merge, when its id exists.
+  `.github/gw2/series.py` checks that in lint, and the build refuses a commit without a topic.
 - The series branch is rebuilt under a new date, never rewritten.
 - `gw2-on-mac` is never rewritten.

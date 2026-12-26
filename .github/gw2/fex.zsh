@@ -26,12 +26,25 @@
 # set to its checkout's parent, so the compiler saw paths relative to the tree
 # (../../../src-fex/…), and those reach the objects. $MINGW_DIR is llvm-mingw, where Mach9's CI
 # put it. The configure arguments are build-fex.sh's.
+#
+# On my own Mac (docs/gw2/adr/0028) GW2_ON_MAC_CACHE=<the shared host cache> changes what the three
+# default to: $SRC is the checkout this script is in, $BUILD is fex/build/<that checkout's name> in
+# the cache, and $MINGW_DIR is fex/llvm-mingw-<version> there, with the workflow's version. Any of
+# them set in the environment wins. A dev build then is
+#   GW2_ON_MAC_CACHE=~/.cache/gw2-on-mac .github/gw2/fex.zsh build <dist>
+# of the commit checked out, with its submodules. Its paths aren't Mach9's, so its objects can't be
+# compared with the engine's: it is for testing and is never published.
 emulate -L zsh
 setopt err_exit pipe_fail no_unset extended_glob
 
+here=${0:A:h}
+if [[ -n ${GW2_ON_MAC_CACHE:-} ]]; then
+  : ${SRC:=${here:h:h}}
+  : ${BUILD:=$GW2_ON_MAC_CACHE/fex/build/${SRC:A:t}}
+  : ${MINGW_DIR:=$GW2_ON_MAC_CACHE/fex/llvm-mingw-$(sed -n 's/^  LLVM_MINGW_VERSION: "\(.*\)"$/\1/p' "$here/../../.depot/workflows/gw2.yml")}
+fi
 : ${SRC:=/Users/runner/work/mach9/mach9/src-fex} ${BUILD:=/Users/runner/work/mach9/mach9/build/fex}
 : ${MINGW_DIR:=/Users/runner/llvm-mingw}
-here=${0:A:h}
 trees=(wow64 arm64ec unixlib)
 # the CMake targets of the four files, by tree
 typeset -A targets=(wow64 wow64fex arm64ec arm64ecfex unixlib 'wow64fex_unixlib arm64ecfex_unixlib')
@@ -72,6 +85,8 @@ checkout() {
 
 configure() {
   local target triple
+  [[ -x $MINGW_DIR/bin/clang ]] ||
+    { print -u2 "::error::no llvm-mingw in $MINGW_DIR: unpack its ucrt-macos-universal release there"; exit 1 }
   (( ${#launcher} )) ||
     print -u2 "::warning::ccache not on PATH: building without it, so CCACHE_BASEDIR's relative paths are lost and the objects won't match the engine's"
   for target in wow64 arm64ec; do

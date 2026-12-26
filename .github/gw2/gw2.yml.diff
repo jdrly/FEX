@@ -1,0 +1,138 @@
+< # gw2 (jdrly/gw2-on-mac#109): my FEX for Mach9 $MACH9_VERSION's engine, built on Depot's runner the
+< # way Mach9's CI built the engine's, and checked against the engine's files. It runs on Depot CI,
+< # which costs money, so only a dispatch starts it (docs/gw2/adr/0028, jdrly/gw2-on-mac#690):
+< #   depot ci dispatch --repo jdrly/FEX --workflow gw2.yml --ref <branch> [--input <name>=<value>]...
+---
+> # gw2 (jdrly/gw2-on-mac#109): my FEX for Mach9 $MACH9_VERSION's engine, built on GitHub's runner the
+> # way Mach9's CI built the engine's, and checked against the engine's files. It is the fallback of
+> # .depot/workflows/gw2.yml for GitHub's runners, and only a dispatch starts it (docs/gw2/adr/0028):
+> #   gh workflow run gw2.yml --repo jdrly/FEX --ref <branch> [-f <name>=<value>]...
+< # .github/workflows/gw2.yml is the same workflow for GitHub's runners. .github/gw2/workflows.py says
+< # where the two may differ, and .github/workflows/lint.yml, which is free, checks that on every pull
+< # request and push.
+---
+> # .github/gw2/workflows.py says where the two may differ, and .github/workflows/lint.yml, which is
+> # free, checks that on every pull request and push.
+< # core: FEX's own tests on Depot's arm64 Linux runner ($CORE_RUNNER), FEX built natively, with
+---
+> # core: FEX's own tests on GitHub's arm64 Linux runner ($CORE_RUNNER), FEX built natively, with
+< # Since 2026-12-25 it runs on Depot's macOS 27 runner. Xcode 27's clang isn't the engine's, so the .so
+< # files get the structural gate.
+---
+> # Since 2026-11-12 it runs on GitHub's Xcode 27 image: macos-26 runners weren't being assigned, and I
+> # have no Mac of my own for it. Xcode 27's clang isn't the engine's, so the .so files get the
+> # structural gate. Going back is one edit: RUNNER and XCODE_VERSION below to the engine's values.
+< #   published (fex-arm64-<commit>.tar.xz on arm64-builds). Any other build is a Depot artifact,
+< #   which a job has no token to fetch. tests/gw2/stress.zsh starts counters.exe and Mach9's smoke
+---
+> #   published (fex-arm64-<commit>.tar.xz on arm64-builds) or, failing that, the artifact a run
+> #   left (kept 7 days). tests/gw2/stress.zsh starts counters.exe and Mach9's smoke
+< #   the logs and samples. The job budget, on Linux, works out the limits.
+---
+> #   the logs and samples. The job budget, on Linux, works out the limits and stops the run at once
+> #   when another run of this workflow is queued or running: a manual run takes no slot from a
+> #   build, and a refused one never takes a macOS runner.
+<   RUNNER: &runner depot-macos-27
+---
+>   RUNNER: &runner xcode-27
+<   CORE_RUNNER: &core_runner depot-ubuntu-24.04-arm-4
+---
+>   CORE_RUNNER: &core_runner ubuntu-24.04-arm
+<     runs-on: depot-ubuntu-24.04
+---
+>     runs-on: ubuntu-24.04
+>     # One build at a time in this repository, whatever the branch. The others wait in line: without
+>     # queue: max only one could, and a newer one would cancel it.
+>     concurrency:
+>       group: gw2-macos-build
+>       queue: max
+<           # GitHub's images name themselves in these two, Depot's don't
+<           image="${ImageOS:-macOS} ${ImageVersion:-$(sw_vers -productVersion)-$(sw_vers -buildVersion)}"
+<           echo "IMAGE=$image" >>"$GITHUB_ENV"
+<             echo "image $image, macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n hw.ncpu) CPUs"
+---
+>             echo "image $ImageOS $ImageVersion, macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n hw.ncpu) CPUs"
+<             echo "::error::Xcode $XCODE_VERSION isn't on this runner's image ($image). Pick one it has in XCODE_VERSION, or the engine's $ENGINE_XCODE_VERSION on $ENGINE_RUNNER."
+---
+>             echo "::error::Xcode $XCODE_VERSION isn't on this runner's image ($ImageOS $ImageVersion). Pick one it has in XCODE_VERSION, or the engine's $ENGINE_XCODE_VERSION on $ENGINE_RUNNER."
+<           sparse-checkout: |
+<             .depot
+<             .github
+---
+>           sparse-checkout: .github
+<             "runner=$RUNNER" "image=$IMAGE" \
+---
+>             "runner=$RUNNER" "image os=$ImageOS" "image=$ImageVersion" \
+<             -- "$GW2/fex.zsh" "$GW2/compare.py" "$GW2/cache.py" "$GW2/scope.py" "$GW2/../../.depot/workflows/gw2.yml")
+---
+>             -- "$GW2/fex.zsh" "$GW2/compare.py" "$GW2/cache.py" "$GW2/scope.py" "$GW2/../workflows/gw2.yml")
+<             echo "toolchain: $RUNNER ($IMAGE), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(/usr/bin/clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION ($("$MINGW_DIR/bin/clang" --version | sed -n 1p)), $(cmake --version | sed -n 1p), ninja $(ninja --version), macOS 27.0"
+---
+>             echo "toolchain: $RUNNER ($ImageOS $ImageVersion), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(/usr/bin/clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION ($("$MINGW_DIR/bin/clang" --version | sed -n 1p)), $(cmake --version | sed -n 1p), ninja $(ninja --version), macOS 27.0"
+<             echo "${ImageOS:-$(. /etc/os-release && echo "$PRETTY_NAME")} ${ImageVersion:-$(uname -r)}, $(nproc) CPUs: $(grep -m1 -oE 'Features.*' /proc/cpuinfo)"
+---
+>             echo "$ImageOS $ImageVersion, $(nproc) CPUs: $(grep -m1 -oE 'Features.*' /proc/cpuinfo)"
+<     runs-on: depot-ubuntu-24.04
+---
+>     runs-on: ubuntu-24.04
+<     runs-on: depot-ubuntu-24.04
+---
+>     runs-on: ubuntu-24.04
+<       cancel-in-progress: false
+---
+>       queue: max
+<               --notes "CI output for GW2 on Mac's arm64 line, not a release of FEX: my FEX for Mach9 $MACH9_VERSION's engine (libarm64ecfex.dll, libwow64fex.dll and their .so halves), built and checked by .depot/workflows/gw2.yml on gw2-on-mac. One asset per commit, fex-arm64-<full sha>.tar.xz; the 30 newest stay, and so do the commits in .github/gw2/protected-pins.txt."
+---
+>               --notes "CI output for GW2 on Mac's arm64 line, not a release of FEX: my FEX for Mach9 $MACH9_VERSION's engine (libarm64ecfex.dll, libwow64fex.dll and their .so halves), built and checked by .github/workflows/gw2.yml on gw2-on-mac. One asset per commit, fex-arm64-<full sha>.tar.xz; the 30 newest stay, and so do the commits in .github/gw2/protected-pins.txt."
+<   # The jobs of mode=stress (jdrly/gw2-on-mac#132, #172), see the top. budget works out stress's time
+<   # limits, which an expression can't compute.
+---
+>   # The jobs of mode=stress (jdrly/gw2-on-mac#132, #172), see the top. Not in the builds' group
+>   # gw2-macos-build, where a build would have to wait for it. budget checks for other runs instead,
+>   # and works out stress's time limits, which an expression can't compute.
+<     name: Time limits
+---
+>     name: Time limits, and no other run
+<     runs-on: depot-ubuntu-24.04
+---
+>     runs-on: ubuntu-24.04
+>     permissions:
+>       contents: read
+>       actions: read
+>       GH_TOKEN: ${{ github.token }}
+>       GH_REPO: ${{ github.repository }}
+>       # One run at a time in this repository (AGENTS.md). stress repeats it: its macOS runner can
+>       # take a while to come, and another run can start meanwhile.
+>       - &no_other_run
+>         name: No other run
+>         run: |
+>           others=$(gh run list --workflow gw2.yml --limit 50 --json databaseId,status \
+>             -q "[.[] | select(.databaseId != $GITHUB_RUN_ID and .status != \"completed\")] | map(.databaseId) | join(\" \")")
+>           [[ -z $others ]] || { echo "::error::other runs of this workflow are queued or running: $others"; exit 1; }
+>       # GitHub's Ubuntu image has no zsh
+>       - name: zsh
+>         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh
+<           (( job <= 360 )) || { echo "::error::$ROUNDS rounds need $job minutes, more than the 360 I give a job"; exit 1; }
+---
+>           (( job <= 360 )) || { echo "::error::$ROUNDS rounds need $job minutes, more than the 360 GitHub gives a job"; exit 1; }
+>     permissions:
+>       contents: read
+>       actions: read
+>       - *no_other_run
+>       # The pre-release's file, or else the artifact of the newest run that left one
+<           gh release download arm64-builds -p "$f.tar.xz" -D "$RUNNER_TEMP" ||
+<             { echo "::error::$commit has no $f.tar.xz on arm64-builds: no run published it"; exit 1; }
+<           tar -xJf "$RUNNER_TEMP/$f.tar.xz" -C "$RUNNER_TEMP/fex"
+---
+>           if gh release download arm64-builds -p "$f.tar.xz" -D "$RUNNER_TEMP"; then
+>             tar -xJf "$RUNNER_TEMP/$f.tar.xz" -C "$RUNNER_TEMP/fex"
+>             from="$f.tar.xz on arm64-builds"
+>           else
+>             run=$(gh api "repos/$GH_REPO/actions/artifacts?name=$f" -q '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')
+>             [[ -n $run ]] || { echo "::error::$commit has neither $f.tar.xz on arm64-builds nor an artifact $f"; exit 1; }
+>             gh run download "$run" -n "$f" -D "$RUNNER_TEMP/fex"
+>             from="the artifact $f of run $run"
+>           fi
+<             echo "my FEX: $f.tar.xz on arm64-builds"
+---
+>             echo "my FEX: $from"
