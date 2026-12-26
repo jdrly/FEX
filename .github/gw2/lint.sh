@@ -2,9 +2,7 @@
 # gw2 (jdrly/gw2-on-mac#690): everything about this fork that Linux can check without a build.
 # .github/workflows/lint.yml runs it on every pull request and push, and gw2.yml before it publishes.
 #
-#   lint.sh [<commit>] [<head>]   what series.py takes (default HEAD)
-#
-# It needs git's history back to the base, zsh, shellcheck and Python's yaml. actionlint takes
+# It needs git's history back to the base, origin/gw2-on-mac, zsh, shellcheck and Python's yaml. actionlint takes
 # the workflows' own scripts through shellcheck. Without an actionlint on PATH it downloads one.
 # compare.py's self-test needs the engine, so the build job runs that.
 set -euo pipefail
@@ -33,4 +31,4 @@ python3 -I .github/gw2/prune.py selftest
 python3 -I .github/gw2/prune.py .github/gw2/protected-pins.txt </dev/null
 tests/gw2/run-check.zsh
 tests/gw2/scope-check.zsh
-python3 -I .github/gw2/series.py "$@"
+python3 -I .github/gw2/series.py

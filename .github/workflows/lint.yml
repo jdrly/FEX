@@ -29,10 +29,5 @@ jobs:
           persist-credentials: false
       - name: The tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh shellcheck python3-yaml
-      # a pull request's checkout is GitHub's merge of it: its first parent is gw2-on-mac
       - name: Lint
-        env:
-          COMMITS: ${{ github.event_name == 'pull_request' && 'HEAD^1 HEAD^2' || 'HEAD' }}
-        run: |
-          read -ra commits <<<"$COMMITS"
-          .github/gw2/lint.sh "${commits[@]}"
+        run: .github/gw2/lint.sh
