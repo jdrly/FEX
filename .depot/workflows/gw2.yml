@@ -1,24 +1,28 @@
 # gw2 (jdrly/gw2-on-mac#109): my FEX for Mach9 $MACH9_VERSION's engine, built on Depot's runner the
-# way Mach9's CI built the engine's, and checked against the engine's files. Nothing here runs on
-# my Mac. It runs on Depot CI (jdrly/gw2-on-mac#673, docs/gw2/adr/0028).
-# .github/workflows/gw2.yml is the same workflow for GitHub's runners, which only a manual run starts.
+# way Mach9's CI built the engine's, and checked against the engine's files. It runs on Depot CI,
+# which costs money, so only a dispatch starts it (docs/gw2/adr/0028, jdrly/gw2-on-mac#690):
+#   depot ci dispatch --repo jdrly/FEX --workflow gw2.yml --ref <branch> [--input <name>=<value>]...
+#     mode=build     (the default) scope, build, core and lint
+#     publish=true   with mode=build on gw2-on-mac: then also publish the archive on arm64-builds
+#     mode=stress    the jobs budget and stress and nothing else, with fex=<commit> and rounds=<n>
+# .github/workflows/gw2.yml is the same workflow for GitHub's runners. .github/gw2/workflows.py says
+# where the two may differ, and .github/workflows/lint.yml, which is free, checks that on every pull
+# request and push.
 #
 # scope: what the run owes (docs/gw2/adr/0027, .github/gw2/scope.py, jdrly/gw2-on-mac#572):
-#   - a pull request of documents only (*.md, docs/) runs lint and nothing else
-#   - an ordinary one runs the fast engine test stage and only the assembly passes its files call
-#     for, and may use a saved build of $BASE_COMMIT
+#   - on gw2-on-mac everything, always
+#   - on a work branch what its diff to gw2-on-mac calls for: documents only (*.md, docs/) run lint
+#     and nothing else, and an ordinary diff runs the fast engine test stage and only the assembly
+#     passes its files call for, and may use a saved build of $BASE_COMMIT
 #   - one that changes .depot/, .github/, tests/gw2/ or a submodule, or whose changes I can't read
-#     whole, a push to gw2-on-mac and the nightly run owe everything. The one exception is a push whose tree
-#     a green pull request run tested with every engine case: it runs Mach9's smoke program in
-#     place of the engine test stage (jdrly/gw2-on-mac#226, #242)
-#   The nightly run restores no compiler cache and publishes nothing.
+#     whole, owes everything
 # build: the three CMake trees of Mach9's bin/build-fex.sh (.github/gw2/fex.zsh), in the engine's
 #   paths, on $RUNNER with Xcode $XCODE_VERSION, macOS 27.0 and llvm-mingw $LLVM_MINGW_VERSION,
 #   through ccache as Mach9 compiled. Each build makes libarm64ecfex.dll, libwow64fex.dll
 #   (stripped as Mach9's bundle strips them), libarm64ecfex.so and libwow64fex.so. In the trees,
 #   one after the other:
 #   - $BASE_COMMIT, the commit the engine's FEX was built from, which has to say $BASE_VERSION. A
-#     pull request may use the build a push or a nightly run saved (.github/gw2/cache.py): same
+#     work branch may use the build a run on gw2-on-mac saved (.github/gw2/cache.py): same
 #     toolchain, scripts and commit, every file as it was saved, and the compare below run again on
 #     it. Then the two broken builds below are skipped. They run whenever $BASE_COMMIT was built.
 #     .github/gw2/compare.py baseline compares each file with the engine's: the same exports and
@@ -98,8 +102,8 @@
 #   FEX_SKIPRETURNSITESUSPENDCHECK (jdrly/gw2-on-mac#389) and FEX_SUSPENDWITHOUTPOLL
 #   (jdrly/gw2-on-mac#410) change JIT polling only on Windows: on Linux the asm passes run with
 #   them off.
-#   Of the assembly passes, only asm runs in every core job. The others all run on a push, in the
-#   nightly run and on a pull request with the full scope. An ordinary pull request runs asm-cuts
+#   Of the assembly passes, only asm runs in every core job. The others all run on gw2-on-mac
+#   and on a branch with the full scope. An ordinary branch runs asm-cuts
 #   when it changes FEXCore/Source/Interface/Core or IR, asm-inline too when it changes a file the
 #   inliner is in, and a pass that turns a lookup off when it touches that lookup's switch
 #   (jdrly/gw2-on-mac#326, #572). Everything else in this job always runs.
@@ -108,18 +112,14 @@
 #   that list may not fail; one on it that passes now is reported.
 # Since 2026-12-25 it runs on Depot's macOS 27 runner. Xcode 27's clang isn't the engine's, so the .so
 # files get the structural gate.
-# lint: actionlint (.github/actionlint.yaml names what it doesn't know yet), the Python scripts
-#   compile, and the self-tests of scope.py and cache.py.
-# every-case: green only on a pull request whose whole run was green and ran every engine case. A
-#   push's scope job looks for it.
-# publish: after the others are green, packs fex-arm64-<commit>.tar.xz and prints its sha256. For a
-#   push to gw2-on-mac it adds it to the pre-release arm64-builds, the one release this workflow
-#   makes, never marked latest, and keeps the 30 newest.
-# stress: on my word only, a manual run (depot ci dispatch --repo jdrly/FEX --workflow gw2.yml
-#   --ref <branch> [--input fex=<commit>] [--input rounds=<n>]), which runs the jobs budget and
-#   stress and nothing else
-#   (jdrly/gw2-on-mac#132). It builds nothing of FEX: it takes the build of my FEX that a push
-#   published (fex-arm64-<commit>.tar.xz on arm64-builds). A pull request's build is a Depot artifact,
+# lint: .github/gw2/lint.sh, everything Linux can check without a build.
+# publish: with publish=true on gw2-on-mac, after the others are green, packs
+#   fex-arm64-<commit>.tar.xz, prints its sha256 and adds it to the pre-release arm64-builds, the one
+#   release this workflow makes, never marked latest. It keeps the 30 newest and every commit in
+#   .github/gw2/protected-pins.txt (.github/gw2/prune.py).
+# stress: on my word only, mode=stress
+#   (jdrly/gw2-on-mac#132). It builds nothing of FEX: it takes the build of my FEX that a run
+#   published (fex-arm64-<commit>.tar.xz on arm64-builds). Any other build is a Depot artifact,
 #   which a job has no token to fetch. tests/gw2/stress.zsh starts counters.exe and Mach9's smoke
 #   program under the engine's FEX, under mine (both lookups on, the default) and under mine with
 #   both lookups at 0, with FEX_DYNAMICL1CACHE unset and at 0,
@@ -133,40 +133,32 @@
 name: GW2
 
 on:
-  pull_request:
-    branches: [gw2-on-mac]
-  push:
-    branches: [gw2-on-mac]
-  # the nightly run, on gw2-on-mac's head: everything, without a cache, and nothing published. Off
-  # the hour, where scheduled runs start late.
-  schedule:
-    - cron: "17 4 * * *"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "build: scope, build, core and lint. stress: crashes and hangs at process start"
+        type: choice
+        options: [build, stress]
+        default: build
+      publish:
+        description: "build on gw2-on-mac: publish fex-arm64-<commit>.tar.xz on arm64-builds when all is green"
+        type: boolean
+        default: false
       fex:
-        description: "The commit whose build of my FEX to test (a sha or a branch). Empty: the commit this runs on"
+        description: "stress: the commit whose build of my FEX to test (a sha or a branch). Empty: the commit this runs on"
         required: false
         default: ""
       rounds:
-        description: "Runs of each program, FEX and FEX_DYNAMICL1CACHE. The time limits follow"
+        description: "stress: runs of each program, FEX and FEX_DYNAMICL1CACHE. The time limits follow"
         required: false
         default: "5"
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run. Every other run is a group of its own, so no
-# push, nightly or manual run is ever cancelled, running or waiting.
-concurrency:
-  group: gw2-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
-  # The PR's own commit, not GitHub's merge commit, so VERSION and the files' version string name it
-  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-  # The build's scripts, from the commit this workflow file is from: on a pull request that is
-  # GitHub's merge commit (github.sha), so the workflow and the scripts it calls always agree. The
-  # source under test stays $COMMIT.
+  COMMIT: ${{ github.sha }}
+  # The build's scripts, in a checkout of their own: the source tree moves between commits
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
   # athei/FEX's commit Mach9 v0.8.1 was built from (the tag engine-0.8.1), where gw2-on-mac starts,
   # and what git describe says there with athei's tags
@@ -199,28 +191,14 @@ defaults:
     shell: bash
 
 jobs:
-  # What this run owes (docs/gw2/adr/0027). .github/gw2/scope.py decides, from GitHub's compare of a
-  # pull request's base with its head. An answer it can't read whole owes everything, and so does a
-  # scope job that failed: every use of its outputs below takes a missing one as the full run.
-  # A push skips the engine test stage only when a green pull request run ran every case of it on the
-  # same tree (jdrly/gw2-on-mac#226, #572). The check run Depot leaves on the head says so: the job
-  # every-case succeeds in no fast run and in no docs-only one. A pull request's run
-  # builds the head's source, but takes this workflow and its scripts from GitHub's merge of the
-  # head into gw2-on-mac. So the tree alone isn't enough: gw2-on-mac can gain a commit and revert it
-  # while the pull request waits. The pushed commit's parent (gw2-on-mac before the push) also has
-  # to be an ancestor of the head. Then every gw2-on-mac the run could have merged was already in
-  # the head, and the run's workflow and scripts were the head's (jdrly/gw2-on-mac#242). A lookup
-  # that fails counts as "not tested".
+  # What this run owes (docs/gw2/adr/0027). .github/gw2/scope.py decides: everything on gw2-on-mac,
+  # and on a work branch what GitHub's compare of gw2-on-mac with it calls for. An answer it can't
+  # read whole owes everything. Nothing runs after a scope job that failed.
   scope:
     name: Scope
-    if: github.event_name != 'workflow_dispatch'
+    if: inputs.mode == 'build'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
-      # to find the pull request whose run tested a pushed tree
-      checks: read
-      pull-requests: read
     outputs:
       docs: ${{ steps.owed.outputs.docs }}
       tests: ${{ steps.owed.outputs.tests }}
@@ -241,36 +219,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          # Depot names a check run "<workflow> / <job>"
-          EVERY_CASE: GW2 / Every engine case ran and passed
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          case $GITHUB_EVENT_NAME in
-            pull_request)
-              gh api "repos/$GH_REPO/compare/$PR_BASE...$COMMIT" >"$RUNNER_TEMP/compare.json" ||
-                echo "::warning::no list of the files this pull request changes"
-              args=(pull-request "$RUNNER_TEMP/compare.json" tests/gw2/cases.zsh)
-              ;;
-            push)
-              green=0
-              tree=$(gh api "repos/$GH_REPO/commits/$COMMIT" -q .commit.tree.sha) || tree=""
-              parent=$(gh api "repos/$GH_REPO/commits/$COMMIT" -q '.parents[0].sha // empty') || parent=""
-              while read -r pr head; do
-                [[ -n $pr && -n $tree && -n $parent ]] || continue
-                [[ $(gh api "repos/$GH_REPO/commits/$head" -q .commit.tree.sha) == "$tree" ]] || continue
-                [[ $(gh api "repos/$GH_REPO/compare/$parent...$head" -q .status) == ahead ]] || continue
-                full=$(gh api -X GET "repos/$GH_REPO/commits/$head/check-runs" -f check_name="$EVERY_CASE" \
-                  -q '[.check_runs[] | select(.app.slug == "depot-checks" and .conclusion == "success")] | length') || full=""
-                if [[ $full == 1 ]]; then
-                  green=1
-                  echo "pull request #$pr's green run ran every engine case on this tree" | tee -a "$GITHUB_STEP_SUMMARY"
-                  break
-                fi
-              done < <(gh api "repos/$GH_REPO/commits/$COMMIT/pulls" -q '.[] | select(.merged_at != null) | "\(.number) \(.head.sha)"')
-              args=(push "$green")
-              ;;
-            *) args=(schedule) ;;
-          esac
+          if [[ $GITHUB_REF == refs/heads/gw2-on-mac ]]; then
+            args=(gw2-on-mac)
+          elif [[ $PUBLISH == true ]]; then
+            # before any macOS minute is spent
+            echo "::error::only a run on gw2-on-mac publishes, and this one is on $GITHUB_REF"
+            exit 1
+          else
+            gh api "repos/$GH_REPO/compare/gw2-on-mac...$COMMIT" >"$RUNNER_TEMP/compare.json" ||
+              echo "::warning::no list of the files this branch changes"
+            args=(branch "$RUNNER_TEMP/compare.json" tests/gw2/cases.zsh)
+          fi
           python3 -I .github/gw2/scope.py "${args[@]}" >"$RUNNER_TEMP/owed" 2>"$RUNNER_TEMP/why"
           cat "$RUNNER_TEMP/owed" >>"$GITHUB_OUTPUT"
           {
@@ -285,16 +246,14 @@ jobs:
   build:
     name: Build my FEX for the arm64 engine
     needs: scope
-    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.scope.outputs.docs != '1' }}
+    if: needs.scope.outputs.docs != '1'
     runs-on: *runner
     timeout-minutes: 45
-    outputs:
-      scope: ${{ steps.engine-tests.outputs.scope }}
     env:
-      # full, fast or smoke; the FEX_* names a fast stage adds; cache or fresh (the scope job)
-      TESTS: ${{ needs.scope.outputs.tests || 'full' }}
+      # full or fast; the FEX_* names a fast stage adds; cache or fresh (the scope job)
+      TESTS: ${{ needs.scope.outputs.tests }}
       SWITCHES: ${{ needs.scope.outputs.switches }}
-      BASELINE: ${{ needs.scope.outputs.baseline || 'fresh' }}
+      BASELINE: ${{ needs.scope.outputs.baseline }}
       # the build of the engine's commit, saved or this run's: files/ (fex.zsh build),
       # record/record.json (compare.py record) and baseline.md. IDENTITY is what it was built from and with.
       BASE: ${{ github.workspace }}/cache/base
@@ -361,16 +320,6 @@ jobs:
         run: |
           mkdir -p "${SRC%/*}"
           mv src "$SRC"
-      # A few seconds with a stand-in for the engine. A change to these files has the full scope.
-      - name: The cases each scope and lane runs
-        if: env.TESTS == 'full'
-        run: |
-          if [[ -f $SRC/tests/gw2/scope-check.zsh ]]; then
-            "$SRC/tests/gw2/scope-check.zsh"
-          else
-            echo "a branch from before the scopes: its engine.zsh runs every case"
-          fi
-
       - name: Restore Mach9
         id: mach9
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -408,11 +357,8 @@ jobs:
       - name: The compare's self-test
         run: python3 -I "$GW2/compare.py" selftest "$ENGINE"
 
-      # The nightly run takes the compiler from its release and compiles every object, so it
-      # restores neither llvm-mingw nor a ccache
       - name: Restore llvm-mingw
         id: mingw
-        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
@@ -426,7 +372,7 @@ jobs:
           mkdir -p "$MINGW_DIR"
           tar -xf "$RUNNER_TEMP/$f" -C "$MINGW_DIR" --strip-components 1
       - name: Save llvm-mingw
-        if: github.event_name != 'schedule' && steps.mingw.outputs.cache-hit != 'true'
+        if: steps.mingw.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
@@ -449,17 +395,16 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Restore ccache
-        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: fex-arm64-ccache-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fex-arm64-ccache-
           path: ${{ env.CCACHE_DIR }}
 
-      # The build of the engine's commit is the same in every run with this toolchain, so a pull
-      # request may take the one a push or a nightly run saved (docs/gw2/adr/0027). Those two
-      # restore none, and neither does a pull request that changes the workflow, its scripts or
-      # tests/gw2 (BASELINE=fresh).
+      # The build of the engine's commit is the same in every run with this toolchain, so a work
+      # branch may take the one a run on gw2-on-mac saved (docs/gw2/adr/0027). A run on gw2-on-mac
+      # restores none, and neither does a branch that changes the workflow, its scripts or tests/gw2
+      # (BASELINE=fresh).
       - name: What a build of the engine's commit is named by
         id: identity
         run: |
@@ -480,7 +425,7 @@ jobs:
       # finds the newest
       - name: Restore a saved build of the engine's commit
         id: saved
-        if: github.event_name == 'pull_request' && env.BASELINE == 'cache'
+        if: env.BASELINE == 'cache'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: fex-base-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -525,7 +470,7 @@ jobs:
           cp "$BASE/baseline.md" "$RUNNER_TEMP/baseline.md"
           tee -a "$GITHUB_STEP_SUMMARY" <"$BASE/baseline.md"
           exit "$status"
-      # in every run that built it, so a run that saves nothing shows too that a pull request could
+      # in every run that built it, so a run that saves nothing shows too that a branch could
       # use it
       - name: Seal the build of the engine's commit
         if: steps.baseline.outcome == 'success'
@@ -694,7 +639,6 @@ jobs:
             "$MINGW_DIR/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Werror -o "$t/$(basename "$c" .c).exe" "$c"
           done
           # native ARM64EC DLLs that a program loads, such as fpcr.dll for fpcr.exe (jdrly/gw2-on-mac#392).
-          # A pull request's head may predate the directory, so an unmatched glob builds nothing.
           for c in "$SRC"/tests/gw2/arm64ec/*.c; do
             [[ -f $c ]] || continue
             "$MINGW_DIR/bin/arm64ec-w64-mingw32-clang" -O2 -Wall -Werror -shared -o "$t/$(basename "$c" .c).dll" "$c"
@@ -738,12 +682,9 @@ jobs:
           shasum -a 256 "$RUNNER_TEMP/engine-mine-apflg/wine/lib/wine/aarch64-unix/ntdll.so"
       - name: Tests on the engine
         id: engine-tests
-        if: ${{ !cancelled() && steps.engines.outcome == 'success' && env.TESTS != 'smoke' }}
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
         run: |
-          # anything but "fast" is every case
-          GW2_SCOPE=full
-          if [[ $TESTS == fast ]]; then GW2_SCOPE=fast; fi
-          export GW2_SCOPE GW2_SWITCHES=$SWITCHES
+          export GW2_SCOPE=$TESTS GW2_SWITCHES=$SWITCHES
           mine=$(LC_ALL=C grep -aoE 'FEX-[0-9]+(\.[0-9]+)?-[0-9]+-g[0-9a-f]{7,}' dist/fex/aarch64-windows/libarm64ecfex.dll | sort -u)
           status=0
           # stage <lane> <copy of my engine>: engine.zsh with that copy, in that lane (none: every case)
@@ -765,16 +706,7 @@ jobs:
             stage "" engine-mine >"$RUNNER_TEMP/engine-tests.md" || status=1
           fi
           tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/engine-tests.md"
-          echo "scope=$GW2_SCOPE" >>"$GITHUB_OUTPUT"
           exit "$status"
-      # A green pull request run ran every case on this tree. Here only that the files this run
-      # builds load and translate: Mach9's smoke program under my FEX, as the stage's smoke-default
-      # runs it.
-      - name: Smoke (a push whose tree a pull request's run tested in full)
-        if: ${{ !cancelled() && steps.engines.outcome == 'success' && env.TESTS == 'smoke' }}
-        run: |
-          "$SRC/tests/gw2/run.zsh" "$RUNNER_TEMP/engine-mine/wine" "$RUNNER_TEMP/engine-tests/mine" smoke-default 40 \
-            'wine-build smoke test: x86_64 FEX cases passed' "$RUNNER_TEMP/tests/fex.exe" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
         with:
@@ -807,9 +739,9 @@ jobs:
           key: fex-arm64-ccache-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.CCACHE_DIR }}
       # Last, so only after every build, compare and test of this job has passed, and only from
-      # gw2-on-mac: a pull request saves none
-      - name: Save the build of the engine's commit for pull requests
-        if: github.ref == 'refs/heads/gw2-on-mac' && (github.event_name == 'push' || github.event_name == 'schedule')
+      # gw2-on-mac
+      - name: Save the build of the engine's commit for work branches
+        if: github.ref == 'refs/heads/gw2-on-mac'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: fex-base-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -818,12 +750,12 @@ jobs:
   core:
     name: FEX's own tests (arm64 Linux)
     needs: scope
-    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.scope.outputs.docs != '1' }}
+    if: needs.scope.outputs.docs != '1'
     runs-on: *core_runner
     timeout-minutes: 30
     env:
       # the assembly passes besides asm: all, none, or some of l1lookup-off, cuts, inline and lookup-off
-      PASSES: ${{ needs.scope.outputs.passes || 'all' }}
+      PASSES: ${{ needs.scope.outputs.passes }}
       CC: clang
       CXX: clang++
       CCACHE_DIR: /home/runner/fex-core-ccache
@@ -849,7 +781,6 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Restore ccache
-        if: github.event_name != 'schedule'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: fex-core-ccache-${{ github.run_id }}-${{ github.run_attempt }}
@@ -901,15 +832,14 @@ jobs:
           }
           # my two lookups are on by default (jdrly/gw2-on-mac#266), so this pass runs with both
           suite asm '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp
-          # The other assembly passes only as the scope job says: all of them on a push, in the
-          # nightly run and on a pull request that changes the workflow or its scripts
-          # (jdrly/gw2-on-mac#326, #572).
+          # The other assembly passes only as the scope job says: all of them on gw2-on-mac and on a
+          # branch that changes the workflow or its scripts (jdrly/gw2-on-mac#326, #572).
           runs() { [[ $PASSES == all || " $PASSES " == *" $1 "* ]]; }
           skipped=""
           for pass in l1lookup-off cuts inline lookup-off; do
             runs "$pass" || skipped+=" asm-$pass"
           done
-          if [[ -n $skipped ]]; then echo "not run for what this pull request changes:$skipped" | tee -a "$out/totals"; fi
+          if [[ -n $skipped ]]; then echo "not run for what this branch changes:$skipped" | tee -a "$out/totals"; fi
           if runs l1lookup-off; then
             # the same with the dispatcher's L1 lookup off (jdrly/gw2-on-mac#161): every entry of
             # the harness goes through the dispatcher, and the switch may change no test's result,
@@ -1172,54 +1102,45 @@ jobs:
 
   lint:
     name: Lint
-    if: github.event_name != 'workflow_dispatch'
+    if: inputs.mode == 'build'
     runs-on: depot-ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      # the commit this workflow file is from, as in scope and build: a pull request's own head may
-      # predate a script the steps below name
+      # the whole history without its files: the SERIES.md check reads every commit since the base
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
-          sparse-checkout: |
-            .depot
-            .github
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
-      - name: actionlint
-        env:
-          ACTIONLINT_VERSION: 1.7.12
-          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-        run: |
-          f="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$f"
-          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c
-          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" -color .depot/workflows/gw2.yml .github/workflows/gw2.yml
-      - name: Python
-        run: python3 -I -m py_compile .github/gw2/compare.py .github/gw2/cache.py .github/gw2/scope.py
-      - name: The scope's and the cache's self-tests
-        run: |
-          python3 -I .github/gw2/scope.py selftest
-          python3 -I .github/gw2/cache.py selftest
+      - name: The tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh shellcheck python3-yaml
+      - name: Lint
+        run: .github/gw2/lint.sh
 
   publish:
     name: Publish
     needs: [scope, build, core, lint]
-    # the nightly run publishes nothing
-    if: github.event_name != 'schedule'
+    # format, since a boolean input that reached this as the string "false" would count as true
+    if: format('{0}', inputs.publish) == 'true' && github.ref == 'refs/heads/gw2-on-mac'
     runs-on: depot-ubuntu-24.04
     permissions:
       contents: write
-    # Two pushes never upload at once. Depot CI takes queue: max and ignores it: a group keeps one
-    # waiting job, and a newer one cancels it. So only pushes share a group.
+    # two runs never upload or prune at once
     concurrency:
-      group: gw2-publish-${{ github.event_name == 'push' && 'push' || github.run_id }}
+      group: gw2-publish
       cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RELEASE: arm64-builds
-      NAME: fex-arm64-${{ github.event.pull_request.head.sha || github.sha }}.tar.xz
+      NAME: fex-arm64-${{ github.sha }}.tar.xz
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: gw2-ci
+          sparse-checkout: .github
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fex-arm64-${{ env.COMMIT }}
@@ -1235,11 +1156,10 @@ jobs:
           tar -tvJf "$NAME"
           sha256sum "$NAME" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload to the pre-release ${{ env.RELEASE }}
-        if: github.event_name == 'push' && github.ref == 'refs/heads/gw2-on-mac'
         run: |
           if ! gh release view "$RELEASE" >/dev/null 2>&1; then
             gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my FEX" \
-              --notes "CI output for GW2 on Mac's arm64 line, not a release of FEX: my FEX for Mach9 $MACH9_VERSION's engine (libarm64ecfex.dll, libwow64fex.dll and their .so halves), built and checked by .depot/workflows/gw2.yml for each push to gw2-on-mac. One asset per commit, fex-arm64-<full sha>.tar.xz; the 30 newest stay."
+              --notes "CI output for GW2 on Mac's arm64 line, not a release of FEX: my FEX for Mach9 $MACH9_VERSION's engine (libarm64ecfex.dll, libwow64fex.dll and their .so halves), built and checked by .depot/workflows/gw2.yml on gw2-on-mac. One asset per commit, fex-arm64-<full sha>.tar.xz; the 30 newest stay, and so do the commits in .github/gw2/protected-pins.txt."
           fi
           id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
           uploaded=0
@@ -1250,12 +1170,14 @@ jobs:
             gh release upload "$RELEASE" "$NAME"
             uploaded=1
           fi
-          # the 30 newest stay
-          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q '.[] | [.created_at, .id, .name] | @tsv' |
-            grep -P "\tfex-arm64-[0-9a-f]{40}\\.tar\\.xz\$" | sort -r | tail -n +31 | while IFS=$'\t' read -r _ asset old; do
-              echo "deleting $old"
-              gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
-            done
+          # the 30 newest and the protected pins stay. A list or a pins file prune.py can't read
+          # ends the step here, before anything is deleted.
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q '.[] | [.created_at, .id, .name] | @tsv' >"$RUNNER_TEMP/assets"
+          python3 -I "$GW2/prune.py" "$GW2/protected-pins.txt" <"$RUNNER_TEMP/assets" >"$RUNNER_TEMP/prune"
+          while IFS=$'\t' read -r asset old; do
+            echo "deleting $old"
+            gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
+          done <"$RUNNER_TEMP/prune"
           digest=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q ".assets[] | select(.name == \"$NAME\") | .digest")
           echo "$RELEASE has $NAME, $digest" | tee -a "$GITHUB_STEP_SUMMARY"
           [[ $digest == sha256:* ]]
@@ -1264,22 +1186,11 @@ jobs:
           echo "releases/latest: ${latest:-none}"
           [[ $latest != "$RELEASE" ]]
 
-  # The scope job of a push looks for this job's success, by its name, on the pull request's head. A
-  # fast stage must never have it, and neither must a run with a job that failed.
-  every-case:
-    name: Every engine case ran and passed
-    needs: [build, core, lint, publish]
-    if: github.event_name == 'pull_request' && needs.build.outputs.scope == 'full'
-    runs-on: depot-ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - run: echo "a push of this tree may skip the engine test stage" | tee -a "$GITHUB_STEP_SUMMARY"
-
-  # A manual run's jobs (jdrly/gw2-on-mac#132, #172), see the top. budget works out stress's time
+  # The jobs of mode=stress (jdrly/gw2-on-mac#132, #172), see the top. budget works out stress's time
   # limits, which an expression can't compute.
   budget:
     name: Time limits
-    if: github.event_name == 'workflow_dispatch'
+    if: inputs.mode == 'stress'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -1357,7 +1268,7 @@ jobs:
           f=fex-arm64-$commit
           mkdir -p "$RUNNER_TEMP/fex"
           gh release download arm64-builds -p "$f.tar.xz" -D "$RUNNER_TEMP" ||
-            { echo "::error::$commit has no $f.tar.xz on arm64-builds: no push published it"; exit 1; }
+            { echo "::error::$commit has no $f.tar.xz on arm64-builds: no run published it"; exit 1; }
           tar -xJf "$RUNNER_TEMP/$f.tar.xz" -C "$RUNNER_TEMP/fex"
           {
             echo "my FEX: $f.tar.xz on arm64-builds"

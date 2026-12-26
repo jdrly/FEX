@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# gw2 (jdrly/gw2-on-mac#572): the saved build of the engine's commit, which a pull request may use
+# gw2 (jdrly/gw2-on-mac#572): the saved build of the engine's commit, which a work branch may use
 # in place of a build of its own. docs/gw2/adr/0027 has the rules. It runs nothing it reads.
 #
 #   cache.py identity <file> <name>=<value>... -- <path>...

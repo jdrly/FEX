@@ -1,0 +1,38 @@
+# The one workflow that starts by itself, since GitHub's Linux runners are free here
+# (jdrly/gw2-on-mac#690, docs/gw2/adr/0028). It builds nothing. .github/gw2/lint.sh has the checks.
+name: Lint
+
+on:
+  pull_request:
+    branches: [gw2-on-mac]
+  push:
+    branches: [gw2-on-mac]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # the whole history without its files: the SERIES.md check reads every commit since the base
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: The tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh shellcheck python3-yaml
+      # a pull request's checkout is GitHub's merge of it: its first parent is gw2-on-mac
+      - name: Lint
+        env:
+          COMMITS: ${{ github.event_name == 'pull_request' && 'HEAD^1 HEAD^2' || 'HEAD' }}
+        run: |
+          read -ra commits <<<"$COMMITS"
+          .github/gw2/lint.sh "${commits[@]}"

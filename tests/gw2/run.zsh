@@ -1,9 +1,14 @@
 #!/bin/zsh
-# GitHub's runners, or a Mac where GW2_TEST_ALLOW_KILL=1. After each case this script kills every
+# A CI runner, or a Mac where GW2_TEST_ALLOW_KILL=1. After each case this script kills every
 # new process of this user that runs from the engine given (see below). Before it went by the
 # command line alone, and on my Linux server it killed another agent's wait on a run. It now takes
-# only executables under <wine>, so another project's Wine on the same user (the rented Mac) is
-# safe, but it still refuses to start unless GITHUB_ACTIONS=true or GW2_TEST_ALLOW_KILL=1.
+# only executables under <wine>, so another project's Wine on the same user is safe.
+#
+# Outside CI that engine and the prefix have to be this run's own (jdrly/gw2-on-mac#690). Both have
+# to be under $GW2_ON_MAC_CACHE/fex/, links followed, where no installed engine or bottle is, so a
+# game I start meanwhile never runs from them. And one run at a time has an engine: it holds a lock
+# on <wine>/.gw2-test.lock, and a second run on that engine is refused. Side by side takes a copy
+# each.
 #
 # gw2 (jdrly/gw2-on-mac#109): run one Win64 program under an engine, in a scratch prefix,
 # without a window, the way Mach9's smoke test runs its programs (athei/mach9 at v0.3.1,
@@ -48,15 +53,27 @@
 emulate -L zsh
 setopt err_exit pipe_fail no_unset extended_glob
 
-if [[ ${GITHUB_ACTIONS:-} != true && ${GW2_TEST_ALLOW_KILL:-} != 1 ]]; then
-  print -u2 "run.zsh: not on a GitHub runner. It kills every new process of this user that runs from the engine given."
-  print -u2 "Set GW2_TEST_ALLOW_KILL=1 only on a Mac where that engine is yours."
-  exit 2
-fi
-
 (( $# >= 6 )) || { print -u2 "usage: run.zsh <wine> <prefix> <label> <seconds> <want> <exe> [<VAR=value>...]"; exit 2 }
 wine=${1:A} prefix=${2:A} label=$3 secs=$4 want=$5 exe=${6:A}
 shift 6
+
+if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+  refuse() {
+    print -u2 "run.zsh: $1. It kills every new process of this user that runs from the engine given."
+    exit 2
+  }
+  [[ ${GW2_TEST_ALLOW_KILL:-} == 1 && -n ${GW2_ON_MAC_CACHE:-} ]] ||
+    refuse "not on a CI runner, where it needs GW2_TEST_ALLOW_KILL=1 and GW2_ON_MAC_CACHE"
+  for dir in $wine $prefix; do
+    [[ $dir == ${GW2_ON_MAC_CACHE:A}/fex/* ]] || refuse "$dir isn't under ${GW2_ON_MAC_CACHE:A}/fex/"
+  done
+  [[ -d $wine ]] || refuse "no engine at $wine"
+  zmodload zsh/system
+  : >>"$wine/.gw2-test.lock"
+  # held until this script ends
+  zsystem flock -t 0 "$wine/.gw2-test.lock" || refuse "another run has the engine $wine"
+fi
+
 export WINEPREFIX=$prefix WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d"
 unset WINEARCH
 # only in the environment of what run_limited starts, so ps, grep and this script don't carry it
