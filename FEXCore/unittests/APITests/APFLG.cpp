@@ -72,12 +72,16 @@ struct CompiledSnippet {
 CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t* Code, size_t Size, bool EnableDevSwitches,
                                   bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr, const char* TightCAS = nullptr,
                                   const char* Small = nullptr, const char* Sites = nullptr, const char* InlineCallsOverride = nullptr,
-                                  const char* InlineRetElideOverride = nullptr) {
+                                  const char* InlineRetElideOverride = nullptr, bool Polls = false) {
   FEXCore::Config::Initialize();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "500");
+  if (Polls) {
+    // Its fault check, a store of xzr to the frame, is where the doorbell poll is on Windows.
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_GDBSERVER, "1");
+  }
 
   if (Small) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS_SMALL, Small);
@@ -725,10 +729,10 @@ TEST_CASE("ARM64EC - multi-block and memory-writing fallthrough and RetElide whi
 
   // 3) Newly whitelisted read-only instructions (reg-reg XCHG, PEXTRQ/PINSRQ, HSUBP/VFADDP/ADDSUBP/VURAVG,
   //    PHADD/PHSUB/PHADDS/PHSUBS/PMULHRSW, MPSADBW, PCLMULQDQ, BMI1/BMI2) elide; RSP/memory XCHG and MULX->RSP reject.
-  auto IsRetElided = [&](std::initializer_list<uint8_t> Body) {
+  auto IsRetElided = [&](std::initializer_list<uint8_t> Body, bool SuspendWithoutPoll = true) {
     alignas(16) uint8_t Code[96] = {0xE8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     std::copy(Body.begin(), Body.end(), Code + 6);
-    const auto Res = CompileGuestBytes(Features, Code, sizeof(Code), true, true, "1");
+    const auto Res = CompileGuestBytes(Features, Code, sizeof(Code), true, SuspendWithoutPoll, "1");
     return Res.RetElidedCallees == std::vector<uint64_t> {6};
   };
   CHECK(IsRetElided({0x87, 0xD1, 0xC3}));             // xchg ecx, edx
@@ -746,6 +750,11 @@ TEST_CASE("ARM64EC - multi-block and memory-writing fallthrough and RetElide whi
                      0xC4, 0xE2, 0x69, 0xF7, 0xC1, 0xC4, 0xE2, 0x73, 0xF5, 0xC2, 0xC4, 0xE2, 0x72, 0xF5, 0xC2,
                      0xC4, 0xE3, 0x7B, 0xF0, 0xC1, 0x03, 0xC4, 0x42, 0x33, 0xF6, 0xC2, 0xC3})); // BMI1 + BMI2
   CHECK_FALSE(IsRetElided({0xC4, 0x42, 0xDB, 0xF6, 0xC2, 0xC3})); // mulx r8, rsp, r10
+
+  // 4) A backward jcc may poll the suspend doorbell, unless threads suspend without a poll.
+  CHECK(IsRetElided({0xFF, 0xC9, 0x75, 0xFC, 0xC3})); // dec ecx; jnz -4; ret
+  CHECK_FALSE(IsRetElided({0xFF, 0xC9, 0x75, 0xFC, 0xC3}, false));
+  CHECK(IsRetElided({0xFF, 0xC9, 0x75, 0x02, 0xFF, 0xC9, 0xC3}, false)); // forward
 }
 
 TEST_CASE("APFLG - LSE lock cmpxchg, lock xadd, and cmpxchg16b instruction counts") {
@@ -796,5 +805,43 @@ TEST_CASE("APFLG - LSE lock cmpxchg, lock xadd, and cmpxchg16b instruction count
     // 32-bit lock cmpxchg8b [rcx]: keeps csel to preserve upper 32 bits of RAX/RDX on match.
     const auto Pair32On = Count({0xF0, 0x0F, 0xC7, 0x09}, "1", "caspal");
     CHECK(ContainsMnemonic(Pair32On.Disasm, "csel "));
+  }
+}
+
+TEST_CASE("ARM64EC - a conditional back-edge polls only where its instruction can run again") {
+  // top: add ecx, edx; <test>; jnz top; add ecx, edx; ret
+  alignas(16) static constexpr uint8_t Compare[] = {0x01, 0xD1, 0x85, 0xC0, 0x75, 0xFA, 0x01, 0xD1, 0xC3};
+  alignas(16) static constexpr uint8_t Bit[] = {0x01, 0xD1, 0xA9, 8, 0, 0, 0, 0x75, 0xF7, 0x01, 0xD1, 0xC3};
+  // the same with bt eax, 3; jc top
+  alignas(16) static constexpr uint8_t Carry[] = {0x01, 0xD1, 0x0F, 0xBA, 0xE0, 3, 0x72, 0xF8, 0x01, 0xD1, 0xC3};
+  // add ecx, edx; test eax, eax; jnz forward; add ecx, edx; forward: add ecx, edx; ret
+  alignas(16) static constexpr uint8_t Forward[] = {0x01, 0xD1, 0x85, 0xC0, 0x75, 0x02, 0x01, 0xD1, 0x01, 0xD1, 0xC3};
+  // call leaf; ret; leaf: mov eax, [rcx]; ret
+  alignas(16) static constexpr uint8_t Call[] = {0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+
+  for (bool APFLG : {false, true}) {
+    auto Compile = [&](const auto& Code, bool Polls) {
+      return CompileGuestBytes(MakeBaseFeatures(APFLG, FEXCore::HostFeatures::HostTypeEnum::Arm64ec), Code, sizeof(Code), true, false, "0",
+                               nullptr, nullptr, nullptr, nullptr, "0", Polls)
+        .Disasm;
+    };
+    auto Folds = [](const auto& Lines) { // eax is w4
+      return ContainsMnemonic(Lines, "cbnz w4") || ContainsMnemonic(Lines, "cbz w4") || ContainsMnemonic(Lines, "tbnz w4") ||
+             ContainsMnemonic(Lines, "tbz w4") || ContainsMnemonic(Lines, "tbnz x4") || ContainsMnemonic(Lines, "tbz x4");
+    };
+
+    // The suspend resumes at the jnz, which needs the flags of the test.
+    CHECK(Folds(Compile(Compare, false)));
+    CHECK(Folds(Compile(Bit, false)));
+    CHECK(Folds(Compile(Carry, false)));
+    CHECK_FALSE(Folds(Compile(Compare, true)));
+    CHECK_FALSE(Folds(Compile(Bit, true)));
+    CHECK_FALSE(Folds(Compile(Carry, true)));
+    CHECK(Folds(Compile(Forward, true)));
+
+    // Only the unit's entry polls: the leaf's ret has popped its return address when it jumps back to the call's site.
+    const auto Inlined = Compile(Call, true);
+    CHECK(ContainsMnemonic(Inlined, "cbz x20, #-"));
+    CHECK(std::ranges::count_if(Inlined, [](const auto& Line) { return Line.starts_with("str xzr, [x28"); }) == 1);
   }
 }

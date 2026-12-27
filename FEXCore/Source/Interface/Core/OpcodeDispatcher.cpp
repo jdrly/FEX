@@ -545,7 +545,17 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
           Safe = false;
           break;
         }
-        if (Fn == &OpDispatchBuilder::NOPOp || Fn == &OpDispatchBuilder::CondJUMPOp) {
+        if (Fn == &OpDispatchBuilder::NOPOp) {
+          continue;
+        }
+        if (Fn == &OpDispatchBuilder::CondJUMPOp) {
+          // Since Mach9 0.9.0 a backward conditional branch polls inside the callee too.
+          const uint64_t Target = Inst.PC + Inst.InstSize + Inst.Src[0].Literal();
+          if (!CTX->IsSuspendWithoutPollActive() &&
+              !(Relocated ? CalleeOrderLess(Block.Entry, Target) : BlockOrderLess(Block.Entry, Target))) {
+            Safe = false;
+            break;
+          }
           continue;
         }
         if (Fn == &OpDispatchBuilder::JUMPOp) {
@@ -707,6 +717,7 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     const uint64_t Site = Sites->second[0];
     Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
     auto CondJump_ = CondJump(Diff, CondClass::NEQ);
+    CondJump_.first->InlinedRet = true;
     auto Miss = CreateNewCodeBlockAtEnd();
     SetTrueJumpTarget(CondJump_, Miss);
     SetFalseJumpTarget(CondJump_, GetNewJumpBlock(Site));
@@ -725,6 +736,7 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     First = false;
     Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
     auto CondJump_ = CondJump(Diff, CondClass::EQ);
+    CondJump_.first->InlinedRet = true;
     SetTrueJumpTarget(CondJump_, GetNewJumpBlock(Site));
     auto Next = CreateNewCodeBlockAfter(GetCurrentBlock());
     SetFalseJumpTarget(CondJump_, Next);

@@ -372,7 +372,8 @@
         "HasSideEffects": true,
         "RAOverride": "0"
       },
-      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}": {
+      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}, i1:$InlinedRet{false}": {
+        "Desc": ["InlinedRet: the jump of an inlined callee's ret to its return site, which polls no suspend doorbell where it goes back in the code: the ret has popped its return address, so it can't run again"],
         "Inline": ["", "AddSub"],
         "HasSideEffects": true,
         "RAOverride": "2"

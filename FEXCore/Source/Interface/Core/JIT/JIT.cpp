@@ -1032,11 +1032,7 @@ void Arm64JITCore::EmitSuspendInterruptCheck(bool PollDoorbell) {
 }
 
 bool Arm64JITCore::HasSuspendInterruptCheck() const {
-#ifdef _WIN32
-  return !CTX->IsSuspendWithoutPollActive() || CTX->Config.NeedsPendingInterruptFaultCheck;
-#else
-  return CTX->Config.NeedsPendingInterruptFaultCheck;
-#endif
+  return CTX->HasSuspendInterruptCheck();
 }
 
 void Arm64JITCore::EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target) {

@@ -302,6 +302,15 @@ public:
   bool IsSuspendWithoutPollActive() const override {
     return SuspendWithoutPollActive;
   }
+  // Whether the JIT's suspend checks emit any code: the doorbell poll, or gdbserver's fault check.
+  bool HasSuspendInterruptCheck() const {
+#ifdef _WIN32
+    if (!SuspendWithoutPollActive) {
+      return true;
+    }
+#endif
+    return Config.NeedsPendingInterruptFaultCheck;
+  }
   void SetCodeBufferRangeCallback(void (*OnAlloc)(uint64_t Begin, uint64_t End), void (*OnFree)(uint64_t Begin, uint64_t End)) override;
   bool LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, SuspendBlockInfo& Out) override;
 
