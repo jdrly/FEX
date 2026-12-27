@@ -44,7 +44,9 @@ whitelist of `OpDispatchBuilder` handlers with:
 - no calls,
 - no writes to memory,
 - no writes to `rsp`,
-- no backward unconditional `jmp`.
+- no backward unconditional `jmp`,
+- no backward `Jcc` while threads poll: since Mach9 v0.9.0 it polls the doorbell too (`b36115475`).
+  With `FEX_SUSPENDWITHOUTPOLL` active it may have one.
 
 Read-only memory operands such as `mov reg, [mem]`, `cmp [mem], imm`, `test [mem], imm`,
 `bt [mem], reg` (`BTNone` only), SSE/FP loads, `div`/`idiv`, and cold `int3`/`int 0x29` traps are

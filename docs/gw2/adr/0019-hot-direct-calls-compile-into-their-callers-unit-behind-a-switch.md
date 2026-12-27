@@ -205,6 +205,13 @@ checks there needed a local build I didn't commit:
   the samples in such callees and in units whose span passes 1 MB. Cycles a frame don't depend on
   it.
 
+## Since Mach9 v0.9.0
+
+Mach9 v0.9.0's FEX (`b36115475`) polls the suspend doorbell on a conditional branch back in the code,
+which an inlined `ret` is when its call site comes before the callee. It would poll after `rsp` has
+moved, and the resumed `ret` would pop again. So that branch carries `InlinedRet` and doesn't poll.
+The header of a loop that holds an inlined call still does.
+
 ## Alternatives I rejected
 
 - **A poll at each inlined call.** Two instructions a call, which is most of what inlining saves on

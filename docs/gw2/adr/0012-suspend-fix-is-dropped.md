@@ -52,6 +52,11 @@ What stays: the include of `Interface/Core/JIT/DebugData.h` that `591aa244b` add
   gets a line `<sha> suspend-fix`. The build refuses without it. With it, the topic's series commit
   keeps only the include.
 
+## Since Mach9 v0.9.0
+
+Upstream polls on taken conditional back-edges itself (`b36115475`), without a switch, so the hang is
+fixed there and in my FEX. `FEX_SUSPENDWITHOUTPOLL` takes the poll away and suspends without it.
+
 ## Alternatives I rejected
 
 - **Keeping it, off.** It costs nothing in play, but every move replays it and every base change near

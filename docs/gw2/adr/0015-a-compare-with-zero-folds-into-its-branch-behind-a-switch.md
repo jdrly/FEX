@@ -67,6 +67,12 @@ is for play to say (jdrly/gw2-on-mac #395).
   FEX's assembly tests with it.
 - Dev builds turn it on for `Gw2-64.exe` once the app has its row (`dev-switches.conf`).
 
+## Since Mach9 v0.9.0
+
+Mach9 v0.9.0's FEX (`b36115475`) polls the suspend doorbell on a conditional branch back in the code,
+and the thread resumes at the `Jcc`, which reads the flags again. So a `Jcc` with a target that is
+already emitted keeps its compare, unless `FEX_SUSPENDWITHOUTPOLL` is active and nothing polls.
+
 ## Alternatives I rejected
 
 - **aurora's whole patch.** The `tbz` folds add most of the lines for 0.04% of the sample, and
