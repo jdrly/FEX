@@ -1224,6 +1224,7 @@ static void InitThreadLocked() {
   Threads.insert_or_assign(ThreadTID, Thread);
   if (StatAllocHandler) {
     Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
+    Thread->CurrentFrame->ThreadStats = Thread->ThreadStats;
   }
 }
 
@@ -1353,6 +1354,9 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
     Threads.erase(it);
     if (StatAllocHandler) {
       StatAllocHandler->DeallocateSlot(ThreadState->ThreadStats);
+      // The slot can go to a new thread from here on
+      ThreadState->ThreadStats = nullptr;
+      ThreadState->CurrentFrame->ThreadStats = nullptr;
     }
 
     // The readers of the slot take a null one for a thread without FEX state, see BTCpuResetToConsistentStateImpl
