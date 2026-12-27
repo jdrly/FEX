@@ -15,6 +15,7 @@
 #endif
 #ifdef __APPLE__
 #include <mach/kern_return.h>
+#include <sys/sysctl.h>
 #endif
 #include <unistd.h>
 
@@ -530,6 +531,27 @@ static NTSTATUS FEXUnixLib_RegisterSuspendThreadHandler(void*) {
 }
 #endif
 
+static NTSTATUS FEXUnixLib_CheckAPFLGHostHandler(void* _Args) {
+  auto* Args = reinterpret_cast<FEXUnixLib_CheckAPFLGHostArgs*>(_Args);
+  if (!Args) {
+    return STATUS_INTERNAL_ERROR;
+  }
+  Args->InVM = 0;
+  Args->AllowInVM = 0;
+#ifdef __APPLE__
+  int VMM = 0;
+  size_t Size = sizeof(VMM);
+  if (sysctlbyname("kern.hv_vmm_present", &VMM, &Size, nullptr, 0) != 0 || Size != sizeof(VMM) || VMM != 0) {
+    Args->InVM = 1;
+    const char* Override = getenv("FEX_GW2_TEST_APFLG_IN_VM");
+    if (Override && !strcmp(Override, "1")) {
+      Args->AllowInVM = 1;
+    }
+  }
+#endif
+  return STATUS_SUCCESS;
+}
+
 extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_SetHardwareTSOControlHandler,
   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
@@ -545,6 +567,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_ProbeHardwareTSOHandler,
   FEXUnixLib_InstallSuspendHandler,
   FEXUnixLib_RegisterSuspendThreadHandler,
+  FEXUnixLib_CheckAPFLGHostHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));

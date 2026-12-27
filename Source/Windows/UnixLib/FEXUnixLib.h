@@ -18,6 +18,7 @@ enum class FEXUnixLibFunctions : uint32_t {
   ProbeHardwareTSO,
   InstallSuspendHandler,
   RegisterSuspendThread,
+  CheckAPFLGHost,
   MAX,
 };
 
@@ -155,3 +156,13 @@ struct FEXUnixLib_RegisterSuspendThreadArgs {
   uint32_t IsSelf;
 };
 static_assert(sizeof(FEXUnixLib_RegisterSuspendThreadArgs) == 24);
+
+// Apple hardware APFLG (jdrly/gw2-on-mac#397): macOS Virtualization.framework does not preserve
+// NZCV[27:26] across vCPU preemptions, while bare-metal Apple Silicon preserves them cleanly.
+struct FEXUnixLib_CheckAPFLGHostArgs {
+  // Out: non-zero when running inside a hypervisor VM (or if the sysctl probe failed).
+  uint32_t InVM;
+  // Out: non-zero when test-only env hook FEX_GW2_TEST_APFLG_IN_VM=1 overrides VM refusal.
+  uint32_t AllowInVM;
+};
+static_assert(sizeof(FEXUnixLib_CheckAPFLGHostArgs) == 8);

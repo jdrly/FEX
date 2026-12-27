@@ -53,6 +53,10 @@ void EnsureOn(FEXCore::Core::CpuStateFrame* Frame);
 
 // Switches the calling thread off if it is on. Called before native code handles a guest syscall or unix call.
 void EnsureOff(FEXCore::Core::CpuStateFrame* Frame);
+
+// Runs Fn on the calling thread with hardware TSO temporarily enabled, then restores it off.
+// Only valid when PerThread() is true (macOS). Returns false if switching on fails or Fn returns false.
+bool RunWhileEnabled(bool (*Fn)(void*), void* UserData);
 } // namespace FEX::Windows::HardwareTSO
 
 extern "C" {
