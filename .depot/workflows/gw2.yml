@@ -1,0 +1,1104 @@
+# gw2 (jdrly/gw2-on-mac#109): my FEX for Mach9 $MACH9_VERSION's engine, built on Depot's runner the
+# way Mach9's CI built the engine's, and checked against the engine's files. It runs on Depot CI,
+# which costs money, so only a dispatch starts it (docs/gw2/adr/0028, jdrly/gw2-on-mac#690):
+#   depot ci dispatch --repo jdrly/FEX --workflow gw2.yml --ref <branch> [--input <name>=<value>]...
+#     mode=build     (the default) scope, build, core and lint
+#     publish=true   with mode=build on gw2-on-mac: then also publish the archive on arm64-builds
+#     mode=stress    the jobs budget and stress and nothing else, with fex=<commit> and rounds=<n>
+# .github/workflows/gw2.yml is the same workflow for GitHub's runners. .github/gw2/workflows.py says
+# where the two may differ, and .github/workflows/lint.yml, which is free, checks that on every pull
+# request and push.
+name: GW2
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "build: scope, build, core and lint. stress: crashes and hangs at process start"
+        type: choice
+        options: [build, stress]
+        default: build
+      publish:
+        description: "build on gw2-on-mac: publish fex-arm64-<commit>.tar.xz on arm64-builds when all is green"
+        type: boolean
+        default: false
+      fex:
+        description: "stress: the commit whose build of my FEX to test (a sha or a branch). Empty: the commit this runs on"
+        required: false
+        default: ""
+      rounds:
+        description: "stress: runs of each program, FEX and FEX_DYNAMICL1CACHE. The time limits follow"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+env:
+  COMMIT: ${{ github.sha }}
+  # The build's scripts, in a checkout of their own: the source tree moves between commits
+  GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
+  # athei/FEX's commit Mach9 v0.8.1 was built from (the tag engine-0.8.1), where gw2-on-mac starts,
+  # and what git describe says there with athei's tags
+  BASE_COMMIT: a51beb137fe357bd724a40a4fb5077601fed89fa
+  BASE_VERSION: FEX-2610-397-ga51beb1
+  # The runner and Xcode my build uses, the build job's runs-on through the anchor. With the
+  # engine's two below, the .so files get the strict gate; with any other, the structural one.
+  RUNNER: &runner depot-macos-27
+  XCODE_VERSION: "27.2"
+  # What Mach9's run that compiled the engine's FEX used (athei/mach9 run 43865773931; v0.4.0's
+  # release run 44031759609 took that FEX from its cache): Xcode 26.6
+  # (SDK 26.5, clang-2100.1.1.101) on the macos-26 image (macos-26-arm64 20261102.0473.1), and its
+  # pins/redist.env
+  ENGINE_RUNNER: macos-26
+  ENGINE_XCODE_VERSION: "26.6"
+  LLVM_MINGW_VERSION: "20261117"
+  LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+  MACH9_VERSION: v0.8.1
+  MACH9_SHA256: 8919bf14223fe977c82be975122d651f3c5d4e9508d28d2f9ad1a7598b933a25
+  # athei/mach9's v0.8.1, and its smoke/fex.c there, for the test stage
+  MACH9_COMMIT: 59ead2ede92fcf92b343f36fb065128b18b4fccd
+  FEX_SMOKE_SHA256: 1a2f3d6fbf372bfe710a06ed865ec989bbb0dac0cbcae7824d3ed600c3645b1a
+  # jdrly/wine's ntdll.so with WINE_HEAT_APFLG=1 (jdrly/gw2-on-mac#463), for positive APFLG activation tests (#397)
+  WINE_APFLG_COMMIT: 6535dac62a54db5c95a349952a44ba37a8a4316c
+  WINE_APFLG_SHA256: ff7baa6abee3618abdd2e8403163ce5949d21cd786cf250cc42b29ade461801b
+  CORE_RUNNER: &core_runner depot-ubuntu-24.04-arm-4
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What this run owes (docs/gw2/adr/0027). .github/gw2/scope.py decides: everything on gw2-on-mac,
+  # and on a work branch what GitHub's compare of gw2-on-mac with it calls for. An answer it can't
+  # read whole owes everything. Nothing runs after a scope job that failed.
+  scope:
+    name: Scope
+    if: inputs.mode == 'build'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs: ${{ steps.owed.outputs.docs }}
+      tests: ${{ steps.owed.outputs.tests }}
+      switches: ${{ steps.owed.outputs.switches }}
+      baseline: ${{ steps.owed.outputs.baseline }}
+      passes: ${{ steps.owed.outputs.passes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            .github/gw2/scope.py
+            tests/gw2/cases.zsh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Which tests this run owes
+        id: owed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [[ $GITHUB_REF == refs/heads/gw2-on-mac ]]; then
+            args=(gw2-on-mac)
+          elif [[ $PUBLISH == true ]]; then
+            # before any macOS minute is spent
+            echo "::error::only a run on gw2-on-mac publishes, and this one is on $GITHUB_REF"
+            exit 1
+          else
+            gh api "repos/$GH_REPO/compare/gw2-on-mac...$COMMIT" >"$RUNNER_TEMP/compare.json" ||
+              echo "::warning::no list of the files this branch changes"
+            args=(branch "$RUNNER_TEMP/compare.json" tests/gw2/cases.zsh)
+          fi
+          python3 -I .github/gw2/scope.py "${args[@]}" >"$RUNNER_TEMP/owed" 2>"$RUNNER_TEMP/why"
+          cat "$RUNNER_TEMP/owed" >>"$GITHUB_OUTPUT"
+          {
+            echo "### What this run owes"
+            echo
+            cat "$RUNNER_TEMP/why"
+            echo '```'
+            cat "$RUNNER_TEMP/owed"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build my FEX for the arm64 engine
+    needs: scope
+    if: needs.scope.outputs.docs != '1'
+    runs-on: *runner
+    timeout-minutes: 45
+    env:
+      # full or fast; the FEX_* names a fast stage adds; cache or fresh (the scope job)
+      TESTS: ${{ needs.scope.outputs.tests }}
+      SWITCHES: ${{ needs.scope.outputs.switches }}
+      BASELINE: ${{ needs.scope.outputs.baseline }}
+      # the build of the engine's commit, saved or this run's: files/ (fex.zsh build),
+      # record/record.json (compare.py record) and baseline.md. IDENTITY is what it was built from and with.
+      BASE: ${{ github.workspace }}/cache/base
+      IDENTITY: ${{ github.workspace }}/identity.txt
+      SRC: /Users/runner/work/mach9/mach9/src-fex
+      BUILD: /Users/runner/work/mach9/mach9/build/fex
+      MINGW_DIR: /Users/runner/llvm-mingw
+      CCACHE_DIR: /Users/runner/fex-arm64-ccache
+      CCACHE_MAXSIZE: 3G
+      ENGINE: ${{ github.workspace }}/toolchains/engine/lib/wine
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      # first, so a missing Xcode stops the job within a minute
+      - name: Select Xcode
+        run: |
+          # GitHub's images name themselves in these two, Depot's don't
+          image="${ImageOS:-macOS} ${ImageVersion:-$(sw_vers -productVersion)-$(sw_vers -buildVersion)}"
+          echo "IMAGE=$image" >>"$GITHUB_ENV"
+          {
+            echo "### Runner"
+            echo '```'
+            echo "image $image, macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n hw.ncpu) CPUs"
+            ls -d /Applications/Xcode_*.app
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          app=/Applications/Xcode_$XCODE_VERSION.app
+          if [[ ! -d $app ]]; then
+            echo "::error::Xcode $XCODE_VERSION isn't on this runner's image ($image). Pick one it has in XCODE_VERSION, or the engine's $ENGINE_XCODE_VERSION on $ENGINE_RUNNER."
+            exit 1
+          fi
+          sudo xcode-select -s "$app"
+          # the gate for the .so files: strict only with the engine's runner and Xcode
+          gate=structural
+          [[ $RUNNER == "$ENGINE_RUNNER" && $XCODE_VERSION == "$ENGINE_XCODE_VERSION" ]] && gate=strict
+          echo "SO_GATE=$gate" >>"$GITHUB_ENV"
+          echo "runner $RUNNER, Xcode $XCODE_VERSION (the engine's: $ENGINE_RUNNER, Xcode $ENGINE_XCODE_VERSION): the .so files get the $gate gate" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: gw2-ci
+          sparse-checkout: |
+            .depot
+            .github
+          persist-credentials: false
+      - name: The scripts are this workflow's
+        run: |
+          [[ $(git -C gw2-ci rev-parse HEAD) == "$GITHUB_SHA" && -f $GW2/fex.zsh && -f $GW2/compare.py && -f $GW2/cache.py ]] ||
+            { echo "::error::the scripts of $GITHUB_SHA, the commit this workflow file is from, aren't there"; exit 1; }
+          zsh -n "$GW2/fex.zsh"
+          echo "scripts from $GITHUB_SHA, source from $COMMIT"
+      # The source, with the whole history and the fork's tags (athei's, and my lightweight
+      # engine-*, which git describe ignores), without the file contents until a checkout needs
+      # them. fex.zsh checks the submodules out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          path: src
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: The source in the engine's path
+        run: |
+          mkdir -p "${SRC%/*}"
+          mv src "$SRC"
+      - name: Restore Mach9
+        id: mach9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mach9-tarball-${{ env.MACH9_VERSION }}
+          path: toolchains/mach9.tar.xz
+      - name: Download Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p toolchains
+          curl -fsSL --retry 3 -o toolchains/mach9.tar.xz \
+            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz"
+          echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | shasum -a 256 -c
+      - name: Save Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mach9-tarball-${{ env.MACH9_VERSION }}
+          path: toolchains/mach9.tar.xz
+      - name: Unpack the engine's FEX
+        run: |
+          echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | shasum -a 256 -c
+          mkdir -p toolchains/engine
+          # Mach9 v0.8.0+ moved the installed Wine tree inside wine.app/Contents/SharedSupport/wine
+          # and replaced top-level bin, lib and share with relative symlinks into it, so selective
+          # extraction names the paths inside wine.app directly.
+          tar -xf toolchains/mach9.tar.xz -C toolchains/engine --strip-components 5 \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/libarm64ecfex.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/xtajit64.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/libwow64fex.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/xtajit.dll \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-unix/libarm64ecfex.so \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-unix/libwow64fex.so
+          find "$ENGINE" -type f -exec shasum -a 256 {} +
+      # the gates against the engine's files changed by hand, and the object compare on made-up records
+      - name: The compare's self-test
+        run: python3 -I "$GW2/compare.py" selftest "$ENGINE"
+
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: ${{ env.MINGW_DIR }}
+      - name: Download llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: |
+          f="llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$f"
+          echo "$LLVM_MINGW_SHA256  $RUNNER_TEMP/$f" | shasum -a 256 -c
+          mkdir -p "$MINGW_DIR"
+          tar -xf "$RUNNER_TEMP/$f" -C "$MINGW_DIR" --strip-components 1
+      - name: Save llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: ${{ env.MINGW_DIR }}
+
+      # Mach9's pins/brew-formulae, as far as build-fex.sh uses them
+      - name: Install Homebrew's cmake, ninja and ccache
+        run: |
+          brew install cmake ninja ccache
+          {
+            echo "### Toolchain"
+            echo '```'
+            xcodebuild -version | sed -n 1p
+            echo "macOS SDK $(xcrun -sdk macosx --show-sdk-version)"
+            /usr/bin/clang --version | sed -n 1p
+            echo "llvm-mingw $LLVM_MINGW_VERSION: $("$MINGW_DIR/bin/clang" --version | sed -n 1p)"
+            cmake --version | sed -n 1p
+            echo "ninja $(ninja --version)"
+            ccache --version | sed -n 1p
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-arm64-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fex-arm64-ccache-
+          path: ${{ env.CCACHE_DIR }}
+
+      # The build of the engine's commit is the same in every run with this toolchain, so a work
+      # branch may take the one a run on gw2-on-mac saved (docs/gw2/adr/0027). A run on gw2-on-mac
+      # restores none, and neither does a branch that changes the workflow, its scripts or tests/gw2
+      # (BASELINE=fresh).
+      - name: What a build of the engine's commit is named by
+        id: identity
+        run: |
+          id=$(python3 -I "$GW2/cache.py" identity "$IDENTITY" \
+            "runner=$RUNNER" "image=$IMAGE" \
+            "macOS=$(sw_vers -productVersion) $(sw_vers -buildVersion)" \
+            "Xcode=$(xcodebuild -version | paste -sd ' ' -)" \
+            "macOS SDK=$(xcrun -sdk macosx --show-sdk-version) $(xcrun -sdk macosx --show-sdk-build-version)" \
+            "clang=$(/usr/bin/clang --version | sed -n 1p)" \
+            "llvm-mingw=$LLVM_MINGW_VERSION $LLVM_MINGW_SHA256" \
+            "llvm-mingw clang=$("$MINGW_DIR/bin/clang" --version | sed -n 1p)" \
+            "cmake=$(cmake --version | sed -n 1p)" "ninja=$(ninja --version)" "ccache=$(ccache --version | sed -n 1p)" \
+            "commit=$BASE_COMMIT $BASE_VERSION" "engine=$MACH9_VERSION $MACH9_SHA256" "gate=$SO_GATE" \
+            -- "$GW2/fex.zsh" "$GW2/compare.py" "$GW2/cache.py" "$GW2/scope.py" "$GW2/../../.depot/workflows/gw2.yml")
+          cat "$IDENTITY"
+          echo "id=$id" | tee -a "$GITHUB_OUTPUT"
+      # The run's number at the end makes each save an entry of its own, and the key without it
+      # finds the newest
+      - name: Restore a saved build of the engine's commit
+        id: saved
+        if: env.BASELINE == 'cache'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-base-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fex-base-${{ steps.identity.outputs.id }}-
+          path: ${{ env.BASE }}
+      # Its identity and manifest, and then the whole baseline compare against the engine's files
+      # again. Anything wrong is a miss, and the next step builds.
+      - name: Use the saved build of the engine's commit
+        id: cached
+        if: steps.saved.outputs.cache-matched-key != ''
+        env:
+          KEY: ${{ steps.saved.outputs.cache-matched-key }}
+        run: |
+          if "$GW2/fex.zsh" saved "$BASE" "$IDENTITY" "$ENGINE" "$SO_GATE" "$RUNNER_TEMP/baseline.md"; then
+            { cat "$RUNNER_TEMP/baseline.md"; echo; echo "the engine's commit: a saved build, $KEY"; } | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "hit=1" >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::the saved build of the engine's commit ($KEY) can't be used, so I build it" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build the engine's commit
+        id: base
+        if: steps.cached.outputs.hit != '1'
+        run: |
+          rm -rf "$BASE" "$RUNNER_TEMP/baseline.md"
+          mkdir -p "$BASE/record"
+          ccache --zero-stats
+          "$GW2/fex.zsh" checkout "$BASE_COMMIT"
+          "$GW2/fex.zsh" build "$BASE/files" "$BASE_VERSION"
+          "$GW2/fex.zsh" record "$RUNNER_TEMP/base-record"
+          python3 -I "$GW2/compare.py" record "$RUNNER_TEMP/base-record" "$SRC" "$BUILD"
+          # all that compare.py patched reads: it has each object's sha256
+          cp "$RUNNER_TEMP/base-record/record.json" "$BASE/record/"
+          ccache --show-stats
+      - name: Baseline compare
+        id: baseline
+        if: steps.base.outcome == 'success'
+        run: |
+          status=0
+          python3 -I "$GW2/compare.py" baseline "$BASE/files" "$ENGINE" "$SO_GATE" >"$BASE/baseline.md" || status=1
+          cp "$BASE/baseline.md" "$RUNNER_TEMP/baseline.md"
+          tee -a "$GITHUB_STEP_SUMMARY" <"$BASE/baseline.md"
+          exit "$status"
+      # in every run that built it, so a run that saves nothing shows too that a branch could
+      # use it
+      - name: Seal the build of the engine's commit
+        if: steps.baseline.outcome == 'success'
+        run: |
+          python3 -I "$GW2/cache.py" seal "$BASE" "$IDENTITY"
+          "$GW2/fex.zsh" saved "$BASE" "$IDENTITY" "$ENGINE" "$SO_GATE" "$RUNNER_TEMP/baseline.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.baseline.outcome == 'failure'
+        with:
+          name: baseline-${{ env.COMMIT }}
+          path: ${{ env.BASE }}/files
+          retention-days: 7
+
+      # One line of BTCpu64NotifyMemoryDirty changed (it invalidates with a flag set). Only the
+      # ARM64EC tree compiles Module.cpp, so the compare has to fail on libarm64ecfex.dll alone, and
+      # its listing has to name the function, from my unstripped build's symbols. This and the next
+      # step test the compares, so they run whenever the engine's commit was built here.
+      - name: The baseline compare fails on a broken DLL
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        run: |
+          f=Source/Windows/ARM64EC/Module.cpp
+          sed -i '' '/^void BTCpu64NotifyMemoryDirty(/,/^}/s/, false);$/, true);/' "$SRC/$f"
+          # with "|| exit": macOS's bash 3.2 doesn't stop at a failed [[ ]] under -e
+          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
+          "$GW2/fex.zsh" build "$RUNNER_TEMP/broken-dll"
+          status=0
+          python3 -I "$GW2/compare.py" baseline "$RUNNER_TEMP/broken-dll" "$ENGINE" "$SO_GATE" >"$RUNNER_TEMP/broken-dll.md" || status=$?
+          git -C "$SRC" checkout -- "$f"
+          cat "$RUNNER_TEMP/broken-dll.md"
+          # shellcheck disable=SC2016 # the backticks are the report's
+          [[ $status == 1 && $(tail -n 1 "$RUNNER_TEMP/broken-dll.md") == "failed: libarm64ecfex.dll" ]] &&
+            grep -q '^  - `[^`]*BTCpu64NotifyMemoryDirty' "$RUNNER_TEMP/broken-dll.md"
+      # One line of FEXUnixLib_GetPIDHandler changed (it returns the pid plus one). Both .so files
+      # are built from FEXUnixLib.cpp. The object compare against the base build, told that no input
+      # changed, has to fail on exactly the two FEXUnixLib.cpp objects, whatever the gate. The
+      # strict gate also has to fail on exactly the two .so files; the structural one passes, since
+      # other function bytes are only its report.
+      - name: The compares fail on a broken .so
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        run: |
+          f=Source/Windows/UnixLib/FEXUnixLib.cpp
+          sed -i '' '/^static NTSTATUS FEXUnixLib_GetPIDHandler(/,/^}/s/= ::getpid();$/= ::getpid() + 1;/' "$SRC/$f"
+          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
+          "$GW2/fex.zsh" build "$RUNNER_TEMP/broken-so"
+          "$GW2/fex.zsh" record "$RUNNER_TEMP/broken-so-record"
+          python3 -I "$GW2/compare.py" record "$RUNNER_TEMP/broken-so-record" "$SRC" "$BUILD"
+          status=0 ostatus=0
+          python3 -I "$GW2/compare.py" baseline "$RUNNER_TEMP/broken-so" "$ENGINE" "$SO_GATE" >"$RUNNER_TEMP/broken-so.md" || status=$?
+          python3 -I "$GW2/compare.py" patched "$RUNNER_TEMP/broken-so" "$ENGINE" "$BASE/record" \
+            "$RUNNER_TEMP/broken-so-record" >"$RUNNER_TEMP/broken-so-objects.md" || ostatus=$?
+          git -C "$SRC" checkout -- "$f"
+          cat "$RUNNER_TEMP/broken-so.md" "$RUNNER_TEMP/broken-so-objects.md"
+          fails=$(grep -F -- '- **FAIL**: ' "$RUNNER_TEMP/broken-so-objects.md" || true)
+          [[ $ostatus == 1 && $(printf '%s\n' "$fails" | grep -c .) == 2 ]] &&
+            grep -qF 'unixlib/CMakeFiles/arm64ecfex_unixlib.dir/FEXUnixLib.cpp.o' <<<"$fails" &&
+            grep -qF 'unixlib/CMakeFiles/wow64fex_unixlib.dir/FEXUnixLib.cpp.o' <<<"$fails" || exit 1
+          if [[ $SO_GATE == strict ]]; then
+            [[ $status == 1 && $(tail -n 1 "$RUNNER_TEMP/broken-so.md") == "failed: libarm64ecfex.so libwow64fex.so" ]]
+          else
+            [[ $status == 0 ]]
+          fi
+
+      - name: Build this commit
+        id: head
+        if: ${{ !cancelled() && (steps.base.outcome == 'success' || steps.cached.outputs.hit == '1') }}
+        run: |
+          "$GW2/fex.zsh" checkout "$COMMIT"
+          # every object compiled again, so none compared is one the base build left behind (with a
+          # saved one there is no build tree yet)
+          since=$(date +%s)
+          if [[ -d $BUILD ]]; then
+            find "$BUILD"/{wow64,arm64ec,unixlib} -type f \( -name '*.obj' -o -name '*.o' \) -delete
+          fi
+          "$GW2/fex.zsh" build "$RUNNER_TEMP/head"
+          "$GW2/fex.zsh" record "$RUNNER_TEMP/head-record"
+          python3 -I "$GW2/compare.py" record "$RUNNER_TEMP/head-record" "$SRC" "$BUILD" "$since"
+          ccache --show-stats
+      - name: Compare
+        id: compare
+        if: ${{ !cancelled() && steps.head.outcome == 'success' }}
+        run: |
+          changed=()
+          while IFS= read -r f; do changed+=("$f"); done < <(git -C "$SRC" diff --name-only "$BASE_COMMIT" "$COMMIT")
+          status=0
+          python3 -I "$GW2/compare.py" patched "$RUNNER_TEMP/head" "$ENGINE" "$BASE/record" "$RUNNER_TEMP/head-record" \
+            "${changed[@]}" >"$RUNNER_TEMP/compare.md" || status=1
+          tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/compare.md"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.compare.outcome == 'failure'
+        with:
+          name: compared-${{ env.COMMIT }}
+          path: ${{ runner.temp }}/head
+          retention-days: 7
+
+      # dist/fex: the four files in the engine's layout, VERSION, FEX's licence and the notices of
+      # what they are built from
+      - name: Stage
+        id: stage
+        if: ${{ !cancelled() && steps.compare.outcome == 'success' }}
+        run: |
+          dist=dist/fex
+          mkdir -p "$dist"
+          cp -R "$RUNNER_TEMP/head/aarch64-windows" "$RUNNER_TEMP/head/aarch64-unix" "$dist/"
+          cp "$SRC/LICENSE" "$dist/LICENSE"
+          echo "notices for: $(RECORD=$RUNNER_TEMP/head-record "$GW2/fex.zsh" notices "$dist/NOTICES")"
+          # "switches: …": the FEX_* options this commit's Config.json.in has and the base's hasn't,
+          # then the values of upstream's options that only my fork honours. The engine's FEX turns
+          # AVX back on after FEX_HOSTFEATURES (jdrly/gw2-on-mac#118).
+          switches=$(python3 -I -c '
+          import json, subprocess, sys
+          src, base = sys.argv[1:]
+          path = "FEXCore/Source/Interface/Config/Config.json.in"
+          names = lambda d: {"FEX_" + n.upper() for group in d["Options"].values() for n in group}
+          head = json.load(open(f"{src}/{path}"))
+          old = json.loads(subprocess.run(["git", "-C", src, "show", f"{base}:{path}"], check=True, capture_output=True).stdout)
+          print(" ".join(sorted(names(head) - names(old)) + ["FEX_HOSTFEATURES=disableavx", "FEX_HOSTFEATURES=enableapflg"]))' "$SRC" "$BASE_COMMIT")
+          format=$(sed -n 's/^ *static constexpr uint16_t FormatVersion = \([0-9]*\);$/\1/p' "$SRC/FEXCore/Source/Interface/Core/DiskCache.h")
+          [[ -n $format ]] || { echo "::error::no FormatVersion in DiskCache.h"; exit 1; }
+          {
+            LC_ALL=C grep -aoE 'FEX-[0-9]+(\.[0-9]+)?-[0-9]+-g[0-9a-f]{7,}' "$dist/aarch64-windows/libarm64ecfex.dll" | sort -u
+            echo "commit: $COMMIT"
+            echo "switches:${switches:+ $switches}"
+            # "fixes: …": the fixes of mine the app keys on (ADR 0011). profilestats-slots: with
+            # FEX_PROFILESTATS every thread gets a slot on macOS (jdrly/gw2-on-mac#117, #139); the
+            # engine's FEX faults at the 37th thread there (#344). The test stage's slots.exe case checks it.
+            echo "fixes: profilestats-slots"
+            grep '^baseline: ' "$RUNNER_TEMP/baseline.md"
+            echo "base: $BASE_COMMIT ($BASE_VERSION, athei/FEX, the tag engine-${MACH9_VERSION#v})"
+            echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256)"
+            echo "toolchain: $RUNNER ($IMAGE), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(/usr/bin/clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION ($("$MINGW_DIR/bin/clang" --version | sed -n 1p)), $(cmake --version | sed -n 1p), ninja $(ninja --version), macOS 27.0"
+            for f in aarch64-windows/libarm64ecfex.dll aarch64-windows/libwow64fex.dll aarch64-unix/libarm64ecfex.so aarch64-unix/libwow64fex.so; do
+              echo "$f: sha256 $(shasum -a 256 "$dist/$f" | cut -d' ' -f1)"
+            done
+            echo "libarm64ecfex.dll: $(python3 -I "$GW2/compare.py" info "$dist/aarch64-windows/libarm64ecfex.dll")"
+            echo "disk cache: FormatVersion $format"
+            echo
+            cat "$RUNNER_TEMP/baseline.md"
+            echo
+            cat "$RUNNER_TEMP/compare.md"
+          } >"$dist/VERSION"
+          cat "$dist/VERSION"
+          ls -lR "$dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        with:
+          name: fex-arm64-${{ env.COMMIT }}
+          path: dist/fex
+          retention-days: 7
+          if-no-files-found: error
+
+      # The test stage's programs: Mach9's smoke/fex.c and each tests/gw2/*.c for Win64 x86_64 with
+      # llvm-mingw, each tests/gw2/arm64ec/*.c as an ARM64EC DLL, and fexstats natively against this
+      # commit's FEX headers
+      - name: The test stage's programs
+        id: programs
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        run: |
+          t=$RUNNER_TEMP/tests
+          "$GW2/fex.zsh" programs "$t" "$SRC"/tests/gw2/*.c
+          # native ARM64EC DLLs that a program loads, such as fpcr.dll for fpcr.exe (jdrly/gw2-on-mac#392).
+          for c in "$SRC"/tests/gw2/arm64ec/*.c; do
+            [[ -f $c ]] || continue
+            "$MINGW_DIR/bin/arm64ec-w64-mingw32-clang" -O2 -Wall -Werror -shared -o "$t/$(basename "$c" .c).dll" "$c"
+          done
+          ls -l "$t"
+      # Two copies of the engine: its own, and one with my ARM64EC FEX (the app installs that half
+      # only; the WoW64 half stays the engine's). APFS clones, so the copy is free.
+      - name: The engine, and a copy with my FEX
+        id: engines
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          e=$RUNNER_TEMP/engine-own m=$RUNNER_TEMP/engine-mine
+          "$GW2/fex.zsh" engines toolchains/mach9.tar.xz dist/fex "$e" "$m"
+          for d in "$e" "$m"; do
+            shasum -a 256 "$d"/wine/lib/wine/aarch64-windows/{libarm64ecfex,xtajit64}.dll "$d"/wine/lib/wine/aarch64-unix/libarm64ecfex.so
+          done
+          "$m/wine/bin/wine" --version
+          # a second copy of mine for the long cases' lane: run.zsh tells a run's processes by the
+          # engine they run from, so two lanes need two
+          cp -Rc "$m" "$RUNNER_TEMP/engine-mine-long"
+          # a third copy of mine with jdrly/wine's ntdll.so (WINE_HEAT_APFLG=1, jdrly/gw2-on-mac#463)
+          # so apflg.exe exercises live Apple hardware PF/AF activation, not just software fallback
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wine-ntdll.tar.xz" \
+            "https://github.com/jdrly/wine/releases/download/arm64-builds/ntdll-arm64-$WINE_APFLG_COMMIT.tar.xz"
+          echo "$WINE_APFLG_SHA256  $RUNNER_TEMP/wine-ntdll.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/wine-ntdll"
+          tar -xf "$RUNNER_TEMP/wine-ntdll.tar.xz" -C "$RUNNER_TEMP/wine-ntdll" ntdll.so
+          cp -Rc "$m" "$RUNNER_TEMP/engine-mine-apflg"
+          install -m 755 "$RUNNER_TEMP/wine-ntdll/ntdll.so" "$RUNNER_TEMP/engine-mine-apflg/wine/lib/wine/aarch64-unix/ntdll.so"
+          xattr -drs com.apple.quarantine "$RUNNER_TEMP/engine-mine-apflg"
+          shasum -a 256 "$RUNNER_TEMP/engine-mine-apflg/wine/lib/wine/aarch64-unix/ntdll.so"
+      - name: Tests on the engine
+        id: engine-tests
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        run: |
+          export GW2_SCOPE=$TESTS GW2_SWITCHES=$SWITCHES
+          mine=$(LC_ALL=C grep -aoE 'FEX-[0-9]+(\.[0-9]+)?-[0-9]+-g[0-9a-f]{7,}' dist/fex/aarch64-windows/libarm64ecfex.dll | sort -u)
+          status=0
+          # stage <lane> <copy of my engine>: engine.zsh with that copy, in that lane
+          stage() {
+            GW2_LANE=$1 GW2_APFLG_WINE=$RUNNER_TEMP/engine-mine-apflg/wine \
+              "$SRC/tests/gw2/engine.zsh" "$RUNNER_TEMP/engine-own/wine" "$RUNNER_TEMP/$2/wine" "$RUNNER_TEMP/tests" \
+              "$RUNNER_TEMP/engine-tests" "$BASE_VERSION" "$mine"
+          }
+          # two lanes side by side (jdrly/gw2-on-mac#235): counters.exe and codebuf.exe under
+          # my FEX in one, every other case in the other
+          stage long engine-mine-long >"$RUNNER_TEMP/engine-tests-long.md" &
+          long=$!
+          stage short engine-mine >"$RUNNER_TEMP/engine-tests.md" || status=1
+          wait "$long" || status=1
+          cat "$RUNNER_TEMP/engine-tests-long.md" >>"$RUNNER_TEMP/engine-tests.md"
+          tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/engine-tests.md"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        with:
+          name: engine-tests-${{ env.COMMIT }}
+          # the logs and reads only: a prefix's dosdevices/z: is the whole disk
+          path: |
+            ${{ runner.temp }}/engine-tests/*/*.log
+            ${{ runner.temp }}/engine-tests/*/*.reader.*
+          retention-days: 7
+
+      # callret_sp moved one slot (swapped with CoreFlags, so FEX's own asserts hold): GW2Contract.h has
+      # to stop Module.cpp's compile and name the constant in jdrly/wine that has to follow. Last,
+      # since it leaves CoreState.h newer than every object.
+      - name: The contract fails a moved callret_sp
+        if: ${{ !cancelled() && steps.head.outcome == 'success' }}
+        run: |
+          f=FEXCore/include/FEXCore/Core/CoreState.h
+          perl -0pi -e 's/(  uint64_t callret_sp \{\};\n)(\n  \/\/ [^\n]+\n  CoreFlagsEnum CoreFlags [^\n]+\n)/$2$1/' "$SRC/$f"
+          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::callret_sp and CoreFlags aren't where they were in $f"; exit 1; }
+          status=0
+          ninja -C "$BUILD/arm64ec" Source/Windows/ARM64EC/CMakeFiles/arm64ecfex.dir/Module.cpp.obj >"$RUNNER_TEMP/contract.log" 2>&1 || status=$?
+          git -C "$SRC" checkout -- "$f"
+          grep -E 'error|static assert' "$RUNNER_TEMP/contract.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          [[ $status != 0 ]] && grep -qF 'HEAT_FEX_STATE_CALLRET has to follow' "$RUNNER_TEMP/contract.log"
+
+      - name: Save ccache
+        if: ${{ !cancelled() && (steps.base.outcome != 'skipped' || steps.head.outcome != 'skipped') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-arm64-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CCACHE_DIR }}
+      # Last, so only after every build, compare and test of this job has passed, and only from
+      # gw2-on-mac
+      - name: Save the build of the engine's commit for work branches
+        if: github.ref == 'refs/heads/gw2-on-mac'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-base-${{ steps.identity.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.BASE }}
+
+  core:
+    name: FEX's own tests (arm64 Linux)
+    needs: scope
+    if: needs.scope.outputs.docs != '1'
+    runs-on: *core_runner
+    timeout-minutes: 30
+    env:
+      # the assembly passes besides asm: all, none, or some of l1lookup-off, cuts, inline and lookup-off
+      PASSES: ${{ needs.scope.outputs.passes }}
+      CC: clang
+      CXX: clang++
+      CCACHE_DIR: /home/runner/fex-core-ccache
+      CCACHE_MAXSIZE: 2G
+      FEX_DISABLETELEMETRY: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: Submodules, and the tools
+        run: |
+          git submodule update --init --depth 1
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang ninja-build nasm ccache
+          {
+            echo "### Core tests' toolchain ($CORE_RUNNER)"
+            echo '```'
+            echo "${ImageOS:-$(. /etc/os-release && echo "$PRETTY_NAME")} ${ImageVersion:-$(uname -r)}, $(nproc) CPUs: $(grep -m1 -oE 'Features.*' /proc/cpuinfo)"
+            clang --version | sed -n 1p
+            cmake --version | sed -n 1p
+            echo "ninja $(ninja --version), $(nasm -v)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-core-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fex-core-ccache-
+          path: ${{ env.CCACHE_DIR }}
+      # what FEX's own CI configures for these tests (ccpp.yml, instcountci.yml at the base), without
+      # the thunks, FEXConfig and the Linux tests, which none of them uses
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DENABLE_ASSERTIONS=True \
+            -DENABLE_VIXL_DISASSEMBLER=True -DBUILD_TESTING=True -DBUILD_THUNKS=False -DBUILD_FEXCONFIG=False
+          cmake --build build --target TestHarnessRunner CodeSizeValidation asm_files 32bit_asm_files instcountci_test_files \
+            FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG FEXCore_Tests_FoldCFGDispatch
+          ccache --show-stats
+      - name: Save ccache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-core-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CCACHE_DIR }}
+      # Each suite's failures as "<suite> <test>", from ctest's LastTestsFailed.log. A suite counts
+      # only when ctest ran it to the end: its total line ("… tests passed, F tests failed out of
+      # N") with N above 0, and F the number of tests LastTestsFailed.log lists. The instruction
+      # count tests write each listing's new numbers into the tree (FEX's instcountci_update_tests,
+      # whose own failures are on the list too), and a listing git then sees changed is one this
+      # commit's JIT generates other code for.
+      - name: Run them
+        run: |
+          out=$RUNNER_TEMP/core
+          mkdir -p "$out"
+          : >"$out/totals"
+          status=0
+          # 60 s a test: the slowest takes 10 s. At 302 s, 45 hung tests held run 43452320908 for
+          # an hour (jdrly/gw2-on-mac#233).
+          suite() {
+            local name=$1 regex=$2 rc=0 total failed
+            shift 2
+            rm -f build/Testing/Temporary/LastTestsFailed.log
+            (cd build && env "$@" ctest --no-tests=error --output-on-failure --timeout 60 -j"$(nproc)" -R "$regex" >"$out/$name.log" 2>&1) || rc=$?
+            total=$(grep -oE '[0-9]+ tests? failed out of [0-9]+' "$out/$name.log" | tail -n 1 || true)
+            echo "$name: ctest exit $rc, ${total:-no total}" | tee -a "$out/totals"
+            sed -n 's/^[0-9]*:/'"$name"' /p' build/Testing/Temporary/LastTestsFailed.log 2>/dev/null >"$out/$name.failed" || true
+            failed=$(grep -c . "$out/$name.failed" || true)
+            if [[ -z $total || ${total##* } == 0 || ${total%% *} != "$failed" ]]; then
+              echo "::error::the $name tests didn't run to the end (ctest exit $rc, ${total:-no total}, $failed in LastTestsFailed.log)"
+              tail -n 30 "$out/$name.log"
+              status=1
+            fi
+          }
+          # my two lookups are on by default (jdrly/gw2-on-mac#266), so this pass runs with both
+          suite asm '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp
+          # The other assembly passes only as the scope job says: all of them on gw2-on-mac and on a
+          # branch that changes the workflow or its scripts (jdrly/gw2-on-mac#326, #572).
+          runs() { [[ $PASSES == all || " $PASSES " == *" $1 "* ]]; }
+          skipped=""
+          for pass in l1lookup-off cuts inline lookup-off; do
+            runs "$pass" || skipped+=" asm-$pass"
+          done
+          if [[ -n $skipped ]]; then echo "not run for what this branch changes:$skipped" | tee -a "$out/totals"; fi
+          if runs l1lookup-off; then
+            # the same with the dispatcher's L1 lookup off (jdrly/gw2-on-mac#161): every entry of
+            # the harness goes through the dispatcher, and the switch may change no test's result,
+            # so its failures have to be the ones above. Kept out of the reference comparison as a
+            # .list.
+            suite asm-l1lookup-off '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_DISPATCHERL1LOOKUP=0
+            mv "$out/asm-l1lookup-off.failed" "$out/asm-l1lookup-off.list"
+            if ! diff <(sed 's/^asm-l1lookup-off /asm /' "$out/asm-l1lookup-off.list" | LC_ALL=C sort) <(LC_ALL=C sort "$out/asm.failed") >"$out/asm-l1lookup-off.diff"; then
+              echo "::error::the asm tests fail differently with FEX_DISPATCHERL1LOOKUP=0 (< with it, > the default)"
+              cat "$out/asm-l1lookup-off.diff"
+              status=1
+            fi
+          fi
+          if runs cuts; then
+            # #343's, #391's, #395's, #390's, #393's, #454's, #455's and #394's switches with the lookups,
+            # as a dev build of my app runs them. The name is from #164's two switches, dropped on
+            # 2026-11-27 (docs/gw2/adr/0013).
+            suite asm-cuts '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1
+          fi
+          if runs inline; then
+            # the same with #408's FEX_INLINECALLS at 64 and no list: every direct call to a callee that
+            # qualifies compiles into its caller's unit. Its failures have to be asm-cuts', so it is kept
+            # out of the reference comparison as a .list too.
+            suite asm-inline '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1 FEX_INLINECALLS=64
+            mv "$out/asm-inline.failed" "$out/asm-inline.list"
+            if ! diff <(sed 's/^asm-inline /asm-cuts /' "$out/asm-inline.list" | LC_ALL=C sort) <(LC_ALL=C sort "$out/asm-cuts.failed") >"$out/asm-inline.diff"; then
+              echo "::error::the asm tests fail differently with FEX_INLINECALLS=64 (< with it, > asm-cuts)"
+              cat "$out/asm-inline.diff"
+              status=1
+            fi
+          fi
+          if runs lookup-off; then
+            suite asm-lookup-off '\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_ENTRYHEADERLOOKUP=0
+          fi
+          suite instcountci 'InstCountCI/.*\.instcountci$'
+          suite instcountci-update 'InstCountCI/.*new_numbers$'
+          git diff --name-only -- unittests/InstructionCountCI | sed 's/^/instcountci-numbers /' >"$out/instcountci-numbers.failed"
+          # after the diff: this run writes the new numbers files too
+          suite instcountci-lookup-off 'InstCountCI/.*\.instcountci$' FEX_ENTRYHEADERLOOKUP=0
+          # FEXCore API tests: lookup cache unmark-before-free (jdrly/gw2-on-mac#406),
+          # FEX_SUSPENDWITHOUTPOLL relocator + safe-point metadata (jdrly/gw2-on-mac#410), and
+          # Apple APFLG flag state + codegen (jdrly/gw2-on-mac#397)
+          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch)\.FEXCore_Tests$'
+          # Verify FEX_HOSTFEATURES=enableapflg gracefully falls back on non-Apple Linux arm64
+          suite asm-apflg-fallback 'Flags/(AF_negative_imm|APFLG_loop_passthrough|APFLG_repe_cmps)\.asm$' FEX_HOSTFEATURES=disablesve,disableafp,enableapflg
+          LC_ALL=C sort "$out"/*.failed >"$out/failures"
+          # probe <name> <lines> <listing> <switch> <values> [<VAR=value>...]: CodeSizeValidation's lines that
+          # match <lines>, with <switch> at each of <values> and unset, into $out/<name>-<value>. A listing
+          # that counts other numbers with the switch on exits 1; a signal (128 and up) fails the check.
+          probe() {
+            local name=$1 lines=$2 listing=$3 switch=$4 values=$5 v rc vars
+            shift 5
+            for v in $values unset; do
+              if [[ $v == unset ]]; then vars=(-u "$switch" "$@"); else vars=("$@" "$switch=$v"); fi
+              rc=0
+              env "${vars[@]}" build/Bin/CodeSizeValidation "build/unittests/InstructionCountCI/$listing.json.instcountci" \
+                >"$out/$name-all-$v" 2>&1 || rc=$?
+              grep -E "$lines" "$out/$name-all-$v" >"$out/$name-$v" || true
+              sed "s/^/$switch=$v: /" "$out/$name-$v" | tee -a "$out/totals"
+              if (( rc >= 128 )); then
+                echo "::error::CodeSizeValidation ended with $rc with $switch=$v"
+                tail -n 20 "$out/$name-all-$v"
+                status=1
+              fi
+            done
+          }
+          # count <name>-<value> <label>: the instructions that probe line counts
+          count() { sed -n "s/^$2: \([0-9]*\) .*/\1/p" "$out/$1"; }
+          # shorter <name> <switch> <label> <n> [<least>]: <label> has to be <n> instructions shorter at 1
+          # than at 0, and at least <least> long there (1)
+          shorter() {
+            local off on
+            off=$(count "$1-0" "$3") on=$(count "$1-1" "$3")
+            if [[ -z $off || -z $on ]] || (( on < ${5:-1} || on != off - $4 )); then
+              echo "::error::${3,} has to be $4 instructions shorter with $2=1: ${off:-none} off, ${on:-none} on"
+              status=1
+            fi
+          }
+          # unset_is <name> <switch> <value>: unset has to emit the same code as at <value>
+          unset_is() {
+            if [[ ! -s $out/$1-$3 ]] || ! cmp -s "$out/$1-$3" "$out/$1-unset"; then
+              echo "::error::$2 unset has to emit the $1 probes as at $3"
+              status=1
+            fi
+          }
+          # a block's entry, from CodeSizeValidation's NOP block, which may be empty with the switch on. Unset has to be on.
+          probe entry '^Block entry: ' Primary FEX_ENTRYHEADERLOOKUP "0 1"
+          shorter entry FEX_ENTRYHEADERLOOKUP "Block entry" 2 0
+          unset_is entry FEX_ENTRYHEADERLOOKUP 1
+          # a return's exit, from its ret block (jdrly/gw2-on-mac#343). On, the eight instructions of the L1
+          # lookup leave the return site for the end of the unit. Unset is compared at the site only: the
+          # rest ends in the exit linker's address, which changes from run to run.
+          probe return '^Return (site|rest): ' Primary FEX_RETURNLOOKUPOUTOFLINE "0 1"
+          shorter return FEX_RETURNLOOKUPOUTOFLINE "Return site" 8
+          for v in 0 unset; do grep '^Return site: ' "$out/return-$v" >"$out/return-site-$v" || true; done
+          unset_is return-site FEX_RETURNLOOKUPOUTOFLINE 0
+          # three instructions above 4 GB (jdrly/gw2-on-mac#391). On, the address is one ldr of a literal in
+          # place of three moves, and add [rip + …], rax builds it once in place of twice.
+          probe address '^Guest address (load|call|rmw): ' Primary FEX_GUESTADDRESSLITERALS "0 1"
+          shorter address FEX_GUESTADDRESSLITERALS "Guest address load" 2
+          shorter address FEX_GUESTADDRESSLITERALS "Guest address call" 2
+          shorter address FEX_GUESTADDRESSLITERALS "Guest address rmw" 5
+          unset_is address FEX_GUESTADDRESSLITERALS 0
+          # two inlined single-site leaves under ARM64EC, with FEX_INLINECALLS=16 (jdrly/gw2-on-mac#456). On,
+          # the read-only leaf drops its return check and miss exit while keeping the call-site push, and the
+          # pointer-writing callee stays unchanged.
+          probe inline-ret '^Inline ret (safe|write): ' Primary FEX_INLINERETELIDE "0 1" FEX_INLINECALLS=16
+          unset_is inline-ret FEX_INLINERETELIDE 0
+          safe_off=$(count inline-ret-0 "Inline ret safe") safe_on=$(count inline-ret-1 "Inline ret safe")
+          safe_line=$(grep '^Inline ret safe: ' "$out/inline-ret-1" || true)
+          safe_tail=${safe_line#*\[ret x1\]}
+          udf_off=$(grep '^Inline ret safe: ' "$out/inline-ret-0" | grep -o '\[udf #0x420f\]' | wc -l | tr -d ' ')
+          udf_on=$(grep '^Inline ret safe: ' "$out/inline-ret-1" | grep -o '\[udf #0x420f\]' | wc -l | tr -d ' ')
+          push_re='\[str x[0-9]+, \[x[0-9]+, #-8\]!\]'
+          elide_re='\[add x[0-9]+, x[0-9]+, #0x8 \(8\)\] \[b #-'
+          if [[ -z $safe_off || -z $safe_on ]] || (( safe_on == 0 || safe_on >= safe_off )) \
+             || [[ $udf_off != 2 || $udf_on != 1 ]] \
+             || [[ ! $safe_line =~ $push_re ]] \
+             || [[ $safe_tail == "$safe_line" ]] \
+             || [[ $safe_tail == *"[cbz "* ]] \
+             || [[ ! $safe_tail =~ $elide_re ]]; then
+            echo "::error::FEX_INLINERETELIDE=1 has to elide the safe leaf return check and miss exit while keeping the call-site push: off=${safe_off:-none} (udf=$udf_off), on=${safe_on:-none} (udf=$udf_on)"
+            status=1
+          fi
+          write_off=$(grep '^Inline ret write: ' "$out/inline-ret-0" || true)
+          write_on=$(grep '^Inline ret write: ' "$out/inline-ret-1" || true)
+          if [[ -z $write_off || -z $write_on || $write_off != "$write_on" ]]; then
+            echo "::error::FEX_INLINERETELIDE=1 must leave the pointer-writing callee unchanged"
+            status=1
+          fi
+          # three indirect exits (jdrly/gw2-on-mac#394). On, an indirect call drops from 11 to 6 instructions,
+          # a non-indexed memory jump from 9 to 4, and a register jump stays at 9.
+          probe icache '^Indirect (call|mem jump|reg jump): ' Primary FEX_INDIRECTCALLCACHE "0 1"
+          shorter icache FEX_INDIRECTCALLCACHE "Indirect call" 5
+          shorter icache FEX_INDIRECTCALLCACHE "Indirect mem jump" 5
+          shorter icache FEX_INDIRECTCALLCACHE "Indirect reg jump" 0
+          unset_is icache FEX_INDIRECTCALLCACHE 0
+          # two APFLG probes on FlagM/Primary, since APFLG requires FlagM (jdrly/gw2-on-mac#397). enableapflg
+          # has to drop software parity folding and shorten add-setp.
+          probe apflg '^APFLG (add-setp|neg-imm): ' FlagM/Primary FEX_HOSTFEATURES "disableapflg enableapflg"
+          unset_is apflg FEX_HOSTFEATURES disableapflg
+          apflg_off=$(count apflg-disableapflg "APFLG add-setp") apflg_on=$(count apflg-enableapflg "APFLG add-setp")
+          apflg_off_line=$(grep '^APFLG add-setp: ' "$out/apflg-disableapflg" || true)
+          apflg_on_line=$(grep '^APFLG add-setp: ' "$out/apflg-enableapflg" || true)
+          if [[ -z $apflg_off || -z $apflg_on ]] || (( apflg_on == 0 || apflg_on >= apflg_off )) \
+             || [[ $apflg_off_line != *"lsr #4"* ]] || [[ $apflg_on_line == *"lsr #4"* ]] \
+             || [[ $apflg_on_line != *"#26, #1"* ]]; then
+            echo "::error::FEX_HOSTFEATURES=enableapflg has to shorten add-setp and read PF from NZCV bit 26: off=${apflg_off:-none}, on=${apflg_on:-none}"
+            status=1
+          fi
+          exit "$status"
+      - name: Against the reference list
+        run: |
+          out=$RUNNER_TEMP/core ref=tests/gw2/core-failures.txt
+          {
+            echo "### FEX's own tests"
+            echo
+            sed 's/^/- /' "$out/totals"
+            echo "- failures: $(grep -c . "$out/failures" || true)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ ! -f $ref ]]; then
+            { echo; echo "No $ref yet. This run's list, the artifact core-failures-$COMMIT:"; echo '```'; cat "$out/failures"; echo '```'; } |
+              tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::error::no reference list $ref yet"
+            exit 1
+          fi
+          # a suite that ran again with other switches has the same reference as the default run
+          runs() { [[ $PASSES == all || " $PASSES " == *" $1 "* ]]; }
+          also=(instcountci-lookup-off)
+          if runs lookup-off; then also+=(asm-lookup-off); fi
+          if runs cuts; then also+=(asm-cuts); fi
+          {
+            cat "$ref"
+            sed -n 's/^instcountci /instcountci-lookup-off /p' "$ref"
+            if runs lookup-off; then sed -n 's/^asm /asm-lookup-off /p' "$ref"; fi
+            if runs cuts; then sed -n 's/^asm /asm-cuts /p' "$ref"; fi
+          } | LC_ALL=C sort >"$out/reference"
+          new=$(LC_ALL=C comm -23 "$out/failures" "$out/reference")
+          fixed=$(LC_ALL=C comm -13 "$out/failures" "$out/reference")
+          {
+            if [[ -z $new && -z $fixed ]]; then
+              echo "- the same $(grep -c . "$out/reference" || true) failures as $ref, whose lines count for ${also[*]} too"
+            fi
+            [[ -z $fixed ]] || { echo "- on the reference list and passing now:"; echo '```'; echo "$fixed"; echo '```'; }
+            [[ -z $new ]] || { echo "- **failing and not on the reference list:**"; echo '```'; echo "$new"; echo '```'; }
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ -z $new ]]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: core-failures-${{ env.COMMIT }}
+          path: ${{ runner.temp }}/core
+          retention-days: 7
+
+  lint:
+    name: Lint
+    if: inputs.mode == 'build'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # the whole history without its files: the SERIES.md check reads every commit since the base
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: The tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh shellcheck python3-yaml
+      - name: Lint
+        run: .github/gw2/lint.sh
+
+  publish:
+    name: Publish
+    needs: [scope, build, core, lint]
+    # format, since a boolean input that reached this as the string "false" would count as true
+    if: format('{0}', inputs.publish) == 'true' && github.ref == 'refs/heads/gw2-on-mac'
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      contents: write
+    # two runs never upload or prune at once
+    concurrency:
+      group: gw2-publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE: arm64-builds
+      NAME: fex-arm64-${{ github.sha }}.tar.xz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: gw2-ci
+          sparse-checkout: .github
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fex-arm64-${{ env.COMMIT }}
+          path: dist/fex
+      - name: Pack
+        run: |
+          cd dist/fex
+          chmod 755 aarch64-windows aarch64-unix aarch64-windows/*.dll aarch64-unix/*.so
+          chmod 644 VERSION LICENSE NOTICES
+          tar --sort=name --owner=0 --group=0 --numeric-owner -cJf "../../$NAME" \
+            aarch64-windows aarch64-unix VERSION LICENSE NOTICES
+          cd ../..
+          tar -tvJf "$NAME"
+          sha256sum "$NAME" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload to the pre-release ${{ env.RELEASE }}
+        run: |
+          if ! gh release view "$RELEASE" >/dev/null 2>&1; then
+            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my FEX" \
+              --notes "CI output for GW2 on Mac's arm64 line, not a release of FEX: my FEX for Mach9 $MACH9_VERSION's engine (libarm64ecfex.dll, libwow64fex.dll and their .so halves), built and checked by .depot/workflows/gw2.yml on gw2-on-mac. One asset per commit, fex-arm64-<full sha>.tar.xz; the 30 newest stay, and so do the commits in .github/gw2/protected-pins.txt."
+          fi
+          id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
+          uploaded=0
+          # grep without -q, which would end the pipe early and fail it under pipefail
+          if gh release view "$RELEASE" --json assets -q '.assets[].name' | grep -xF "$NAME" >/dev/null; then
+            echo "$NAME is there already, and a published file is never replaced"
+          else
+            gh release upload "$RELEASE" "$NAME"
+            uploaded=1
+          fi
+          # the 30 newest and the protected pins stay. A list or a pins file prune.py can't read
+          # ends the step here, before anything is deleted.
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q '.[] | [.created_at, .id, .name] | @tsv' >"$RUNNER_TEMP/assets"
+          python3 -I "$GW2/prune.py" "$GW2/protected-pins.txt" <"$RUNNER_TEMP/assets" >"$RUNNER_TEMP/prune"
+          while IFS=$'\t' read -r asset old; do
+            echo "deleting $old"
+            gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
+          done <"$RUNNER_TEMP/prune"
+          digest=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q ".assets[] | select(.name == \"$NAME\") | .digest")
+          echo "$RELEASE has $NAME, $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $digest == sha256:* ]]
+          (( !uploaded )) || [[ $digest == "sha256:$(sha256sum "$NAME" | cut -d' ' -f1)" ]]
+          latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>/dev/null || true)
+          echo "releases/latest: ${latest:-none}"
+          [[ $latest != "$RELEASE" ]]
+
+  # The jobs of mode=stress (jdrly/gw2-on-mac#132, #172). budget works out stress's time
+  # limits, which an expression can't compute.
+  budget:
+    name: Time limits
+    if: inputs.mode == 'stress'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      step_minutes: ${{ steps.limits.outputs.minutes }}
+      job_minutes: ${{ steps.limits.outputs.job_minutes }}
+    env:
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: tests/gw2/stress.zsh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      # The step's minutes from stress.zsh; the job's other steps took under a minute with the
+      # caches there (run 43471599150), and downloading Mach9 and llvm-mingw adds a little
+      - name: Limits
+        id: limits
+        run: |
+          out=$(tests/gw2/stress.zsh --budget "$ROUNDS")
+          seconds=$(sed -n 's/^seconds=//p' <<<"$out") minutes=$(sed -n 's/^minutes=//p' <<<"$out")
+          job=$(( minutes + 5 ))
+          (( job <= 360 )) || { echo "::error::$ROUNDS rounds need $job minutes, more than the 360 I give a job"; exit 1; }
+          echo "$ROUNDS rounds: no run starts after $seconds s, the step stops at $minutes minutes, the job at $job" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "minutes=$minutes"; echo "job_minutes=$job"; } >>"$GITHUB_OUTPUT"
+
+  stress:
+    name: Crashes and hangs at process start
+    needs: budget
+    runs-on: *runner
+    timeout-minutes: ${{ fromJSON(needs.budget.outputs.job_minutes) }}
+    env:
+      FEX: ${{ inputs.fex || github.sha }}
+      ROUNDS: ${{ inputs.rounds }}
+      SRC: ${{ github.workspace }}/src
+      MINGW_DIR: /Users/runner/llvm-mingw
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: src
+          persist-credentials: false
+      # the build's caches, filled by its runs
+      - name: Restore Mach9
+        id: mach9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mach9-tarball-${{ env.MACH9_VERSION }}
+          path: toolchains/mach9.tar.xz
+      - name: Download Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p toolchains
+          curl -fsSL --retry 3 -o toolchains/mach9.tar.xz \
+            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz"
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
+          path: ${{ env.MINGW_DIR }}
+      - name: Download llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: |
+          f="llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$f"
+          echo "$LLVM_MINGW_SHA256  $RUNNER_TEMP/$f" | shasum -a 256 -c
+          mkdir -p "$MINGW_DIR"
+          tar -xf "$RUNNER_TEMP/$f" -C "$MINGW_DIR" --strip-components 1
+      - name: My FEX
+        run: |
+          commit=$(gh api "repos/$GH_REPO/commits/$FEX" -q .sha)
+          f=fex-arm64-$commit
+          mkdir -p "$RUNNER_TEMP/fex"
+          gh release download arm64-builds -p "$f.tar.xz" -D "$RUNNER_TEMP" ||
+            { echo "::error::$commit has no $f.tar.xz on arm64-builds: no run published it"; exit 1; }
+          tar -xJf "$RUNNER_TEMP/$f.tar.xz" -C "$RUNNER_TEMP/fex"
+          {
+            echo "my FEX: $f.tar.xz on arm64-builds"
+            echo '```'
+            sed -n 1,3p "$RUNNER_TEMP/fex/VERSION"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # as the build job builds them
+      - name: The programs
+        run: |
+          src/.github/gw2/fex.zsh programs "$RUNNER_TEMP/tests" src/tests/gw2/counters.c
+          src/.github/gw2/fex.zsh engines toolchains/mach9.tar.xz "$RUNNER_TEMP/fex" "$RUNNER_TEMP/engine-own" "$RUNNER_TEMP/engine-mine"
+      - name: Run them
+        id: run
+        timeout-minutes: ${{ fromJSON(needs.budget.outputs.step_minutes) }}
+        run: |
+          src/tests/gw2/stress.zsh "$RUNNER_TEMP/engine-own/wine" "$RUNNER_TEMP/engine-mine/wine" "$RUNNER_TEMP/tests" \
+            "$RUNNER_TEMP/stress" "$ROUNDS" "$RUNNER_TEMP/stress.md"
+      # also after the step's time limit: the table as far as it got. The limit leaves room for one
+      # run killed at its own limit, not for a prefix boot that takes run.zsh's 600 s.
+      - name: The table
+        if: always()
+        env:
+          OUTCOME: ${{ steps.run.outcome }}
+          MINUTES: ${{ needs.budget.outputs.step_minutes }}
+        run: |
+          if [[ -f $RUNNER_TEMP/stress.md ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/stress.md"
+            [[ $OUTCOME == success ]] ||
+              printf '\nstress.zsh did not finish: Run them ended in %s, at a limit of %s minutes. The table is where it stopped.\n' \
+                "$OUTCOME" "$MINUTES" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no table: stress.zsh didn't start"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: stress-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/stress/*/*.log
+            ${{ runner.temp }}/stress/*/*.reader.*
+          retention-days: 7

@@ -1,0 +1,11 @@
+# The commits whose fex-arm64-<sha>.tar.xz on arm64-builds is never pruned (prune.py). An app that
+# starts to ship a build adds its commit here, and it leaves when nothing ships it or rolls back to it.
+
+# GW2 v0.2.4, the macOS 26 rollback line
+432dfaba616554379b05ab34381257d8d22d1e4e
+# GW2 0.3, arm64's prebuilt.lock
+24838156f30f0dcdd23b719148eb2d4fdee2eeee
+# SWTOR 0.3's prebuilt.lock
+361851d84d3dbb2c2cd31388f220672332353168
+# GW2 0.3.0-dev.17, the newest Depot build
+ea432e9c3324d4c7539c1b91126f57ae43cb0807
