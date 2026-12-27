@@ -437,6 +437,8 @@ public:
   void LEAVEOp(OpcodeArgs);
   void CALLOp(OpcodeArgs);
   void CALLAbsoluteOp(OpcodeArgs);
+  // FEX_FOLDCFGDISPATCH: the target of an exit through Slot, which Src[0] loaded
+  Ref FoldCFGDispatch(OpcodeArgs, Ref Slot);
   void CondJUMPOp(OpcodeArgs);
   void CondJUMPRCXOp(OpcodeArgs);
   void LoopOp(OpcodeArgs);
