@@ -34,6 +34,7 @@ $end_info$
 #include "Windows/Common/EnvironmentVariablesHandling.h"
 #include "Windows/Common/FEXUnixLib.h"
 #include "Windows/Common/HardwareTSO.h"
+#include "Windows/Common/X87Context.h"
 #include "Common/CallRetStack.h"
 #include "Common/JITGuardPage.h"
 #include "Common/Config.h"
@@ -125,11 +126,17 @@ struct FrontendThreadData {
   bool NotifyEnteredSyscallCallback {};
   // Set from the first to the second notification around a syscall that takes code away, see NotifyAroundSyscall
   bool HoldsCodeLock {};
-  FEX::Windows::InvalidationTracker::FetchRetry LastFetchRetry {};
+  FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
+  FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
+  FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtWriteVirtualMemory in progress, see __wine_notify_memory_write
   bool InUntrackedWrite {};
   uint64_t UntrackedWriteAddress {};
   uint64_t UntrackedWriteSize {};
+  // The range of the thread's last write Wine notified, whose flush kernelbase's WriteProcessMemory makes next, see
+  // BTCpuFlushInstructionCache2
+  uint64_t LastNotifiedWriteAddress {};
+  uint64_t LastNotifiedWriteSize {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
   // The guest's FPCR rounding mode and flush to zero when the thread last left the JIT, with the x87 control word and
   // MXCSR at that time, see Context::RestoreGuestFPCR.
@@ -327,18 +334,38 @@ private:
   bool Entered;
 };
 
+// Set while a thread processes the cross-process work, with ThreadCreationMutex held. Wine takes all items off the list before
+// it passes the first one on, so an empty list alone doesn't tell that the code they are about is gone.
+UINT CrossProcessWorkRunning {};
+
 // Wine's wow64 queues the memory notifications and instruction cache flushes that other processes make for this one,
 // and a thread of this one processes them at its next syscall or compile. The two notifications around a syscall become
 // two items there, which different threads can process, and when the queue is full Wine drops the work and has FEX flush
 // all code instead, see BTCpuFlushInstructionCacheHeavy. Holding ThreadCreationMutex from the first to the second, as
 // around a syscall of this process, could keep it held for long or for good, and orders nothing, as the other process
 // makes its syscall without waiting for this one. So for queued items the first notification does nothing, and the
-// second one takes the mutex only for its own work.
+// mutex is only held while this thread processes what is on the list, which waits for nobody.
+//
+// Called on the ways into the JIT, which can be hot. Code that another process or the unix side wrote is dropped before
+// anything runs that waited for the write.
 void ProcessCrossProcessWork() {
+  auto* List = reinterpret_cast<CROSS_PROCESS_WORK_LIST*>(GetTLS().Wow64Info().CrossProcessWorkList);
+  if (!List || (!std::atomic_ref(List->WorkList.First).load(std::memory_order_acquire) &&
+                !std::atomic_ref(CrossProcessWorkRunning).load(std::memory_order_acquire))) {
+    return;
+  }
+
   auto* Data = GetFrontendThreadData(GetTLS().ThreadState());
   const bool Prev = Data->InCrossProcessWork;
   Data->InCrossProcessWork = true;
-  Wow64ProcessPendingCrossProcessItems();
+  // Set before Wine empties the list, so whoever finds the list empty because of that finds this set, or the work done.
+  // It then comes here too and waits for the mutex. A value left behind only costs the next one that way.
+  {
+    std::scoped_lock Lock(ThreadCreationMutex);
+    std::atomic_ref(CrossProcessWorkRunning).store(1);
+    Wow64ProcessPendingCrossProcessItems();
+    std::atomic_ref(CrossProcessWorkRunning).store(0, std::memory_order_release);
+  }
   Data->InCrossProcessWork = Prev;
 }
 
@@ -356,7 +383,6 @@ bool NotifyAroundSyscall(BOOL After, TakesCodeAwayFunc&& TakesCodeAway, WorkFunc
   auto* Data = GetCurrentFrontendThreadData();
   if (Data && Data->InCrossProcessWork) {
     if (After) {
-      std::scoped_lock Lock(ThreadCreationMutex);
       Work(false, true);
     }
     return false;
@@ -524,7 +550,6 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
     Ymm = (XState->Mask & XSTATE_MASK_AVX) ? reinterpret_cast<__uint128_t*>(&XState->YmmContext) : ZeroYmm;
   }
   CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), Ymm);
-  memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
 
   State.FCW = XSave->ControlWord;
   // Exception flags are not kept, as in LDMXCSR.
@@ -537,6 +562,9 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
   State.AbridgedFTW = XSave->TagWord;
+  GetFrontendThreadData(Thread)->X87Registers.Load(
+    State.mm, reinterpret_cast<const FEX::Windows::X87Context::RegisterFile&>(XSave->FloatRegisters),
+    State.flags[FEXCore::X86State::X87FLAG_TOP_LOC], State.AbridgedFTW, State.FCW, X87ReducedPrecision);
 
   // If any of the debug register state changed then we need to invalidate.
   const bool Dr0Changed = (Context->Dr0 != State.Dr[0]) || ((Context->Dr7 ^ State.Dr7) & ((0b1111 << 16) | (0b11 << 0)));
@@ -632,7 +660,9 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
     Ymm = reinterpret_cast<__uint128_t*>(&XState->YmmContext);
   }
   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), Ymm);
-  memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
+  auto& X87Registers = GetFrontendThreadData(Thread)->X87Registers.Store(State.mm, State.flags[FEXCore::X86State::X87FLAG_TOP_LOC],
+                                                                         State.FCW, X87ReducedPrecision);
+  memcpy(XSave->FloatRegisters, X87Registers, sizeof(X87Registers));
 
   XSave->ControlWord = FEXCore::FPState::ReconstructFCW(State.FCW);
   XSave->MxCsr = State.mxcsr;
@@ -643,7 +673,10 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 
   Context->FloatSave.ControlWord = XSave->ControlWord;
   Context->FloatSave.StatusWord = XSave->StatusWord;
-  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, State.mm, XSave->TagWord);
+  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, X87Registers, XSave->TagWord);
+  for (size_t i = 0; i < std::size(X87Registers); ++i) {
+    memcpy(&Context->FloatSave.RegisterArea[i * 10], X87Registers[i], 10);
+  }
   Context->FloatSave.ErrorOffset = XSave->ErrorOffset;
   Context->FloatSave.ErrorSelector = XSave->ErrorSelector | (XSave->ErrorOpcode << 16);
   Context->FloatSave.DataOffset = XSave->DataOffset;
@@ -670,6 +703,7 @@ void ReconstructThreadState(CONTEXT* Context) {
 
   State.rip = CTX->RestoreRIPFromHostPC(Thread, Context->Pc);
   CTX->ReconstructX87State(Thread, Context->Pc, reinterpret_cast<const __uint128_t*>(Context->V), Context->Sp);
+  CTX->ReconstructPendingVectors(Thread, Context->Pc, reinterpret_cast<const __uint128_t*>(Context->V), Context->Sp);
 
   // Spill all SRA GPRs
   for (size_t i = 0; i < Config.SRAGPRCount; i++) {
@@ -745,7 +779,9 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
     return false;
   }
 
-  // Since interrupts only happen at the start of blocks, the reconstructed state should be entirely accurate
+  // Interrupts only happen at the start of blocks and at backward branches, where the RIP entries give the instruction
+  // the state belongs to, so the reconstructed state is accurate. Nothing runs past the brk: this resumes at the
+  // dispatcher.
   ReconstructThreadState(Context);
   FlushThreadStateContext();
 
@@ -880,6 +916,7 @@ public:
       FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
       Context::LockJITContext();
+      ProcessCrossProcessWork();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
       const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
@@ -899,6 +936,7 @@ public:
       FEX::Windows::HardwareTSO::EnsureOff(Frame);
       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
       Context::LockJITContext();
+      ProcessCrossProcessWork();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     }
   }
@@ -943,6 +981,14 @@ public:
 
   void PreCompile() override {
     ProcessCrossProcessWork();
+  }
+
+  uint32_t GetThreadID() override {
+    return GetCurrentThreadId();
+  }
+
+  bool TakeFromEndedThread(uint32_t* Word, uint32_t Holder, uint32_t Owner) override {
+    return FEX::Windows::TakeFromEndedThread(Word, Holder, Owner);
   }
 };
 
@@ -1127,6 +1173,8 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
 static void InitThreadLocked() {
   static constexpr size_t DefaultWow64CS {4};
   FEX::Windows::InitCRTThread();
+  // An ended thread with this one's ID can have left the lock behind
+  CTX->AbandonSplitLock();
   auto* Thread = CTX->CreateThread();
 
   // Default segment setup.
@@ -1175,7 +1223,8 @@ static void InitThreadLocked() {
 
   auto ThreadTID = GetCurrentThreadId();
   Thread->FrontendPtr = new FrontendThreadData(TLS);
-  Threads.emplace(ThreadTID, Thread);
+  // Replaces the state of a thread another process terminated, whose TID this one can get
+  Threads.insert_or_assign(ThreadTID, Thread);
   if (StatAllocHandler) {
     Thread->ThreadStats = StatAllocHandler->AllocateSlot(ThreadTID);
     Thread->CurrentFrame->ThreadStats = Thread->ThreadStats;
@@ -1234,10 +1283,12 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
   LogMan::Msg::IFmt("Terminating {}", Info.ClientId.UniqueThread);
   const auto ThreadTID = reinterpret_cast<uint64_t>(Info.ClientId.UniqueThread);
   bool Self = ThreadTID == GetCurrentThreadId();
+  // Set for a thread that another process has terminated. It can still be ending, or its TEB belong to a new thread by now.
+  bool Ended = false;
   if (!Self) {
     CONTEXT TmpContext;
     // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
-    RtlWow64SuspendThread(*ThreadDup, NULL);
+    Ended = RtlWow64SuspendThread(*ThreadDup, NULL) == STATUS_ACCESS_DENIED;
     // This will wait for the thread to be suspended
     TmpContext.ContextFlags = CONTEXT_CONTROL;
     NtGetContextThread(*ThreadDup, &TmpContext);
@@ -1302,19 +1353,21 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
       return;
     }
 
+    auto ThreadState = it->second;
     Threads.erase(it);
     if (StatAllocHandler) {
-      StatAllocHandler->DeallocateSlot(TLS.ThreadState()->ThreadStats);
+      StatAllocHandler->DeallocateSlot(ThreadState->ThreadStats);
       // The slot can go to a new thread from here on
-      TLS.ThreadState()->ThreadStats = nullptr;
-      TLS.ThreadState()->CurrentFrame->ThreadStats = nullptr;
+      ThreadState->ThreadStats = nullptr;
+      ThreadState->CurrentFrame->ThreadStats = nullptr;
     }
-    auto ThreadState = TLS.ThreadState();
 
     // The readers of the slot take a null one for a thread without FEX state, see BTCpuResetToConsistentStateImpl
-    TLS.ThreadState() = nullptr;
-    if (!Self) {
-      TLS.CpuArea() = nullptr;
+    if (!Ended) {
+      TLS.ThreadState() = nullptr;
+      if (!Self) {
+        TLS.CpuArea() = nullptr;
+      }
     }
     AreaSwitch.TornDown = true;
     // Terminated in the middle of an untracked write, see __wine_notify_memory_write
@@ -1376,6 +1429,7 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
   TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
 
   Context::LockJITContext();
+  ProcessCrossProcessWork();
   CTX->ExecuteThread(TLS.ThreadState());
   Context::UnlockJITContext();
 }
@@ -1427,7 +1481,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
 
     std::scoped_lock Lock(ThreadCreationMutex);
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
+    auto* FrontendData = GetFrontendThreadData(Thread);
+    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       CTX->SyncCurrentBlock(Thread, Context->Pc);
       if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
@@ -1450,6 +1505,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   }
 
   if (!IsAddressInJit(Context->Pc)) {
+    // A fault in the emulation of a split lock comes here too, and the guest doesn't have to come back to it
+    CTX->AbandonSplitLock();
     return false;
   }
 
@@ -1499,9 +1556,26 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
   return STATUS_SUCCESS;
 }
 
+// wow64 calls this for a flush of this process's own, and in the cross-process work for one another process queued.
+// Only an own flush that isn't the one kernelbase's WriteProcessMemory makes after its write, of the range Wine just
+// notified, tells that the writer of a view flushes, see InvalidationTracker::HandleWriterFlush. A queued one can be
+// the flush of another process's WriteProcessMemory, which doesn't tell anything about the view's writer.
 void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
   ScopedSyscallCallback Callback;
+  auto* Data = GetCurrentFrontendThreadData();
+  bool WriterFlush = false;
+  if (Data) {
+    const bool OfNotifiedWrite =
+      Data->LastNotifiedWriteAddress == reinterpret_cast<uint64_t>(Address) && Data->LastNotifiedWriteSize == static_cast<uint64_t>(Size);
+    Data->LastNotifiedWriteAddress = 0;
+    Data->LastNotifiedWriteSize = 0;
+    WriterFlush = !Data->InCrossProcessWork && !OfNotifiedWrite;
+  }
+
   std::scoped_lock Lock(ThreadCreationMutex);
+  if (WriterFlush) {
+    InvalidationTracker->HandleWriterFlush(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+  }
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
@@ -1532,8 +1606,7 @@ void __wine_fix_memory_info(MEMORY_BASIC_INFORMATION* Info) {
 // Wine calls this around NtWriteVirtualMemory into this process. The wineserver writes the memory, which faults on a page
 // FEX trapped, so the pages are made writable for the write and code compiled from them meanwhile is dropped at its end,
 // see BeginUntrackedWrite. A query reports such a page writable, so kernelbase's WriteProcessMemory doesn't protect it
-// first. Wine also calls it around the second try of NtReadVirtualMemory and NtQuerySystemInformation, whose unix side
-// writes the buffer the same way, after the first one failed with STATUS_ACCESS_VIOLATION.
+// first.
 void __wine_notify_memory_write(void* Address, SIZE_T Size, BOOL After) {
   auto* ThreadState = GetTLS().ThreadState();
   if (!InvalidationTracker || !ThreadState || !Address || !Size) {
@@ -1541,6 +1614,10 @@ void __wine_notify_memory_write(void* Address, SIZE_T Size, BOOL After) {
   }
 
   auto* FrontendData = GetFrontendThreadData(ThreadState);
+  if (After) {
+    FrontendData->LastNotifiedWriteAddress = reinterpret_cast<uint64_t>(Address);
+    FrontendData->LastNotifiedWriteSize = static_cast<uint64_t>(Size);
+  }
   if (!After) {
     // The lookup takes IntervalsLock, a FEX lock, see EnterSyscallCallback
     if (ScopedSyscallCallback Callback; !InvalidationTracker->MayBeTrapped(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {

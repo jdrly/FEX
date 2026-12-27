@@ -44,6 +44,23 @@ typedef struct _CHPE_V2_CPU_AREA_INFO {
   ULONG64 EmulatorDataInline;       /* 050 */
 } CHPE_V2_CPU_AREA_INFO, *PCHPE_V2_CPU_AREA_INFO;
 
+// The start of the list Wine queues the cross-process work on. The first word of a header is 0 when its list is empty.
+typedef struct _CROSS_PROCESS_WORK_LIST {
+  struct {
+    UINT First;
+    UINT Counter;
+  } FreeList, WorkList;
+} CROSS_PROCESS_WORK_LIST;
+
+typedef struct _CHPEV2_PROCESS_INFO {
+  ULONG Wow64ExecuteFlags;                       /* 000 */
+  USHORT NativeMachineType;                      /* 004 */
+  USHORT EmulatedMachineType;                    /* 006 */
+  HANDLE SectionHandle;                          /* 008 */
+  CROSS_PROCESS_WORK_LIST* CrossProcessWorkList; /* 010 */
+  void* unknown;                                 /* 018 */
+} CHPEV2_PROCESS_INFO;
+
 typedef struct {
   ULONG version;
   ULONG unknown1[3];
@@ -206,7 +223,7 @@ typedef struct __PEB {                    /* win32/win64 */
   SIZE_T MinimumStackCommit;         /* 208/318 */
   PVOID* FlsCallback;                /* 20c/320 */
   LIST_ENTRY FlsListHead;            /* 210/328 */
-  PRTL_BITMAP FlsBitmap;             /* 218/338 */
+  CHPEV2_PROCESS_INFO* ChpeV2ProcessInfo; /* 218/338 */
   ULONG FlsBitmapBits[4];            /* 21c/340 */
   ULONG FlsHighIndex;                /* 22c/350 */
   PVOID WerRegistrationData;         /* 230/358 */
@@ -482,8 +499,14 @@ typedef enum _MEMORY_INFORMATION_CLASS {
   MemoryWineLoadUnixLibByNameWow64,
   MemoryWineUnloadUnixLib,
 #endif
+  // Wine extension: whether another mapping can write the view at an address (ULONG)
+  MemoryWineSharedWrite = 1100,
   MemoryFexStatsShm = 2000,
 } MEMORY_INFORMATION_CLASS;
+
+// Wine extension to the protection of NtProtectVirtualMemory: the write access is only taken away to see the writes to
+// the page. Wine's unix side then still writes to it, and queues CrossProcessMemoryWrite for the write.
+#define PAGE_WINE_TRAP_WRITES 0x01000000
 
 #define SystemEmulationBasicInformation (SYSTEM_INFORMATION_CLASS)62
 
@@ -549,6 +572,7 @@ NTSYSAPI NTSTATUS WINAPI NtMapViewOfSection(HANDLE, HANDLE, PVOID*, ULONG_PTR, S
 NTSYSAPI NTSTATUS WINAPI NtMapViewOfSectionEx(HANDLE, HANDLE, PVOID*, const LARGE_INTEGER*, SIZE_T*, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
 NTSYSAPI NTSTATUS WINAPI NtUnmapViewOfSection(HANDLE, PVOID);
 NTSTATUS WINAPI NtOpenKeyEx(PHANDLE, ACCESS_MASK, const OBJECT_ATTRIBUTES*, ULONG);
+NTSTATUS WINAPI NtOpenThread(PHANDLE, ACCESS_MASK, const OBJECT_ATTRIBUTES*, const CLIENT_ID*);
 NTSTATUS WINAPI NtProtectVirtualMemory(HANDLE, PVOID*, SIZE_T*, ULONG, ULONG*);
 NTSTATUS WINAPI NtQueryAttributesFile(const OBJECT_ATTRIBUTES*, FILE_BASIC_INFORMATION*);
 NTSTATUS WINAPI NtQueryDirectoryFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS,

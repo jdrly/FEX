@@ -2,6 +2,7 @@
 
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Context/Context.h"
+#include "Utils/SplitLockMutex.h"
 #include <FEXCore/Utils/AllocatorHooks.h>
 #include <FEXCore/Utils/SpinWaitLock.h>
 
@@ -174,6 +175,119 @@ static bool StoreCAS8(uint8_t& Expected, uint8_t Val, uint64_t Addr) {
   return Atom.compare_exchange_strong(Expected, Val);
 }
 
+static std::atomic<bool> HostSupportsLSE {};
+
+void SetSupportsLSE(bool Supported) {
+  HostSupportsLSE.store(Supported, std::memory_order_relaxed);
+}
+
+/**
+ * @brief Compare-and-swap with LSE, for hosts that have it.
+ *
+ * Assembly, as a function with a target attribute is not inlined into code that is built without LSE.
+ */
+template<typename T>
+static bool StoreCASLSE(T& Expected, T Val, uint64_t Addr) {
+  T Actual = Expected;
+  if constexpr (sizeof(T) == 8) {
+    asm volatile(".arch_extension lse\n"
+                 "casal %x[Actual], %x[Val], [%[Addr]]"
+                 : [Actual] "+r"(Actual)
+                 : [Val] "r"(Val), [Addr] "r"(Addr)
+                 : "memory");
+  } else if constexpr (sizeof(T) == 4) {
+    asm volatile(".arch_extension lse\n"
+                 "casal %w[Actual], %w[Val], [%[Addr]]"
+                 : [Actual] "+r"(Actual)
+                 : [Val] "r"(Val), [Addr] "r"(Addr)
+                 : "memory");
+  } else {
+    static_assert(sizeof(T) == 1);
+    asm volatile(".arch_extension lse\n"
+                 "casalb %w[Actual], %w[Val], [%[Addr]]"
+                 : [Actual] "+r"(Actual)
+                 : [Val] "r"(Val), [Addr] "r"(Addr)
+                 : "memory");
+  }
+  const bool Stored = Actual == Expected;
+  Expected = Actual;
+  return Stored;
+}
+
+/**
+ * @brief Compare-and-swap of one half of a split atomic.
+ *
+ * Another thread can store to the bytes next to the operand all the time. Such a store makes a store-exclusive fail, without a limit
+ * on how often, so FEX's baseline of ldaxr and stlxr can take milliseconds here. LSE's instruction only fails on the value.
+ */
+template<typename T>
+static bool StoreCAS(T& Expected, T Val, uint64_t Addr) {
+  if (HostSupportsLSE.load(std::memory_order_relaxed)) {
+    return StoreCASLSE<T>(Expected, Val, Addr);
+  }
+  if constexpr (sizeof(T) == 8) {
+    return StoreCAS64(Expected, Val, Addr);
+  } else if constexpr (sizeof(T) == 4) {
+    return StoreCAS32(Expected, Val, Addr);
+  } else {
+    return StoreCAS8(Expected, Val, Addr);
+  }
+}
+
+/**
+ * @brief Stores the operand's bytes of one half, for as long as they have the expected value.
+ *
+ * @param Expected Holds the value found when this returns false
+ * @param Operand Mask of the bytes that belong to the operand. The others keep the value they have in memory.
+ */
+template<typename T>
+static bool StoreSplitHalf(T& Expected, T Desired, T Operand, uint64_t Addr) {
+  const T Old = Expected;
+  while (!StoreCAS<T>(Expected, (Expected & ~Operand) | (Desired & Operand), Addr)) {
+    if ((Expected ^ Old) & Operand) {
+      return false;
+    }
+  }
+  return true;
+}
+
+enum class SplitCASResult {
+  Stored,
+  // The operand did not have the expected value
+  Unexpected,
+  // It stopped having it once the upper half was stored
+  Tear,
+};
+
+/**
+ * @brief Compares and exchanges an operand that no single atomic covers, as two naturally aligned halves.
+ *
+ * The upper half is stored first. From then on a store of another thread to a byte next to the operand must not send the caller
+ * back to the start, which would apply the operation a second time to that half. Only the lower half is tried again.
+ *
+ * If the operand's own bytes in the lower half have changed, the upper half is put back, so that an exchange that fails has
+ * stored nothing. Another thread can see the upper half until then. It also stays if it has been overwritten in the meantime.
+ *
+ * @param Expected The halves, lower first. Holds the values found if the operand is not stored.
+ * @param Operand Masks of the bytes that belong to the operand
+ */
+template<typename T>
+[[gnu::always_inline]] static SplitCASResult StoreSplitCAS(T (&Expected)[2], const T (&Desired)[2], const T (&Operand)[2], uint64_t Addr) {
+  const uint64_t AddrUpper = Addr + sizeof(T);
+  if (!StoreSplitHalf<T>(Expected[1], Desired[1], Operand[1], AddrUpper)) {
+    return SplitCASResult::Unexpected;
+  }
+  if (StoreSplitHalf<T>(Expected[0], Desired[0], Operand[0], Addr)) {
+    return SplitCASResult::Stored;
+  }
+
+  T Upper = (Expected[1] & ~Operand[1]) | (Desired[1] & Operand[1]);
+  if (!StoreSplitHalf<T>(Upper, Expected[1], Operand[1], AddrUpper)) {
+    Expected[1] = Upper;
+  }
+  return SplitCASResult::Tear;
+}
+
 static uint16_t DoLoad16(uint64_t Addr) {
   uint64_t AlignmentMask = 0b1111;
   if ((Addr & AlignmentMask) == 15) {
@@ -337,9 +451,9 @@ static __uint128_t DoLoad128(uint64_t Addr) {
 }
 
 static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint32_t DesiredReg2, uint32_t ExpectedReg1,
-                      uint32_t ExpectedReg2, uint32_t AddressReg, uint32_t* StrictSplitLockMutex) {
+                      uint32_t ExpectedReg2, uint32_t AddressReg, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
 
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
   if (Size == 0) {
     // 32bit
     uint64_t Addr = GPRs[AddressReg];
@@ -410,27 +524,21 @@ static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint3
         TmpDesired &= NegMask;
         TmpDesired |= Desired;
 
-        uint64_t TmpExpectedLower = TmpExpected;
-        uint64_t TmpExpectedUpper = TmpExpected >> 64;
-
-        uint64_t TmpDesiredLower = TmpDesired;
-        uint64_t TmpDesiredUpper = TmpDesired >> 64;
-
         if (TmpExpected == TmpActual) {
-          if (StoreCAS64(TmpExpectedUpper, TmpDesiredUpper, AddrUpper)) {
-            if (StoreCAS64(TmpExpectedLower, TmpDesiredLower, Addr)) {
-              // Stored successfully
-              return true;
-            } else {
-              // CAS managed to tear, we can't really solve this
-              // Continue down the path to let the guest know values weren't expected
-              FEXCORE_TELEMETRY_SET(TYPE_CAS_128BIT_TEAR, 1);
-            }
+          uint64_t Halves[] = {static_cast<uint64_t>(TmpExpected), static_cast<uint64_t>(TmpExpected >> 64)};
+          const auto Result = StoreSplitCAS<uint64_t>(Halves, {static_cast<uint64_t>(TmpDesired), static_cast<uint64_t>(TmpDesired >> 64)},
+                                                      {static_cast<uint64_t>(Mask), static_cast<uint64_t>(Mask >> 64)}, Addr);
+          if (Result == SplitCASResult::Stored) {
+            // Stored successfully
+            return true;
+          }
+          if (Result == SplitCASResult::Tear) {
+            FEXCORE_TELEMETRY_SET(TYPE_CAS_128BIT_TEAR, 1);
           }
 
-          TmpExpected = TmpExpectedUpper;
+          TmpExpected = Halves[1];
           TmpExpected <<= 64;
-          TmpExpected |= TmpExpectedLower;
+          TmpExpected |= Halves[0];
         } else {
           // Mismatch up front
           TmpExpected = TmpActual;
@@ -522,7 +630,7 @@ static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint3
   return false;
 }
 
-static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = (Instr >> 30) & 1;
 
   uint32_t DesiredReg1 = Instr & 0b11111;
@@ -534,7 +642,8 @@ static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLo
   return RunCASPAL(GPRs, Size, DesiredReg1, DesiredReg2, ExpectedReg1, ExpectedReg2, AddressReg, StrictSplitLockMutex);
 }
 
-static uint64_t HandleCASPAL_ARMv8(uint32_t Instr, uintptr_t ProgramCounter, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static uint64_t HandleCASPAL_ARMv8(uint32_t Instr, uintptr_t ProgramCounter, uint64_t* GPRs,
+                                   FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   // caspair
   // [1] ldaxp(TMP2.W(), TMP3.W(), MemOperand(MemSrc)); <-- DataReg & AddrReg
   // [2] cmp(TMP2.W(), Expected.first.W()); <-- ExpectedReg1
@@ -626,8 +735,8 @@ using CASDesiredFn = T (*)(T Src, T Desired);
 
 template<bool Retry>
 static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint16_t> ExpectedFunction,
-                        CASDesiredFn<uint16_t> DesiredFunction, uint32_t* StrictSplitLockMutex) {
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+                        CASDesiredFn<uint16_t> DesiredFunction, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
 
   if ((Addr & 63) == 63) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
@@ -660,28 +769,22 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
       Actual |= ActualLower;
 
       uint16_t Desired = DesiredFunction(Actual, DesiredSrc);
-      uint8_t DesiredLower = Desired;
-      uint8_t DesiredUpper = Desired >> 8;
-
       uint16_t Expected = ExpectedFunction(Actual, ExpectedSrc);
-      uint8_t ExpectedLower = Expected;
-      uint8_t ExpectedUpper = Expected >> 8;
 
-      bool Tear = false;
-      if (ActualUpper == ExpectedUpper && ActualLower == ExpectedLower) {
-        if (StoreCAS8(ExpectedUpper, DesiredUpper, AddrUpper)) {
-          if (StoreCAS8(ExpectedLower, DesiredLower, Addr)) {
-            // Stored successfully
-            return Expected;
-          } else {
-            // CAS managed to tear, we can't really solve this
-            // Continue down the path to let the guest know values weren't expected
-            Tear = true;
-            FEXCORE_TELEMETRY_SET(TYPE_CAS_16BIT_TEAR, 1);
-          }
+      if (Actual == Expected) {
+        uint8_t Halves[] = {ActualLower, ActualUpper};
+        const auto Result =
+          StoreSplitCAS<uint8_t>(Halves, {static_cast<uint8_t>(Desired), static_cast<uint8_t>(Desired >> 8)}, {0xFF, 0xFF}, Addr);
+        if (Result == SplitCASResult::Stored) {
+          // Stored successfully
+          return Expected;
+        }
+        if (Result == SplitCASResult::Tear) {
+          FEXCORE_TELEMETRY_SET(TYPE_CAS_16BIT_TEAR, 1);
         }
 
-        ActualLower = ExpectedLower;
+        ActualLower = Halves[0];
+        ActualUpper = Halves[1];
       }
 
       // If the bits changed that we were wanting to change then we have failed and can return
@@ -690,16 +793,7 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
       FailedResult <<= 8;
       FailedResult |= ActualLower;
 
-      if constexpr (Retry) {
-        if (Tear) {
-          // If we are retrying and tearing then we can't do anything here
-          // XXX: Resolve with TME
-          return FailedResult;
-        } else {
-          // We can retry safely
-        }
-      } else {
-        // Without Retry (CAS) then we have failed regardless of tear
+      if constexpr (!Retry) {
         // CAS failed but handled successfully
         return FailedResult;
       }
@@ -901,8 +995,8 @@ static uint16_t DoCAS16(uint16_t DesiredSrc, uint16_t ExpectedSrc, uint64_t Addr
 
 template<bool Retry>
 static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint32_t> ExpectedFunction,
-                        CASDesiredFn<uint32_t> DesiredFunction, uint32_t* StrictSplitLockMutex) {
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+                        CASDesiredFn<uint32_t> DesiredFunction, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
 
   if ((Addr & 63) > 60) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
@@ -947,29 +1041,21 @@ static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr
       TmpDesired &= NegMask;
       TmpDesired |= Desired << (Alignment * 8);
 
-      bool Tear = false;
       if (TmpExpected == TmpActual) {
-        uint32_t TmpExpectedLower = TmpExpected;
-        uint32_t TmpExpectedUpper = TmpExpected >> 32;
-
-        uint32_t TmpDesiredLower = TmpDesired;
-        uint32_t TmpDesiredUpper = TmpDesired >> 32;
-
-        if (StoreCAS32(TmpExpectedUpper, TmpDesiredUpper, AddrUpper)) {
-          if (StoreCAS32(TmpExpectedLower, TmpDesiredLower, Addr)) {
-            // Stored successfully
-            return Expected;
-          } else {
-            // CAS managed to tear, we can't really solve this
-            // Continue down the path to let the guest know values weren't expected
-            Tear = true;
-            FEXCORE_TELEMETRY_SET(TYPE_CAS_32BIT_TEAR, 1);
-          }
+        uint32_t Halves[] = {static_cast<uint32_t>(TmpExpected), static_cast<uint32_t>(TmpExpected >> 32)};
+        const auto Result = StoreSplitCAS<uint32_t>(Halves, {static_cast<uint32_t>(TmpDesired), static_cast<uint32_t>(TmpDesired >> 32)},
+                                                    {static_cast<uint32_t>(Mask), static_cast<uint32_t>(Mask >> 32)}, Addr);
+        if (Result == SplitCASResult::Stored) {
+          // Stored successfully
+          return Expected;
+        }
+        if (Result == SplitCASResult::Tear) {
+          FEXCORE_TELEMETRY_SET(TYPE_CAS_32BIT_TEAR, 1);
         }
 
-        TmpExpected = TmpExpectedUpper;
+        TmpExpected = Halves[1];
         TmpExpected <<= 32;
-        TmpExpected |= TmpExpectedLower;
+        TmpExpected |= Halves[0];
       } else {
         // Mismatch up front
         TmpExpected = TmpActual;
@@ -990,16 +1076,7 @@ static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr
       // This means our CAS fails because what we wanted to store was already stored
       uint32_t FailedResult = FailedResultOurBits >> (Alignment * 8);
 
-      if constexpr (Retry) {
-        if (Tear) {
-          // If we are retrying and tearing then we can't do anything here
-          // XXX: Resolve with TME
-          return FailedResult;
-        } else {
-          // We can retry safely
-        }
-      } else {
-        // Without Retry (CAS) then we have failed regardless of tear
+      if constexpr (!Retry) {
         // CAS failed but handled successfully
         return FailedResult;
       }
@@ -1133,8 +1210,8 @@ static uint32_t DoCAS32(uint32_t DesiredSrc, uint32_t ExpectedSrc, uint64_t Addr
 
 template<bool Retry>
 static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr, CASExpectedFn<uint64_t> ExpectedFunction,
-                        CASDesiredFn<uint64_t> DesiredFunction, uint32_t* StrictSplitLockMutex) {
-  std::optional<FEXCore::Utils::SpinWaitLock::UniqueSpinMutex<uint32_t>> Lock {};
+                        CASDesiredFn<uint64_t> DesiredFunction, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
+  std::optional<FEXCore::Utils::ScopedSplitLock> Lock {};
 
   if ((Addr & 63) > 56) {
     FEXCORE_TELEMETRY_SET(TYPE_HAS_SPLIT_LOCKS, 1);
@@ -1181,29 +1258,21 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
       TmpDesired &= NegMask;
       TmpDesired |= Desired << (Alignment * 8);
 
-      uint64_t TmpExpectedLower = TmpExpected;
-      uint64_t TmpExpectedUpper = TmpExpected >> 64;
-
-      uint64_t TmpDesiredLower = TmpDesired;
-      uint64_t TmpDesiredUpper = TmpDesired >> 64;
-
-      bool Tear = false;
       if (TmpExpected == TmpActual) {
-        if (StoreCAS64(TmpExpectedUpper, TmpDesiredUpper, AddrUpper)) {
-          if (StoreCAS64(TmpExpectedLower, TmpDesiredLower, Addr)) {
-            // Stored successfully
-            return Expected;
-          } else {
-            // CAS managed to tear, we can't really solve this
-            // Continue down the path to let the guest know values weren't expected
-            Tear = true;
-            FEXCORE_TELEMETRY_SET(TYPE_CAS_64BIT_TEAR, 1);
-          }
+        uint64_t Halves[] = {static_cast<uint64_t>(TmpExpected), static_cast<uint64_t>(TmpExpected >> 64)};
+        const auto Result = StoreSplitCAS<uint64_t>(Halves, {static_cast<uint64_t>(TmpDesired), static_cast<uint64_t>(TmpDesired >> 64)},
+                                                    {static_cast<uint64_t>(Mask), static_cast<uint64_t>(Mask >> 64)}, Addr);
+        if (Result == SplitCASResult::Stored) {
+          // Stored successfully
+          return Expected;
+        }
+        if (Result == SplitCASResult::Tear) {
+          FEXCORE_TELEMETRY_SET(TYPE_CAS_64BIT_TEAR, 1);
         }
 
-        TmpExpected = TmpExpectedUpper;
+        TmpExpected = Halves[1];
         TmpExpected <<= 64;
-        TmpExpected |= TmpExpectedLower;
+        TmpExpected |= Halves[0];
       } else {
         // Mismatch up front
         TmpExpected = TmpActual;
@@ -1224,16 +1293,7 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
       // This means our CAS fails because what we wanted to store was already stored
       uint64_t FailedResult = FailedResultOurBits >> (Alignment * 8);
 
-      if constexpr (Retry) {
-        if (Tear) {
-          // If we are retrying and tearing then we can't do anything here
-          // XXX: Resolve with TME
-          return FailedResult;
-        } else {
-          // We can retry safely
-        }
-      } else {
-        // Without Retry (CAS) then we have failed regardless of tear
+      if constexpr (!Retry) {
         // CAS failed but handled successfully
         return FailedResult;
       }
@@ -1298,7 +1358,8 @@ static uint64_t DoCAS64(uint64_t DesiredSrc, uint64_t ExpectedSrc, uint64_t Addr
   }
 }
 
-static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t Expected, uint64_t Addr, uint32_t* StrictSplitLockMutex) {
+static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t Expected, uint64_t Addr,
+                                     FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   // Cross-cacheline CAS doesn't work on ARM
   // It isn't even guaranteed to work on x86
   // Intel will do a "split lock" which locks the full bus
@@ -1353,7 +1414,8 @@ static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t E
   return std::nullopt;
 }
 
-static bool RunCASAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg, uint32_t ExpectedReg, uint32_t AddressReg, uint32_t* StrictSplitLockMutex) {
+static bool RunCASAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg, uint32_t ExpectedReg, uint32_t AddressReg,
+                     FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint64_t Desired = DesiredReg == 31 ? 0 : GPRs[DesiredReg];
   uint64_t Expected = ExpectedReg == 31 ? 0 : GPRs[ExpectedReg];
   std::optional<uint64_t> Res = DoCAS(Size, Desired, Expected, GPRs[AddressReg], StrictSplitLockMutex);
@@ -1369,7 +1431,7 @@ static bool RunCASAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg, uint32_
   return true;
 }
 
-static bool HandleCASAL(uint64_t* GPRs, uint32_t Instr, uint32_t* StrictSplitLockMutex) {
+static bool HandleCASAL(uint64_t* GPRs, uint32_t Instr, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = 1 << (Instr >> 30);
 
   uint32_t DesiredReg = Instr & 0b11111;
@@ -1378,7 +1440,7 @@ static bool HandleCASAL(uint64_t* GPRs, uint32_t Instr, uint32_t* StrictSplitLoc
   return RunCASAL(GPRs, Size, DesiredReg, ExpectedReg, AddressReg, StrictSplitLockMutex);
 }
 
-static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = 1 << (Instr >> 30);
   uint32_t ResultReg = Instr & 0b11111;
   uint32_t SourceReg = (Instr >> 16) & 0b11111;
@@ -1569,7 +1631,7 @@ static bool HandleAtomicLoad(uint32_t Instr, uint64_t* GPRs, int64_t Offset, Cor
   return true;
 }
 
-static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, uint32_t* StrictSplitLockMutex) {
+static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t Size = 1 << (Instr >> 30);
 
   uint32_t DataReg = Instr & 0x1F;
@@ -1630,7 +1692,7 @@ static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, ui
   return false;
 }
 
-static uint64_t HandleCAS_NoAtomics(uintptr_t ProgramCounter, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static uint64_t HandleCAS_NoAtomics(uintptr_t ProgramCounter, uint64_t* GPRs, FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   // ARMv8.0 CAS
   // [1] ldaxrb(TMP2.W(), MemOperand(MemSrc))
   // [2] cmp (TMP2.W(), Expected.W())
@@ -1673,7 +1735,8 @@ static uint64_t HandleCAS_NoAtomics(uintptr_t ProgramCounter, uint64_t* GPRs, ui
   }
 }
 
-static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
+static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_t* GPRs,
+                                               FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex) {
   uint32_t* PC = (uint32_t*)ProgramCounter;
   uint32_t Instr = PC[0];
 
@@ -1953,7 +2016,7 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   uint32_t DataReg = Instr & 0x1F;
 
   auto CTX = static_cast<Context::ContextImpl*>(Thread->CTX);
-  uint32_t* StrictSplitLockMutex {CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr};
+  FEXCore::Utils::SplitLockMutex* StrictSplitLockMutex {CTX->Config.StrictInProcessSplitLocks ? &CTX->StrictSplitLockMutex : nullptr};
 
   if (!IsJIT) [[unlikely]] {
     if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL

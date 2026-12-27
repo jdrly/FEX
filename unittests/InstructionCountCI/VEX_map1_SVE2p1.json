@@ -16,7 +16,7 @@
       "FLAGM2",
       "FRINTTS"
     ],
-    "BinaryCacheVersion": 80
+    "BinaryCacheVersion": 81
   },
   "Instructions": {
     "vpmaddwd xmm0, xmm1, xmm2": {

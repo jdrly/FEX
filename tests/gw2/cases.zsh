@@ -5,16 +5,16 @@
 # and tests/gw2/scope-check.zsh shows what each scope runs.
 
 # Mach9's FEX smoke test (athei/mach9 smoke/fex.c), in FEX's default mode and with
-# FEX_SMCCHECKS=full, as bin/bundle-wine.sh's run_fex runs it. The limits are Mach9's, 10 and
-# 40 seconds, times four: the first JIT of a fresh process on a hosted runner.
+# FEX_SMCCHECKS=full, as bin/bundle-wine.sh's run_fex runs it. Mach9 gives each
+# run 90 seconds since v0.9.0, whose new cases need more than 20 on a hosted runner.
 smoke='wine-build smoke test: x86_64 FEX cases passed'
-check smoke-default both 40 fex.exe "$smoke"
+check smoke-default both 160 fex.exe "$smoke"
 check smoke-smcchecks-full both 160 fex.exe "$smoke" FEX_SMCCHECKS=full
 
 # The same with FEX's log on and Wine's default channels. FEX says "FEX: Using hardware TSO"
 # through __wine_dbg_output when the trap works (Source/Windows/Common/HardwareTSO.cpp), so
 # hardware-tso says whether this runner has it.
-check smoke-log both 40 fex.exe "$smoke" FEX_SILENTLOG=0 WINEDEBUG=
+check smoke-log both 160 fex.exe "$smoke" FEX_SILENTLOG=0 WINEDEBUG=
 report hardware-tso smoke-log '*FEX: Using hardware TSO*'
 
 # Which FEX ran: its version in the header of its stats object
@@ -145,7 +145,7 @@ if [[ $which == mine ]]; then slots_check slots; fi
 
 # Mach9's smoke test with the option at 16, in FEX's default mode, and at 128, with
 # FEX_SMCCHECKS=full
-check smoke-default-16 mine 40 fex.exe "$smoke" FEX_INITIALCODEBUFFERMB=16
+check smoke-default-16 mine 160 fex.exe "$smoke" FEX_INITIALCODEBUFFERMB=16
 check smoke-smcchecks-full-128 mine 160 fex.exe "$smoke" FEX_SMCCHECKS=full FEX_INITIALCODEBUFFERMB=128
 
 # The watchdog's samples (jdrly/gw2-on-mac#132). hang.exe prints one line and sleeps for good, so
@@ -184,13 +184,13 @@ if [[ $which == mine ]]; then hang_check; fi
 # doesn't know the option, and its stats slots have no trap count, so these run under mine only.
 # tso-keep says whether keep took effect: FEX logs it only when threads are switched one by one,
 # so it has to agree with hardware-tso.
-check smoke-tso-switch mine 40 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=switch
-check smoke-tso-keep mine 40 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep
+check smoke-tso-switch mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=switch
+check smoke-tso-keep mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep
 # On Depot's M4 0 to 3 of the child's protects land inside a compile with keep, and with none the
 # program fails, having checked nothing: 8 of 20 runs (jdrly/gw2-on-mac#673)
-GW2_TEST_AGAIN='wine-build smoke test: x86_64 cross_process_protect failed, line 1852: no protect of the child ran inside a call' \
+GW2_TEST_AGAIN='wine-build smoke test: x86_64 cross_process_protect failed, line 2455: no protect of the child ran inside a call' \
   check smoke-tso-keep-smcchecks-full mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep FEX_SMCCHECKS=full
-check smoke-tso-keep-log mine 40 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep FEX_SILENTLOG=0 WINEDEBUG=
+check smoke-tso-keep-log mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep FEX_SILENTLOG=0 WINEDEBUG=
 if [[ $which == mine ]]; then report tso-keep smoke-tso-keep-log '*FEX: Keeping hardware TSO across syscalls*'; fi
 
 # Four threads in a ring of fence-free queues for 10 seconds, a syscall on every pass. keep moved
@@ -296,7 +296,7 @@ if [[ $which == mine ]]; then l1lookup_check l1lookup-on on; fi
 # which the engine-like set at the end of this file turns off too.
 check singlestep both 60 singlestep.exe 'gw2 test singlestep: passed'
 check singlestep-l1lookup-off mine 60 singlestep.exe 'gw2 test singlestep: passed' FEX_DISPATCHERL1LOOKUP=0
-check smoke-l1lookup-off mine 40 fex.exe "$smoke" FEX_DISPATCHERL1LOOKUP=0
+check smoke-l1lookup-off mine 160 fex.exe "$smoke" FEX_DISPATCHERL1LOOKUP=0
 check smoke-l1lookup-off-smcchecks-full mine 160 fex.exe "$smoke" FEX_DISPATCHERL1LOOKUP=0 FEX_SMCCHECKS=full
 
 # A crash shows as one (jdrly/gw2-on-mac#132). crash.exe prints one line and writes to address 16.
@@ -361,9 +361,9 @@ check_avx_hidden() {
 }
 check_avx_hidden avx-hidden $noavx
 check_avx_hidden avx-hidden-apflg GW2_EXPECT_AES=1 FEX_HOSTFEATURES=disableavx,enableapflg,enablecrypto
-check smoke-noavx mine 40 fex.exe "$smoke" $noavx
+check smoke-noavx mine 160 fex.exe "$smoke" $noavx
 check smoke-noavx-smcchecks-full mine 160 fex.exe "$smoke" $noavx FEX_SMCCHECKS=full
-check smoke-noavx-lookups-off mine 40 fex.exe "$smoke" $noavx $lookupsoff
+check smoke-noavx-lookups-off mine 160 fex.exe "$smoke" $noavx $lookupsoff
 
 # jdrly/gw2-on-mac#343: FEX_RETURNLOOKUPOUTOFLINE, under which a return the call-return stack
 # predicts falls through to its ret and the L1 lookup for the others sits after the unit's code.
@@ -419,7 +419,7 @@ check fpcr-afp-enableafp mine 40 fpcr.exe "$fpcr" FEX_EXITFPCRCHECK=afp FEX_HOST
 exit_thunk fpcr-afp-enableafp no
 check fpcr-afp mine 40 fpcr.exe "$fpcr" FEX_EXITFPCRCHECK=afp $fpcrlog
 exit_thunk fpcr-afp yes
-check smoke-exitfpcr-afp mine 40 fex.exe "$smoke" FEX_EXITFPCRCHECK=afp
+check smoke-exitfpcr-afp mine 160 fex.exe "$smoke" FEX_EXITFPCRCHECK=afp
 
 # jdrly/gw2-on-mac#395: FEX_FOLDBRANCHPASTMARKERS, under which a compare with zero and the jz or jnz
 # after it fold into one cbz or cbnz, and a float compare's axflag into the branch, when the flags
@@ -495,7 +495,7 @@ if [[ $which == mine ]]; then report exitbell-in-fex exitbell-on "*suspends in F
 check exitbell-on-profilestats mine 90 exitbell.exe "$exitbell" $bell FEX_PROFILESTATS=1
 check exitbell-skipret mine 90 exitbell.exe "$exitbell" $skipret
 check exitbell-on-skipret mine 90 exitbell.exe "$exitbell" $bell $skipret
-check smoke-exitbell mine 40 fex.exe "$smoke" $bell
+check smoke-exitbell mine 160 fex.exe "$smoke" $bell
 # jdrly/gw2-on-mac#408, #456: FEX_INLINECALLS, under which a direct call to a callee of at most that
 # many instructions that leaves only by its ret or by calls compiles into the caller's unit;
 # FEX_INLINECALLSITES, a file of the call sites that may; and FEX_INLINERETELIDE, under which on
@@ -700,7 +700,7 @@ check suspfree-on-engine-like mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXP
 dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout
   FEX_LOOKUPCACHEUNMARKFIRST=1 $bell $memcpytailon $bittestout $copypropon $icacheon)
 enginelike=($lookupsoff)
-check smoke-default-dev mine 40 fex.exe "$smoke" $dev
+check smoke-default-dev mine 160 fex.exe "$smoke" $dev
 check smoke-smcchecks-full-engine-like mine 160 fex.exe "$smoke" $enginelike FEX_SMCCHECKS=full
 stats counters-dev mine 300 counters.exe "$counters" "$counted<1->" $dev
 if [[ $which == mine ]]; then counters_check counters-dev '<1->'; fi
@@ -840,7 +840,7 @@ check apflg-engine-like mine 90 apflg.exe "$apflg" $enginelike
 # programs whose checks don't depend on where a block starts or polls run again with it.
 # callloop.exe doesn't: its leaf inlines, and its suspends land at the loop's top.
 inlineset=($dev FEX_INLINECALLS=64 $retelide)
-check smoke-default-inline mine 40 fex.exe "$smoke" $inlineset
+check smoke-default-inline mine 160 fex.exe "$smoke" $inlineset
 check entryfault-inline mine 120 entryfault.exe "$entryfault" $inlineset
 check retlookup-inline mine 60 retlookup.exe "$retlookup" $inlineset
 check ripaddr-inline mine 60 ripaddr.exe "$ripaddr" $inlineset
@@ -863,7 +863,7 @@ apflg_active_check apflg-active-inline $inlineset
 # safe boundary), indirectcache.exe, and the core interaction programs (smoke, faults, single-step,
 # native exits, inline calls, memcpytail, folded branches, bit-test fold, copy propagation).
 suspfreeset=($dev $suspfreeon)
-check smoke-default-suspfree mine 40 fex.exe "$smoke" $suspfreeset
+check smoke-default-suspfree mine 160 fex.exe "$smoke" $suspfreeset
 check suspfree-dev mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeset
 check suspfree-inline mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $inlineset $suspfreeon
 check callloop-suspfree mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=any $suspfreeset

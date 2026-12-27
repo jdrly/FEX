@@ -182,6 +182,12 @@ private:
   bool X87StackMapLastUnknown {};
   bool X87StackMapReduced {};
 
+  // The PendingVector entries of the block for its tail, see JITCodeTail, in
+  // the first PendingVectorSize bytes, and the offset of the last one.
+  fextl::vector<uint8_t> PendingVectorData;
+  size_t PendingVectorSize {};
+  uint64_t PendingVectorOffset {};
+
   // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): sorted 4-byte instruction offsets of safe guest basic-block
   // boundaries in the unit being emitted, serialized into JITCodeTail when active.
   fextl::vector<uint32_t> SuspendSafePoints;
@@ -789,7 +795,13 @@ private:
   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
                   ARMEmitter::Register Divisor);
 
+  void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck(bool PollDoorbell = true);
+  // Whether EmitSuspendInterruptCheck emits any code, and EmitBackEdge more than
+  // a branch.
+  bool HasSuspendInterruptCheck() const;
+  // Branches to Target, which is backward, after the suspend check.
+  void EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target);
   void EmitHelperReturnSuspendCheck();
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool PollDoorbell);

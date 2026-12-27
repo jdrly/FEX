@@ -47,10 +47,11 @@ usage() {
 [[ $rounds_arg == <1-> ]] || { print -u2 "stress.zsh: <rounds> is a whole number above 0"; exit 2 }
 integer rounds=$rounds_arg
 
-# Seconds a run of each program takes on the runner (run 43471599150 on xcode-27, 2026-11-13: the
-# smoke program 4 to 5 s, counters.exe 50 to 61 s), and the limit at which run.zsh kills it as hung.
-# The first run in a FEX's prefix makes the prefix, which took about 20 s more.
-typeset -A per_run=(smoke 5 counters 60) limit=(smoke 40 counters 120)
+# Seconds a run of each program takes on the runner (counters.exe 50 to 61 s in run 43471599150 on
+# xcode-27, 2026-11-13; v0.9.0's smoke program more than 20 s on a hosted runner, by Mach9), and the
+# limit at which run.zsh kills it as hung. The first run in a FEX's prefix makes the prefix, which
+# took about 20 s more.
+typeset -A per_run=(smoke 30 counters 60) limit=(smoke 160 counters 120)
 integer prefix_secs=20
 typeset -A names=(engine "the engine's" mine mine off "mine, FEX_ENTRYHEADERLOOKUP=0 FEX_DISPATCHERL1LOOKUP=0")
 

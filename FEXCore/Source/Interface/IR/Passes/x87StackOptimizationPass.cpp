@@ -525,14 +525,15 @@ private:
   fextl::vector<Ref> MapReferenced;
   fextl::vector<Ref> KeepAtAccess;
   Ref LastAccess {};
-  static bool IsMemoryAccess(IROps Op);
   // Whether the guest instruction whose GuestOpcode is CodeNode has an op that
   // can fault. Only those get an X87StackMap.
   bool CanFault(const IRListView& IR, Ref CodeNode) const;
   // A value of the X87StackMap ops that FLD m32, FLD m64 or FILD m64 converted
   // from Source, see X87StackMapSource. FixupMapSources gives the X87StackMap
   // and X87StackKeep ops Source instead if nothing else reads the conversion,
-  // so that it stays dead code, as when FST or FISTP stores Source itself.
+  // so that it stays dead code, as when FST or FISTP stores Source itself. The
+  // integer of FILD m64 is always given in reduced precision, whose 64-bit
+  // float can't hold all of its bits.
   struct MapSource {
     Ref Value;
     Ref Source;
@@ -601,7 +602,7 @@ bool X87StackOptimization::CanFault(const IRListView& IR, Ref CodeNode) const {
       return false;
     }
     // StoreStackMem becomes a store below.
-    if (IsMemoryAccess(IROp->Op) || IROp->Op == OP_STORESTACKMEM || IROp->Op == OP_BREAK) {
+    if (IREmitter::IsMemoryAccess(IROp->Op) || IROp->Op == OP_STORESTACKMEM || IROp->Op == OP_BREAK) {
       return true;
     }
   }
@@ -617,7 +618,8 @@ void X87StackOptimization::FixupMapSources(const IRListView& IR, Ref BlockNode) 
         }
       }
     }
-    if (MapUses != Value->GetUses()) {
+    const bool LosesInteger = ReducedPrecisionMode && Kind == X87StackMapSourceInt64;
+    if (!LosesInteger && MapUses != Value->GetUses()) {
       continue;
     }
     for (auto [CodeNode, IROp] : IR.GetCode(BlockNode)) {
@@ -636,55 +638,6 @@ void X87StackOptimization::FixupMapSources(const IRListView& IR, Ref BlockNode) 
         }
       }
     }
-  }
-}
-
-bool X87StackOptimization::IsMemoryAccess(IROps Op) {
-  switch (Op) {
-  case OP_LOADMEM:
-  case OP_LOADMEMTSO:
-  case OP_LOADMEMPAIR:
-  case OP_LOADMEMX87SVEOPTPREDICATE:
-  case OP_STOREMEM:
-  case OP_STOREMEMTSO:
-  case OP_STOREMEMPAIR:
-  case OP_STOREMEMX87SVEOPTPREDICATE:
-  case OP_X87STORESINGLE:
-  case OP_VLOADVECTORMASKED:
-  case OP_VSTOREVECTORMASKED:
-  case OP_VLOADVECTORGATHERMASKED:
-  case OP_VLOADVECTORGATHERMASKEDQPS:
-  case OP_VLOADVECTORELEMENT:
-  case OP_VSTOREVECTORELEMENT:
-  case OP_VBROADCASTFROMMEM:
-  case OP_VLOADNONTEMPORAL:
-  case OP_VSTORENONTEMPORAL:
-  case OP_VSTORENONTEMPORALPAIR:
-  case OP_MEMSET:
-  case OP_MEMCPY:
-  case OP_CAS:
-  case OP_CASPAIR:
-  case OP_ATOMICSWAP:
-  case OP_ATOMICFETCHADD:
-  case OP_ATOMICFETCHSUB:
-  case OP_ATOMICFETCHAND:
-  case OP_ATOMICFETCHCLR:
-  case OP_ATOMICFETCHOR:
-  case OP_ATOMICFETCHXOR:
-  case OP_ATOMICFETCHNEG:
-  case OP_F80BCDLOAD:
-  case OP_F80BCDSTORE:
-  case OP_PUSH:
-  case OP_PUSHTWO:
-  case OP_POP:
-  case OP_POPTWO:
-  case OP_CACHELINECLEAR:
-  case OP_CACHELINECLEAN:
-  case OP_CACHELINEZERO:
-  case OP_MONOBACKPATCHERWRITE:
-  // Reads the guest code under full SMC checks, see IsCodeValidationRead.
-  case OP_VALIDATECODE: return true;
-  default: return false;
   }
 }
 
@@ -769,19 +722,26 @@ void X87StackOptimization::EmitUnknownMap() {
 void X87StackOptimization::EmitStackMap(bool Empty, Ref From, Ref To) {
   auto State = Empty ? MapState {} : CurrentMapState();
   auto& [Values, ValidMask, EmptyMask, SingleMask, Push] = State;
+  const auto AddSource = [&](Ref Value, Ref Source, X87StackMapSource Kind) {
+    const bool Known = std::any_of(MapSources.begin(), MapSources.end(), [&](const MapSource& S) { return S.Value == Value; });
+    if (Kind != X87StackMapSourceNone && !Known) {
+      MapSources.push_back({Value, Source, Kind});
+    }
+  };
   for (size_t i = 0; !Empty && !SlowPath && i < StackData.size; i++) {
     const auto& [Type, Member] = StackData.top(i);
     if (Type == StackSlot::VALID && Member.Source && Member.Source->Node != Member.StackDataNode) {
       const auto& Source = *Member.Source;
-      const auto Kind = Source.Integer                ? X87StackMapSourceInt64 :
-                        Source.Size == OpSize::i32Bit ? X87StackMapSourceF32 :
-                        Source.Size == OpSize::i64Bit ? X87StackMapSourceF64 :
-                                                        X87StackMapSourceNone;
-      const bool Known =
-        std::any_of(MapSources.begin(), MapSources.end(), [&](const MapSource& S) { return S.Value == Member.StackDataNode; });
-      if (Kind != X87StackMapSourceNone && !Known) {
-        MapSources.push_back({Member.StackDataNode, Source.Node, Kind});
-      }
+      AddSource(Member.StackDataNode, Source.Node,
+                Source.Integer                ? X87StackMapSourceInt64 :
+                Source.Size == OpSize::i32Bit ? X87StackMapSourceF32 :
+                Source.Size == OpSize::i64Bit ? X87StackMapSourceF64 :
+                                                X87StackMapSourceNone);
+    }
+  }
+  for (size_t i = 0; !Empty && SlowPath && i < Values.size(); i++) {
+    if (FlushValuesPending[i] && TopIntCache[i]) {
+      AddSource(TopValueCache[i], TopIntCache[i], X87StackMapSourceInt64);
     }
   }
 
@@ -1589,7 +1549,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         }
         continue;
       }
-      if (IsMemoryAccess(IROp->Op) && !MapReferenced.empty()) {
+      if (IREmitter::IsMemoryAccess(IROp->Op) && !MapReferenced.empty()) {
         LastAccess = CodeNode;
         KeepAtAccess = MapReferenced;
       }

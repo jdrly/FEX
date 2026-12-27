@@ -545,7 +545,17 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
           Safe = false;
           break;
         }
-        if (Fn == &OpDispatchBuilder::NOPOp || Fn == &OpDispatchBuilder::CondJUMPOp) {
+        if (Fn == &OpDispatchBuilder::NOPOp) {
+          continue;
+        }
+        if (Fn == &OpDispatchBuilder::CondJUMPOp) {
+          // Since Mach9 0.9.0 a backward conditional branch polls inside the callee too.
+          const uint64_t Target = Inst.PC + Inst.InstSize + Inst.Src[0].Literal();
+          if (!CTX->IsSuspendWithoutPollActive() &&
+              !(Relocated ? CalleeOrderLess(Block.Entry, Target) : BlockOrderLess(Block.Entry, Target))) {
+            Safe = false;
+            break;
+          }
           continue;
         }
         if (Fn == &OpDispatchBuilder::JUMPOp) {
@@ -707,6 +717,7 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     const uint64_t Site = Sites->second[0];
     Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
     auto CondJump_ = CondJump(Diff, CondClass::NEQ);
+    CondJump_.first->InlinedRet = true;
     auto Miss = CreateNewCodeBlockAtEnd();
     SetTrueJumpTarget(CondJump_, Miss);
     SetFalseJumpTarget(CondJump_, GetNewJumpBlock(Site));
@@ -725,6 +736,7 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     First = false;
     Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
     auto CondJump_ = CondJump(Diff, CondClass::EQ);
+    CondJump_.first->InlinedRet = true;
     SetTrueJumpTarget(CondJump_, GetNewJumpBlock(Site));
     auto Next = CreateNewCodeBlockAfter(GetCurrentBlock());
     SetFalseJumpTarget(CondJump_, Next);
@@ -1536,13 +1548,42 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
   auto TrueBlock = JumpTargets.find(Target);
   auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
 
+  if (TrueBlock != JumpTargets.end()) {
+    // A backward branch checks for a suspend, which resumes at the RIP of the
+    // last GuestOpcode before the check. Here that would run the LOOP again
+    // with RCX already decremented, so the branch back goes through a block
+    // that gives the target's RIP first. That block follows this one, and the
+    // CondJump leaves the loop instead, so a loop takes one branch.
+    auto CurrentBlock = GetCurrentBlock();
+    auto CondJump_ = CondJump(CondReg, CondClass::EQ);
+
+    if (FalseBlock != JumpTargets.end()) {
+      SetTrueJumpTarget(CondJump_, FalseBlock->second.BlockEntry);
+    } else {
+      auto JumpTarget = CreateNewCodeBlockAtEnd();
+      SetTrueJumpTarget(CondJump_, JumpTarget);
+      SetCurrentCodeBlock(JumpTarget);
+      StartNewBlock();
+
+      // Leave block & store the new RIP
+      ExitRelocatedPC(Op);
+    }
+
+    auto JumpTarget = CreateNewCodeBlockAfter(CurrentBlock);
+    SetFalseJumpTarget(CondJump_, JumpTarget);
+    SetCurrentCodeBlock(JumpTarget);
+    StartNewBlock();
+
+    _GuestOpcode(Target - Entry);
+    Jump(TrueBlock->second.BlockEntry);
+    return;
+  }
+
   {
     auto CondJump_ = CondJump(CondReg);
 
     // Taking branch block
-    if (TrueBlock != JumpTargets.end()) {
-      SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
-    } else {
+    {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
       SetTrueJumpTarget(CondJump_, JumpTarget);
@@ -5660,7 +5701,80 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
   }
 }
 
+void OpDispatchBuilder::KeepReplacedVectors(uint32_t Replaced) {
+  for (uint32_t Mask = Replaced; Mask; Mask &= Mask - 1) {
+    // A zero has no host register
+    const uint32_t Index = std::countr_zero(Mask);
+    Replaced &= ~(RecordedVectors[Index].State == PendingVectorState::ZERO ? 1U << Index : 0);
+  }
+
+  auto IR = ViewIR();
+  Ref Cursor = GetWriteCursor();
+  for (auto It = IR.at(Cursor); Replaced; --It) {
+    const auto [Node, IROp] = It();
+    if (IROp->Op == OP_PENDINGVECTOR) {
+      // No access read this value, so it needn't stay.
+      const auto Index = IROp->C<IROp_PendingVector>()->Index;
+      Replaced &= ~(RecordedVectors[Index].Op == Node ? 1U << Index : 0);
+    }
+    // The x87 pass makes a store of StoreStackMem, and puts what it needs for that in front.
+    if (!IsMemoryAccess(IROp->Op) && IROp->Op != OP_STORESTACKMEM) {
+      continue;
+    }
+
+    // A store reads its value itself, and writes no register before it can fault.
+    if (IROp->Op == OP_STOREMEM || IROp->Op == OP_STOREMEMPAIR || IROp->Op == OP_STOREMEMTSO) {
+      for (uint32_t Mask = Replaced; Mask; Mask &= Mask - 1) {
+        const uint32_t Index = std::countr_zero(Mask);
+        const auto ID = IR.GetID(RecordedVectors[Index].Value);
+        Replaced &= ~(IROp->Args[0].ID() == ID || IROp->Args[1].ID() == ID ? 1U << Index : 0);
+      }
+    }
+
+    SetWriteCursor(Node);
+    while (Replaced) {
+      std::array<Ref, 8> Args;
+      for (auto& Arg : Args) {
+        Arg = Replaced ? RecordedVectors[std::countr_zero(Replaced)].Value : Invalid();
+        Replaced &= Replaced - 1;
+      }
+      _X87StackKeep(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7]);
+    }
+    if (Cursor != Node) {
+      SetWriteCursor(Cursor);
+    }
+  }
+}
+
+void OpDispatchBuilder::RecordChangedVectors() {
+  const uint32_t Pending = PendingVectorMask(RegCache.Written);
+  const uint32_t Replaced = ReplacedVectors();
+  if (Replaced) {
+    KeepReplacedVectors(Replaced);
+  }
+  for (uint32_t Mask = Replaced | (Pending & ~RecordedVectorMask); Mask; Mask &= Mask - 1) {
+    const uint32_t Index = std::countr_zero(Mask);
+    const uint8_t CacheIndex = PendingVectorCacheIndex(Index);
+    auto& Recorded = RecordedVectors[Index];
+    if (!(Pending & (1U << Index))) {
+      _PendingVector(Index, PendingVectorState::STORED, Invalid());
+      RecordedVectorMask &= ~(1U << Index);
+      continue;
+    }
+
+    Recorded.Value = RegCache.Value[CacheIndex];
+    const auto Header = GetOpHeader(WrapNode(Recorded.Value));
+    const bool Zero = Header->Op == OP_LOADNAMEDVECTORCONSTANT &&
+                      Header->C<IROp_LoadNamedVectorConstant>()->Constant == NamedVectorConstant::NAMED_VECTOR_ZERO;
+    const bool Partial = RegCache.Partial & (1ULL << CacheIndex);
+    Recorded.State = Partial ? PendingVectorState::PARTIAL : Zero ? PendingVectorState::ZERO : PendingVectorState::FULL;
+    Recorded.Op = _PendingVector(Index, Recorded.State, Recorded.State == PendingVectorState::ZERO ? Invalid() : Recorded.Value);
+    RecordedVectorMask |= 1U << Index;
+  }
+}
+
 void OpDispatchBuilder::ResetWorkingList() {
+  RecordedVectorMask = 0;
   IREmitter::ReownOrClaimBuffer();
 
   JumpTargets.clear();

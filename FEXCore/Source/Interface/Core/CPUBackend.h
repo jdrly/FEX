@@ -120,12 +120,26 @@ namespace CPU {
 
       // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): if true, the tail holds
       // suspend safe-point metadata right after the RIP entries (and optional
-      // X87StackMap): vl64 CodeOnlyEnd, SubblocksEnd, JumpThunksBegin (all in
+      // PendingVector and X87StackMap entries): vl64 CodeOnlyEnd, SubblocksEnd, JumpThunksBegin (all in
       // 4-byte instructions from BlockBegin), vl64 Count, then Count delta-
       // encoded vl64 safe-point instruction offsets.
       bool HasSuspendSafePoints;
 
-      uint8_t _Pad[1];
+      // If the RIP entries are followed, before the X87StackMap entries, by the
+      // PendingVector entries: the vl64 number of spill slots of the block, the
+      // vl64 size of the entries in bytes, then for each entry
+      //   vl64 HostPCOffset, the offset from the previous entry in instructions
+      //   u8 PendingVectorHeader: the register, see IR.json, and its state
+      //   for a value: the u8 host V register or, if PendingVectorInSpillSlot is
+      //   added to the state, the vl64 number of the spill slot
+      // An entry holds for the host code from its offset up to the next one of
+      // its register. Before the first one, the context has the register.
+      bool HasPendingVectors;
+    };
+    enum PendingVectorHeader : uint8_t {
+      PendingVectorIndex = 0x1f,
+      PendingVectorStateShift = 5,
+      PendingVectorInSpillSlot = 2,
     };
     // ReconstructX87State converts each to the register slot's format: an
     // 80-bit float, or a 64-bit float with its upper half as FlushCachedRegs

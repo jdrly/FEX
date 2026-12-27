@@ -167,8 +167,9 @@ struct APFLGScratch {
 
 class DeadFlagCalculationEliminination final : public FEXCore::IR::Pass {
 public:
-  explicit DeadFlagCalculationEliminination(bool APFLG)
-    : APFLG {APFLG} { }
+  DeadFlagCalculationEliminination(bool APFLG, bool BackEdgesPoll)
+    : APFLG {APFLG}
+    , BackEdgesPoll {BackEdgesPoll} { }
 
   void Run(IREmitter* IREmit) override;
 
@@ -178,7 +179,7 @@ private:
   unsigned FlagsForCondClassType(CondClass Cond);
   template<bool kDryRun>
   [[gnu::always_inline]] bool EliminateDeadCode(IREmitter* IREmit, IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
-  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+  void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode, bool Polls);
   void FoldAndBitTest(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref ExitNode);
   CondClass X86ToArmFloatCond(CondClass X86);
   // kSolve: SolveFromNothingLive, which also narrows LoadNZCV reads and, with
@@ -193,6 +194,8 @@ private:
   // Apple APFLG: x86 PF/AF are host NZCV bits 26/27, which every host flag
   // write also writes (computing or clobbering them).
   const bool APFLG;
+  // Whether a branch back in the code checks for a suspend (Mach9 0.9.0).
+  const bool BackEdgesPoll;
   [[gnu::always_inline]] FlagInfo ClassifyAPFLG(IROp_Header* IROp, FlagInfo Info);
   FlagInfo ClassifySpecial(IROp_Header* IROp);
 
@@ -698,16 +701,17 @@ static std::optional<uint64_t> SingleBitIndex(uint64_t Constant, OpSize Size) {
   return std::countr_zero(Mask);
 }
 
-void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
+void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode, bool Polls) {
   // Skip past StoreRegisters at the end -- they don't touch flags.
   //
   // GW2 on Mac (jdrly/gw2-on-mac#395), from aurora-silicon/fex edd71e9 (MIT): Core.cpp emits a GuestOpcode marker
   // before every Jcc, since it sets RIP, and TEST invalidates AF. With FoldBranchPastMarkers the scan skips both:
   // neither emits a flag-setting instruction or changes a register. Without it a compare and a Jcc never fold.
   // With BitTestFold (jdrly/gw2-on-mac#454) the scan skips them for single-bit tests and CF bit branches only.
+  // A Jcc that polls keeps its compare: a suspend there resumes at the Jcc, which reads the flags again.
   const bool PastMarkers = FoldBranchPastMarkers();
   const bool BitFold = BitTestFold();
-  const bool SkipMarkers = PastMarkers || BitFold;
+  const bool SkipMarkers = (PastMarkers || BitFold) && !Polls;
   bool SkippedMarker = false;
   auto PrevWrap = CodeNode->Header.Previous;
   while (true) {
@@ -769,7 +773,7 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
       while (true) {
         const auto RO = CurrentIR.GetOp<IR::IROp_Header>(RmifWrap)->Op;
         if (!(RO == OP_STOREREGISTER || RO == OP_STOREPF || RO == OP_STOREAF ||
-              RO == OP_GUESTOPCODE || RO == OP_INVALIDATEFLAGS)) {
+              (SkipMarkers && (RO == OP_GUESTOPCODE || RO == OP_INVALIDATEFLAGS)))) {
           break;
         }
         RmifWrap = CurrentIR.GetNode(RmifWrap)->Header.Previous;
@@ -1201,9 +1205,18 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   // Fold compares into branches now that we're otherwise optimized. This needs
   // to run after eliminating carries etc and it needs the global flag metadata.
   // But it only needs to run once, we don't do it in the loop.
+  const bool TrackBackEdges = BackEdgesPoll && (FoldBranchPastMarkers() || BitTestFold());
+  // The JIT emits the blocks in this order.
+  fextl::vector<bool> Emitted(TrackBackEdges ? CFG.BlockMap.size() : 0);
+  auto IsBackEdge = [&](OrderedNodeWrapper Target) {
+    return TrackBackEdges && Emitted[CurrentIR.GetOp<IR::IROp_CodeBlock>(Target)->ID];
+  };
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     // Grab the jump
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    if (TrackBackEdges) {
+      Emitted[BlockIROp->ID] = true;
+    }
     auto CodeLast = CurrentIR.at(BlockIROp->Last);
     --CodeLast;
 
@@ -1214,7 +1227,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
 
       const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
       if ((FlagsOut & LiveHostFlags) == 0 && Op->FromNZCV) {
-        FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+        FoldBranch(IREmit, CurrentIR, Op, ExitNode, IsBackEdge(Op->TrueBlock) || IsBackEdge(Op->FalseBlock));
       }
 
       if (BitTestFold() && !Op->FromNZCV) {
@@ -1534,8 +1547,8 @@ void DeadFlagCalculationEliminination::PropagateCopies(IREmitter* IREmit, IRList
   }
 }
 
-fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG) {
-  return fextl::make_unique<DeadFlagCalculationEliminination>(APFLG);
+fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination(bool APFLG, bool BackEdgesPoll) {
+  return fextl::make_unique<DeadFlagCalculationEliminination>(APFLG, BackEdgesPoll);
 }
 
 } // namespace FEXCore::IR

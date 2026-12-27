@@ -75,6 +75,12 @@ Unset and `FEX_BITTESTFOLD=0` match the baseline unit for unit.
     `inline` rerun sets.
   - The core job's `asm-cuts` and `asm-inline` passes run FEX's assembly tests with `FEX_BITTESTFOLD=1`.
 
+## Since Mach9 v0.9.0
+
+Mach9 v0.9.0's FEX (`b36115475`) polls the suspend doorbell on a conditional branch back in the code,
+and the thread resumes at the `Jcc`, which reads the flags again. So the folds that skip the marker
+leave a `Jcc` with a target that is already emitted alone, as in ADR 0015.
+
 ## Evidence
 
 - jdrly/gw2-on-mac#454.

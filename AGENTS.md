@@ -4,8 +4,9 @@ This is my fork of FEX for two games on my Apple Silicon Mac, Guild Wars 2 (Stea
 and Star Wars: The Old Republic. They run in Mach9's arm64 Wine engine, where FEX translates all of
 their x86_64 code. GW2 on Mac and SWTOR on Mac share the one branch and each pins its own commit of it,
 so a change for one game may not change what the other runs (`docs/gw2/adr/0028`).
-I base the fork on athei/FEX at `a51beb137fe`, the commit Mach9 v0.8.1 was built from.
-My previous bases were `7cfbcc683c8` for 0.7.0, `597e7ccbedd` for 0.4.0 and `9d4fa4b46b1` for 0.3.1.
+I base the fork on athei/FEX at `3864e67caf0`, the commit Mach9 v0.9.0 was built from.
+My previous bases were `a51beb137fe` for 0.8.1, `7cfbcc683c8` for 0.7.0, `597e7ccbedd` for 0.4.0 and
+`9d4fa4b46b1` for 0.3.1.
 
 Its patches are written with AI. That is allowed here and nowhere upstream.
 
@@ -28,11 +29,11 @@ nothing, so the rule doesn't stop work here. What it does mean:
 - `macos-patched` and `main` mirror athei/FEX and get nothing of mine.
 - The fork has exactly athei/FEX's tags, plus lightweight tags of mine that name an engine's
   commit (`engine-0.3.1` is `9d4fa4b46b1`, `engine-0.4.0` is `597e7ccbedd`, `engine-0.7.0` is
-  `7cfbcc683c8`, `engine-0.8.1` is `a51beb137fe`). I never make an
+  `7cfbcc683c8`, `engine-0.8.1` is `a51beb137fe`, `engine-0.9.0` is `3864e67caf0`). I never make an
   annotated tag here. `git describe --abbrev=7` goes into every built file (`CMakeLists.txt`,
   `GIT_DESCRIBE_STRING`) and it reads annotated tags only, so an annotated tag of mine would
   change the build. No tag of FEX-Emu/FEX is ever fetched into the fork either. I check that
-  `git describe --abbrev=7 a51beb137fe` gives the engine's `FEX-2610-397-ga51beb1`.
+  `git describe --abbrev=7 3864e67caf0` gives the engine's `FEX-2610-413-g3864e67`.
 - The fork moves to a new athei commit only when my app moves to the Mach9 engine built from
   it. I repeat the baseline against that engine's files. I merge an
   engine move without squashing so the pinned commit stays reachable.
@@ -83,8 +84,8 @@ checks them against the engine's files:
 - the engine's commit, rebuilt, has to match the engine's two DLLs byte for byte apart from
   their link times (llvm-mingw builds them);
 - the two `.so` files are byte for byte the engine's only when the build runs on the engine's
-  runner and Xcode (`macos-26`, Xcode 26.6). It runs on macOS 27 with
-  Xcode 27.2, on Depot since 2026-12-25 and on GitHub's `xcode-27` image before that. Xcode 27's
+  runner and Xcode (`xcode-27`, Xcode 27.3). It runs on macOS 27 with
+  Xcode 27.2, on Depot since 2026-12-25 and on GitHub's `xcode-27` image before that. Xcode 27.2's
   clang isn't the engine's, so the `.so` files get a structural gate: the engine's exports, imports, libraries, `minos`,
   segments, sections and functions by name. Which functions differ in their bytes is reported,
   not failed. `RUNNER` and `XCODE_VERSION` at the top of the workflow choose both;

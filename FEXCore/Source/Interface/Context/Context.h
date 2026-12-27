@@ -6,6 +6,7 @@
 #include "Interface/Core/CPUID.h"
 #include "Interface/Core/DiskCache.h"
 #include "Interface/Core/SharedCodeBufferManager.h"
+#include "Utils/SplitLockMutex.h"
 #include <Interface/IR/IntrusiveIRList.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -160,6 +161,8 @@ public:
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
   bool IsCodeValidationRead(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const override;
   void ReconstructX87State(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs, uint64_t HostSP) override;
+  void ReconstructPendingVectors(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs,
+                                 uint64_t HostSP) override;
   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
 
@@ -213,6 +216,9 @@ public:
   }
   void SetSignalDelegator(FEXCore::SignalDelegator* SignalDelegation) override;
   void SetSyscallHandler(FEXCore::HLE::SyscallHandler* Handler) override;
+  void AbandonSplitLock() override {
+    StrictSplitLockMutex.Abandon();
+  }
   void SetThunkHandler(FEXCore::ThunkHandler* Handler) override;
 
   void SetCPUIDHostFeatures(const FEXCore::CPUID::ARMFeatureRegisters& FeatureRegs) override;
@@ -295,6 +301,15 @@ public:
   }
   bool IsSuspendWithoutPollActive() const override {
     return SuspendWithoutPollActive;
+  }
+  // Whether the JIT's suspend checks emit any code: the doorbell poll, or gdbserver's fault check.
+  bool HasSuspendInterruptCheck() const {
+#ifdef _WIN32
+    if (!SuspendWithoutPollActive) {
+      return true;
+    }
+#endif
+    return Config.NeedsPendingInterruptFaultCheck;
   }
   void SetCodeBufferRangeCallback(void (*OnAlloc)(uint64_t Begin, uint64_t End), void (*OnFree)(uint64_t Begin, uint64_t End)) override;
   bool LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, SuspendBlockInfo& Out) override;
@@ -447,7 +462,7 @@ public:
 
   FEXCore::Utils::WritePriorityMutex::Mutex CodeInvalidationMutex {};
 
-  uint32_t StrictSplitLockMutex {};
+  FEXCore::Utils::SplitLockMutex StrictSplitLockMutex {};
 
   FEXCore::HostFeatures HostFeatures;
   // CPUID depends on HostFeatures so needs to be initialized after that.
