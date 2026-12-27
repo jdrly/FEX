@@ -1480,6 +1480,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
     auto* FrontendData = GetFrontendThreadData(Thread);
     if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
+      CTX->SyncCurrentBlock(Thread, Context->Pc);
       if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
         Context::ReconstructThreadState(Context);
