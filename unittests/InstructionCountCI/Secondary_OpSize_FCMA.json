@@ -9,7 +9,7 @@
       "SVE256",
       "AFP"
     ],
-    "BinaryCacheVersion": 60
+    "BinaryCacheVersion": 81
   },
   "Instructions": {
     "addsubpd xmm0, xmm1": {
