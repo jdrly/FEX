@@ -649,7 +649,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DENABLE_ASSERTIONS=True \
             -DENABLE_VIXL_DISASSEMBLER=True -DBUILD_TESTING=True -DBUILD_THUNKS=False -DBUILD_FEXCONFIG=False
           cmake --build build --target TestHarnessRunner CodeSizeValidation asm_files 32bit_asm_files instcountci_test_files \
-            FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG
+            FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG FEXCore_Tests_FoldCFGDispatch
           ccache --show-stats
       - name: Save ccache
         if: ${{ !cancelled() }}
@@ -738,7 +738,7 @@ jobs:
           # FEXCore API tests: lookup cache unmark-before-free (jdrly/gw2-on-mac#406),
           # FEX_SUSPENDWITHOUTPOLL relocator + safe-point metadata (jdrly/gw2-on-mac#410), and
           # Apple APFLG flag state + codegen (jdrly/gw2-on-mac#397)
-          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG)\.FEXCore_Tests$'
+          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch)\.FEXCore_Tests$'
           # Verify FEX_HOSTFEATURES=enableapflg gracefully falls back on non-Apple Linux arm64
           suite asm-apflg-fallback 'Flags/(AF_negative_imm|APFLG_loop_passthrough|APFLG_repe_cmps)\.asm$' FEX_HOSTFEATURES=disablesve,disableafp,enableapflg
           LC_ALL=C sort "$out"/*.failed >"$out/failures"

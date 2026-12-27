@@ -40,6 +40,9 @@ past the buffer in code that is off by default. The rules place `b1c21f77622` (#
 `ea432e9c332` (#59), with a new one for `.depot/`. The series builds into 35 commits for 32 topics,
 and its tree and its replay onto `a51beb137fe` are both `gw2-on-mac`'s at `ea432e9c332`.
 
+`ecb135ecfb9` (#61) is under `suspend-no-poll`, for the constants it takes out of `SuspendRelocator.h`.
+The rules place its other files but the API tests, which come along.
+
 ## After Mach9 v0.7.0
 
 For jdrly/gw2-on-mac#533 I harden `FEX_INLINECALLS_SMALL`, broaden `FEX_INLINECALLS_FALLTHROUGH`
@@ -587,6 +590,7 @@ e7145e471b2afb121b769628b63cd37060f82292 inline-calls
 81de038091c9a5fa4c42d4f61e667098b815714d tight-cas
 3a50dd442e2a13c7c4bfdc131e0b318176dd5842 inline-calls
 361851d84d3dbb2c2cd31388f220672332353168 disk-cache-memory
+ecb135ecfb9685a87a10323702e82fce83858ed7 suspend-no-poll
 ```
 
 ```series-rules

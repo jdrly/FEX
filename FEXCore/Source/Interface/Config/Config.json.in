@@ -988,6 +988,16 @@
           "The guard compares the target against the link record's guest address and falls back to the out-of-line L1 lookup on a miss."
         ]
       },
+      "FoldCFGDispatch": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A 64-bit call or jump through its image's Control Flow Guard dispatch slot goes straight to rax while the slot",
+          "holds the image's own `jmp rax` thunk. The slot is still loaded and compared each time. Off for a block compiled",
+          "for single-stepping, with SMCChecks=full, and with the disk cache or code caching."
+        ]
+      },
       "SuspendWithoutPoll": {
         "Type": "bool",
         "Default": "false",
