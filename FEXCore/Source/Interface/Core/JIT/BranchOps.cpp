@@ -210,6 +210,45 @@ DEF_OP(ExitFunction) {
       return;
     }
 
+    if (CTX->Config.IndirectCallCache() && !CTX->CodeCache.EnableCodeCaching && !RequiresFarARM64Jumps && !EmitCheckTF &&
+        (Op->Hint == IR::BranchHint::Call || Op->Hint == IR::BranchHint::IndirectJump)) {
+      // GW2 on Mac (jdrly/gw2-on-mac#394): guarded direct call or jump armed once on its first x86 target.
+      // The inline guard is never patched by arming: Record->GuestRIP starts at ~0ULL so the first execution
+      // misses to LookupLabel, which starts as `b ArmLabel` and is patched to `nop` (CMODX-safe B -> NOP).
+      auto& Site = PendingIndirectSites.emplace_back();
+      Site.RipReg = RipReg;
+      Site.GuestEntryOffset = DebugData->GuestOpcodes.empty() ? 0 : DebugData->GuestOpcodes.back().GuestEntryOffset;
+      Site.IsCall = Op->Hint == IR::BranchHint::Call;
+
+      ldr(TMP1, &Site.GuestRIPLabel);
+      sub(TMP1, TMP1, RipReg.X());
+      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Site.LookupLabel);
+
+      if (Site.IsCall) {
+        ARMEmitter::ForwardLabel l_CallReturn;
+        if (!Op->CallReturnBlock.IsInvalid()) {
+          auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+          auto* ReturnTarget = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+          PendingCallReturnTargetLabel = ReturnTarget;
+          Site.CallReturnAddressReg = CallReturnAddressReg;
+          Site.CallReturnTarget = ReturnTarget;
+          (void)adr(TMP1, &l_CallReturn);
+          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+          Site.CallerAddress = GetCursorAddress<uint64_t>();
+          bl_OrRestart(&Site.ThunkLabel);
+        } else {
+          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+          Site.CallerAddress = GetCursorAddress<uint64_t>();
+          b_OrRestart(&Site.ThunkLabel);
+        }
+        (void)Bind(&l_CallReturn);
+      } else {
+        Site.CallerAddress = GetCursorAddress<uint64_t>();
+        b_OrRestart(&Site.ThunkLabel);
+      }
+      return;
+    }
+
     if (Op->Hint == IR::BranchHint::Return) {
       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
