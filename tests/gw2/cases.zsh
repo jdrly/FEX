@@ -653,6 +653,17 @@ icacheon=FEX_INDIRECTCALLCACHE=1
 check indirectcache both 120 indirectcache.exe "$indirectcache"
 check indirectcache-on mine 120 indirectcache.exe "$indirectcache" $icacheon
 
+# FEX_FOLDCFGDISPATCH, under which a call or a tail jump through the image's Control Flow Guard
+# dispatch slot goes straight to rax while the slot holds the image's `jmp rax`. cfgdispatch.exe
+# (tests/gw2/cfgdispatch.c) tests x86 and native ARM64EC targets, a target that faults, single-step,
+# and another slot value and other thunk code between two calls. Off under both FEXes, on under mine,
+# alone and with the indirect call cache, which then arms each site on its own target.
+cfgdispatch='gw2 test cfgdispatch: passed'
+cfgfoldon=FEX_FOLDCFGDISPATCH=1
+check cfgdispatch both 60 cfgdispatch.exe "$cfgdispatch"
+check cfgdispatch-on mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon
+check cfgdispatch-on-indirectcache mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon $icacheon
+
 # jdrly/gw2-on-mac#410: FEX_SUSPENDWITHOUTPOLL, under which the ARM64EC JIT emits no doorbell poll
 # at block entries, backward jumps or inlined loop headers, and FEXUnixLib wraps Wine's SIGUSR1
 # handler to advance interrupted JIT threads out-of-line to the next guest basic-block boundary.
@@ -869,5 +880,6 @@ check memcpytail-suspfree mine 60 memcpytail.exe "$memcpytail" $suspfreeset
 check bittestfold-suspfree mine 60 bittestfold.exe "$bittestfold" $suspfreeset
 check copyprop-suspfree mine 60 copyprop.exe "$copyprop" $suspfreeset
 check indirectcache-suspfree mine 120 indirectcache.exe "$indirectcache" $suspfreeset
+check cfgdispatch-suspfree mine 60 cfgdispatch.exe "$cfgdispatch" $suspfreeset $cfgfoldon
 check apflg-suspfree mine 90 apflg.exe "$apflg" GW2_APFLG_LOOP_INFINITE=1 $suspfreeset $apflgon
 apflg_active_check apflg-active-suspfree $suspfreeset

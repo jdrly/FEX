@@ -297,6 +297,28 @@ DEF_OP(ExitFunction) {
   }
 }
 
+DEF_OP(CFGDispatchTarget) {
+  const auto Op = IROp->C<IR::IROp_CFGDispatchTarget>();
+  const auto Dst = GetReg(Node);
+  const auto Slot = GetReg(Op->Slot);
+  const auto Target = GetReg(Op->Target);
+  ARMEmitter::ForwardLabel Done;
+
+  // Dst can share a register with any source, so the compare comes before the first write
+  sub(ARMEmitter::Size::i64Bit, TMP1, Slot, GetReg(Op->Thunk));
+  if (Dst == Target) {
+    cbz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Done);
+    mov(ARMEmitter::Size::i64Bit, Dst, Slot);
+  } else {
+    if (Dst != Slot) {
+      mov(ARMEmitter::Size::i64Bit, Dst, Slot);
+    }
+    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Done);
+    mov(ARMEmitter::Size::i64Bit, Dst, Target);
+  }
+  BindOrRestart(&Done);
+}
+
 DEF_OP(Jump) {
   const auto Op = IROp->C<IR::IROp_Jump>();
 
