@@ -269,6 +269,7 @@ namespace CPU {
 
   CPUBackend::CPUBackend(SharedCodeBufferManager& SharedCodeBuffers, FEXCore::Core::InternalThreadState* ThreadState)
     : EntryHeaderLookup(FEXCore::Config::Get_ENTRYHEADERLOOKUP() && !FEXCore::Config::Get_ENABLECODECACHINGWIP())
+    , TrackBlockStarts(EntryHeaderLookup || (ThreadState->CTX && ThreadState->CTX->IsSuspendWithoutPollActive()))
     , ThreadState(ThreadState)
     , SharedCodeBuffers(SharedCodeBuffers) {
 
@@ -358,7 +359,7 @@ namespace CPU {
   }
 
   uint64_t CPUBackend::FindBlockHeader(uintptr_t HostPC) const {
-    if (!EntryHeaderLookup) {
+    if (!TrackBlockStarts) {
       return 0;
     }
 

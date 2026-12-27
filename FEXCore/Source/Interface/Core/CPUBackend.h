@@ -118,6 +118,13 @@ namespace CPU {
       // the context as it is, so no reconstruction is worse than none.
       bool HasX87StackMap;
 
+      // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): if true, the tail holds
+      // suspend safe-point metadata right after the RIP entries (and optional
+      // PendingVector and X87StackMap entries): vl64 CodeOnlyEnd, SubblocksEnd, JumpThunksBegin (all in
+      // 4-byte instructions from BlockBegin), vl64 Count, then Count delta-
+      // encoded vl64 safe-point instruction offsets.
+      bool HasSuspendSafePoints;
+
       // If the RIP entries are followed, before the X87StackMap entries, by the
       // PendingVector entries: the vl64 number of spill slots of the block, the
       // vl64 size of the entries in bytes, then for each entry
@@ -128,8 +135,6 @@ namespace CPU {
       // An entry holds for the host code from its offset up to the next one of
       // its register. Before the first one, the context has the register.
       bool HasPendingVectors;
-
-      uint8_t _Pad[1];
     };
     enum PendingVectorHeader : uint8_t {
       PendingVectorIndex = 0x1f,
@@ -200,8 +205,11 @@ namespace CPU {
     // FEX_ENTRYHEADERLOOKUP, off while EnableCodeCachingWIP is on: the blocks of a mapped code cache file are in no
     // CodeBuffer's index, so their entry points keep storing the header.
     const bool EntryHeaderLookup;
+    // Whether CodeBuffer tracks block starts for FindBlockHeader: EntryHeaderLookup, or FEX_SUSPENDWITHOUTPOLL
+    // (jdrly/gw2-on-mac#410), which looks up a target block by host PC even when FEX_ENTRYHEADERLOOKUP=0.
+    const bool TrackBlockStarts;
 
-    // With EntryHeaderLookup, the start of the block (its JITCodeHeader) that HostPC lies in, from the code buffers'
+    // With TrackBlockStarts, the start of the block (its JITCodeHeader) that HostPC lies in, from the code buffers'
     // block indexes, or 0. Always 0 without it.
     uint64_t FindBlockHeader(uintptr_t HostPC) const;
 
