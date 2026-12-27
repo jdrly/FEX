@@ -495,5 +495,6 @@ private:
 
   FEX_CONFIG_OPT(DynamicL1Cache, DYNAMICL1CACHE);
   FEX_CONFIG_OPT(DisableL2Cache, DISABLEL2CACHE);
+  FEX_CONFIG_OPT(UnmarkFirst, LOOKUPCACHEUNMARKFIRST);
 };
 } // namespace FEXCore

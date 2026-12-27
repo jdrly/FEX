@@ -76,8 +76,15 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 }
 
 LookupCache::~LookupCache() {
-  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(CacheBase), TotalCacheSize);
-  ctx->SyscallHandler->UnmarkOvercommitRange(CacheBase, TotalCacheSize);
+  if (UnmarkFirst()) {
+    // While the range is still reserved. Once it is freed, a lookup cache that another thread creates can get the same
+    // addresses and mark them, and a later unmark would remove that mark (jdrly/gw2-on-mac#406).
+    ctx->SyscallHandler->UnmarkOvercommitRange(CacheBase, TotalCacheSize);
+    FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(CacheBase), TotalCacheSize);
+  } else {
+    FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(CacheBase), TotalCacheSize);
+    ctx->SyscallHandler->UnmarkOvercommitRange(CacheBase, TotalCacheSize);
+  }
 
   // No need to free BlockLinks map.
   // These will get freed when their memory allocators are deallocated.
