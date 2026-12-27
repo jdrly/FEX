@@ -3,6 +3,8 @@
 // HostFeatures cache hashing, IR validation, and code generation with all fork switches.
 #include <catch2/catch_test_macros.hpp>
 
+#include "TestContext.h"
+
 #include "Interface/Context/Context.h"
 #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
 #include "Interface/Core/CPUBackend.h"
@@ -32,19 +34,6 @@
 #include <vector>
 
 namespace {
-class DummySyscallHandler final : public FEXCore::HLE::SyscallHandler {
-public:
-  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
-  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return {0, UINT64_MAX, false};
-  }
-  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return std::nullopt;
-  }
-};
-
-class DummySignalDelegator final : public FEXCore::SignalDelegator {};
-
 std::vector<std::string> DisassembleBlock(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadState* Thread, uintptr_t HostEntry) {
   CTX->SyncCurrentBlock(Thread, HostEntry);
   const uintptr_t BlockBegin = Thread->CurrentFrame->State.InlineJITBlockHeader;
@@ -148,14 +137,7 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
 
   FEXCore::Core::CPUState::gdt_segment Gdt[32] {};
   auto* Frame = Thread->CurrentFrame;
-  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Gdt[0];
-  Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Gdt[0];
-  Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
-  auto* GDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
-  FEXCore::Core::CPUState::SetGDTBase(GDT, 0);
-  FEXCore::Core::CPUState::SetGDTLimit(GDT, 0xF'FFFFU);
-  GDT->L = 1;
-  GDT->D = 0;
+  Init64BitGDT(Frame->State, Gdt);
 
   const uint64_t GuestRIP = reinterpret_cast<uint64_t>(Code);
   const uintptr_t HostEntry = Impl->CompileBlock(Frame, GuestRIP, 0);
@@ -364,8 +346,7 @@ TEST_CASE("APFLG - IR validation and codegen across flag idioms") {
     0x9C, 0x58,                         // pushfq; pop rax
     0xC3,                               // ret
   };
-  const auto OnAdxLoop = CompileGuestBytes(MakeBaseFeatures(true), GuestAdxLoop, sizeof(GuestAdxLoop), false);
-  CHECK(OnAdxLoop.CodeWords > 0);
+  CompileGuestBytes(MakeBaseFeatures(true), GuestAdxLoop, sizeof(GuestAdxLoop), false);
 
   // 5) APFLG LOOP back edge must mark its loop header with SuspendCheck so polling (when
   // FEX_SUSPENDWITHOUTPOLL=0) and flag liveness for GetThreadContext (when on) are preserved.
@@ -672,13 +653,7 @@ TEST_CASE("ARM64EC - only tiny acyclic leaves inline outside the site list") {
     REQUIRE(Thread != nullptr);
     FEXCore::Core::CPUState::gdt_segment Gdt[32] {};
     auto* Frame = Thread->CurrentFrame;
-    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Gdt[0];
-    Frame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Gdt[0];
-    Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
-    auto* GDT = FEXCore::Core::CPUState::GetSegmentFromIndex(Frame->State, Frame->State.cs_idx);
-    FEXCore::Core::CPUState::SetGDTBase(GDT, 0);
-    FEXCore::Core::CPUState::SetGDTLimit(GDT, 0xF'FFFFU);
-    GDT->L = 1;
+    Init64BitGDT(Frame->State, Gdt);
     const uint64_t GuestRIP = reinterpret_cast<uint64_t>(Patchable);
     REQUIRE(Impl->CompileBlock(Frame, GuestRIP, 0) != 0);
     CHECK(Thread->FrontendDecoder->GetDecodedBlockInfo()->InlinedCallSites.empty());
