@@ -114,6 +114,9 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
   }
 
   FEX::FetchHostFeatures(Features, HostFeatures, IsWine, CTR, MIDR);
+  if (!HostFeatures.SupportsAVX()) {
+    HostFeatures.SupportsAES256 = false;
+  }
 
   // Force-disable SVE until wine/windows gain support for SVE context save/restore
   HostFeatures.ProcessFeatures.SupportsSVE128 = false;
