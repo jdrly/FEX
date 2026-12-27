@@ -229,7 +229,7 @@ programs() {
   curl -fsSL --retry 3 -o "$dir/fex.c" "https://raw.githubusercontent.com/athei/mach9/$MACH9_COMMIT/smoke/fex.c"
   print "$FEX_SMOKE_SHA256  $dir/fex.c" | shasum -a 256 -c
   # as Mach9's check_fex_runs builds it
-  "$cc" -O2 -o "$dir/fex.exe" "$dir/fex.c"
+  "$cc" -O2 -o "$dir/fex.exe" "$dir/fex.c" -lws2_32
   for c in "$@"; do "$cc" -O2 -Wall -Werror -o "$dir/${c:t:r}.exe" "$c"; done
   # FEX's arm64 path in SHMStats.h; CMake sets ARCHITECTURE_arm64 for FEX's own builds
   /usr/bin/clang++ -std=c++20 -O2 -Wall -Werror -DARCHITECTURE_arm64 -o "$dir/fexstats" "$SRC/tests/gw2/native/fexstats.cpp" \
