@@ -122,7 +122,8 @@ namespace CPU {
       // suspend safe-point metadata right after the RIP entries (and optional
       // PendingVector and X87StackMap entries): vl64 CodeOnlyEnd, SubblocksEnd, JumpThunksBegin (all in
       // 4-byte instructions from BlockBegin), vl64 Count, then Count delta-
-      // encoded vl64 safe-point instruction offsets.
+      // encoded vl64 safe-point instruction offsets and as many delta-encoded
+      // vl64 guest offsets from RIP, of the guest blocks they start.
       bool HasSuspendSafePoints;
 
       // If the RIP entries are followed, before the X87StackMap entries, by the

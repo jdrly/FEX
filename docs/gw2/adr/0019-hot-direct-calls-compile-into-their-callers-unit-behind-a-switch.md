@@ -123,6 +123,10 @@ below them, and the stale entries wait under the new calls. One case gets worse:
 replaces its own return address on the stack and returns. Its entry used to go with the miss, and
 its caller's return then hit. Now the entry stays on top, and every return below it misses. Compiled code doesn't do that; hand-written trampolines can.
 
+A call whose return address has no entry point in the unit, as the ordinary call after a native leaf refuses
+(ADR 0033), used to push an entry of two zeros for its return to pop. That entry matches nothing, so with a miss put
+back it would stay for good. With inlining on such a call pushes nothing.
+
 A throw from an inlined callee caught in its caller leaves the stack right: the call pushed nothing
 the catch would have to discard. Without inlining that case leaves a stale entry.
 

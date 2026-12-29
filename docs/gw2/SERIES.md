@@ -667,6 +667,7 @@ ee817f00a86a6ede9237c32d507a3ea98f39e5b0 suspend-no-poll
 7deba23ae3735e2b8ddaf6116c682a55153fcdd6 back-edge-resume
 c5a5a0c66dc792995d25d1773bb57b686d010ee7 block-map
 32f1888d5a6f50159c425d2123f4ee2cbc753434 slot-and-scalars
+353a43032ab45c20c3f45f1e7cc6aaaa838f89a8 native-leaves
 ```
 
 ```series-rules
@@ -720,6 +721,7 @@ cfg-fold
 back-edge-resume
 block-map
 slot-and-scalars
+native-leaves
 engine-pins
 ```
 
@@ -764,6 +766,7 @@ cfg-fold Indirect calls: A call through the CFG dispatch slot goes straight to r
 back-edge-resume Suspend: A back-edge that polls keeps what its resume needs
 block-map Diagnostics: An offline map says which guest code a host address held, behind a switch
 slot-and-scalars JIT: Skip the CFG slot's reload and the scalar inserts that change nothing, behind two switches
+native-leaves JIT: Run my own bodies of 17 short engine functions, behind a switch
 engine-pins Engine pins: Keep the Mach9 v0.9.0 listings and my probes at my disk cache version
 ```
 

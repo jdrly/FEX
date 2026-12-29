@@ -1226,6 +1226,41 @@ TEST_CASE("NativeLeafCalls - a leaf that refuses leaves the call to the function
   }
 }
 
+TEST_CASE("NativeLeafCalls - calls that refuse leave nothing behind on the call-return stack") {
+  const auto Inlining = GENERATE(as<Options> {}, Options {}, Options {{CONFIG_INLINECALLS, "256"}}, Options {{CONFIG_INLINECALLS_SMALL, "16"}},
+                                 Options {{CONFIG_INLINECALLS, "256"}, {CONFIG_INLINECALLS_SMALL, "16"}});
+  const auto IndirectCallCache = GENERATE("0", "1");
+  const auto OutOfLine = GENERATE("0", "1");
+  const auto How = GENERATE(Via::Slot, Via::Stub);
+  CAPTURE(Inlining.size(), IndirectCallCache, OutOfLine, static_cast<int>(How));
+  auto Set = On;
+  Set.insert(Set.end(), Inlining.begin(), Inlining.end());
+  Set.emplace_back(CONFIG_INDIRECTCALLCACHE, IndirectCallCache);
+  Set.emplace_back(CONFIG_RETURNLOOKUPOUTOFLINE, OutOfLine);
+  Guest G {Set};
+  G.Put(DATA + 0x100, CriticalSection {.LockCount = 0, .RecursionCount = 1, .OwningThread = THREAD_ID + 4});
+  G.PutCaller(TEXT, "EnterCriticalSection", How);
+  REQUIRE(G.HasLeaf(TEXT));
+  // r9 calls of the caller, through r8 as an inlined caller has no leaf calls
+  constexpr uint64_t Loop = TEXT + 0x100;
+  G.PutCode(Loop, {0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28
+                   0x41, 0xFF, 0xD0,              // call r8
+                   0x41, 0x83, 0xE9, 0x01,        // sub r9d, 1
+                   0x75, 0xF7,                    // jnz to the call
+                   0x48, 0x83, 0xC4, 0x28, 0xC3}); // add rsp, 0x28; ret
+
+  const auto Depth = [&](uint64_t Calls) {
+    const auto R = G.Run(Loop, {G.Address(DATA + 0x100), 0, G.Address(TEXT), Calls});
+    CHECK(!R.Fault);
+    CHECK(R.Ordinary == Calls);
+    CHECK(R.Kept);
+    return G.State().callret_sp;
+  };
+  const uint64_t Once = Depth(1);
+  CHECK(Depth(2) == Once);
+  CHECK(Depth(200) == Once);
+}
+
 TEST_CASE("NativeLeafCalls - every other call is the ordinary one") {
   const std::pair<const char*, std::function<void(Guest&)>> Changes[] = {
     {"nothing", {}},
@@ -1412,6 +1447,45 @@ TEST_CASE("NativeLeafCalls - a suspend's copy of the call comes back to the copy
   CHECK(Trap->OrigPC == Call);
   // HandleSuspendXOLTrap makes this the leaf's lr
   CHECK(Copy.LookupOrigPC(NativeLeaves::CallSite(Trap->ScratchNextPC)) == Call);
+}
+
+TEST_CASE("NativeLeafCalls - a suspend that waited for a leaf goes on through its refusal to the function") {
+  using namespace FEX::Windows::SuspendRelocator;
+  const auto How = GENERATE(Via::Slot, Via::Stub);
+  Guest G {On};
+  G.Context().SetSuspendWithoutPollActive(true);
+  G.PutCaller(TEXT, "sqrtf", How);
+  REQUIRE(G.HasLeaf(TEXT));
+  CHECK(G.Run(TEXT, {}, {V128 {std::bit_cast<uint32_t>(-1.0f)}}).Ordinary == 1);
+
+  // The leaf must not run again, so the code after it is no safe point: Module.cpp copies it to run out of line, up to
+  // where it leaves the unit
+  FEXCore::Context::Context::SuspendBlockInfo Info;
+  REQUIRE(G.Context().LookupSuspendBlockInfo(G.ThreadState(), G.LastLR, Info));
+  CHECK(!Info.IsAtSafePoint);
+  uint64_t Begin {}, End {};
+  REQUIRE(ComputeWindow(G.LastLR, Info.CodeBegin, Info.SubblocksEnd, Info.SafePoints, Begin, End));
+  alignas(64) static uint8_t Scratch[kScratchBufferSize];
+  RelocateResult Copy;
+  REQUIRE(RelocateWindow(G.LastLR, Begin, End, Info.SafePoints, Scratch, sizeof(Scratch), Mode::Suspend, 0x100, Copy));
+
+  const auto RefusedAt = [](uint64_t PC) {
+    const auto* const Branch = reinterpret_cast<const vixl::aarch64::Instruction*>(PC);
+    REQUIRE(Branch->IsCondBranchImm());
+    return reinterpret_cast<uint64_t>(Branch->GetImmPCOffsetTarget());
+  };
+  const uint64_t Refused = RefusedAt(G.LastLR);
+  CHECK(!FEX::Windows::SuspendRelocator::detail::ContainsSorted(Info.SafePoints, Refused));
+  CHECK(Copy.LookupOrigPC(RefusedAt(Copy.ScratchEntryPC)) == Refused);
+  // The linker makes the direct call a plain branch, as its return is unknown
+  const auto Kind = How == Via::Slot ? TrapKind::IndirectCall : TrapKind::DirectBranch;
+  const auto Exit = std::ranges::find_if(Copy.Traps, [&](const auto& Trap) { return Trap.OrigPC >= Refused && Trap.Kind == Kind; });
+  REQUIRE(Exit != Copy.Traps.end());
+  if (How == Via::Stub) {
+    REQUIRE(G.Context().LookupSuspendBlockInfo(G.ThreadState(), Exit->TargetHostPC, Info));
+    CHECK(Info.IsAtSafePoint);
+    CHECK(Info.SafePointRIP == G.Address(STUBS + 32 * Guest::Index("sqrtf")));
+  }
 }
 
 TEST_CASE("NativeLeaves - the exports of an image that isn't what it seems") {

@@ -652,6 +652,14 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
     }
   }
 
+  int64_t GuestOffset = 0;
+  for (int64_t i = 0; Valid && i < SafePointCount; ++i) {
+    GuestOffset += Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64::Decode(Bytes); }, 9).Integer;
+    if (Valid && Out.SafePoints[i] == HostPC) {
+      Out.SafePointRIP = InlineTail->RIP + GuestOffset;
+    }
+  }
+
   return Valid;
 }
 

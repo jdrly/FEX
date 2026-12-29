@@ -1430,7 +1430,14 @@ static bool CompleteSafePointSuspend(const ThreadCPUArea CPUArea, FEXCore::Core:
 
   const auto& Config = SignalDelegator->GetConfig();
   auto& State = Thread->CurrentFrame->State;
-  State.rip = UseExplicitGuestRIP ? ExplicitGuestRIP : CTX->RestoreRIPFromHostPC(Thread, TargetHostPC);
+  if (UseExplicitGuestRIP) {
+    State.rip = ExplicitGuestRIP;
+  } else {
+    // The RIP entries map a host PC to the last guest instruction there, which can be past the start of the block
+    FEXCore::Context::Context::SuspendBlockInfo Info;
+    const bool AtSafePoint = CTX->LookupSuspendBlockInfo(Thread, TargetHostPC, Info) && Info.IsAtSafePoint;
+    State.rip = AtSafePoint ? Info.SafePointRIP : CTX->RestoreRIPFromHostPC(Thread, TargetHostPC);
+  }
 
   for (size_t i = 0; i < Config.SRAGPRCount; i++) {
     State.gregs[i] = NativeContext.X[Config.SRAGPRMapping[i]];
