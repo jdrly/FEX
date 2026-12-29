@@ -566,7 +566,6 @@ static uint64_t GetBlockMapTicks() {
 #endif
 }
 
-// Sizes and maps the new, empty file
 static void* MapBlockMapFile(int FD, uint64_t Capacity, uint64_t MinAddress) {
   // The file is sparse, and a store to a page the disk has no room for raises SIGBUS. So leave the map off when space is
   // short, with as much again to spare for what else is written meanwhile.
@@ -595,10 +594,10 @@ static NTSTATUS FEXUnixLib_OpenBlockMapHandler(void* _Args) {
 
   // With a slash at its end, O_NOFOLLOW would follow a link
   std::string Directory = Args->Directory;
-  while (Directory.ends_with('/')) {
+  while (!Directory.empty() && Directory.back() == '/') {
     Directory.pop_back();
   }
-  if (!Directory.starts_with('/')) {
+  if (Directory.empty() || Directory.front() != '/') {
     return STATUS_INTERNAL_ERROR;
   }
 

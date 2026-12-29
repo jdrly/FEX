@@ -50,6 +50,8 @@ void Append(const Record& Rec, std::span<const uint8_t> Payload) {
   }
 
   const uint64_t Length = (sizeof(FexBmapRecordHeader) + Payload.size() + 7) & ~7ULL;
+  // Before the reservation: a thread killed in this Unix call would leave a record without a commit, where decoders stop
+  const uint64_t Now = Ticks();
   const uint64_t Position = Map->cursor.fetch_add(Length, std::memory_order_acq_rel);
   if (Position >= Map->capacity || Length > Map->capacity - Position) {
     Drop(Map);
@@ -58,7 +60,7 @@ void Append(const Record& Rec, std::span<const uint8_t> Payload) {
 
   uint8_t* Destination = reinterpret_cast<uint8_t*>(Map) + Position;
   auto* Header = reinterpret_cast<FexBmapRecordHeader*>(Destination);
-  Header->ticks = Ticks();
+  Header->ticks = Now;
   Header->addr0 = Rec.Addr0;
   Header->addr1 = Rec.Addr1;
   Header->kind = Rec.Kind;

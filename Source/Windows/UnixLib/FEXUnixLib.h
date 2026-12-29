@@ -176,7 +176,6 @@ struct FEXUnixLib_OpenBlockMapArgs {
   uint64_t Capacity;
   // The mapping must start at or above this address
   uint64_t MinAddress;
-  // Out, as are all below
   void* Base;
   uint64_t StartTicks;
   uint32_t PID;

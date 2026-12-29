@@ -1867,6 +1867,9 @@ static std::optional<size_t> ValidateRIPEntries(std::span<const uint8_t> Data, u
 static void AppendCopiedBlock(uint32_t LifetimeID, const uint8_t* BlockBegin, size_t Size) {
   CPUBackend::JITCodeHeader Header;
   CPUBackend::JITCodeTail Tail;
+  if (Size < sizeof(Header)) {
+    return;
+  }
   memcpy(&Header, BlockBegin, sizeof(Header));
   const uint64_t TailOffset = Header.OffsetToBlockTail;
   if (TailOffset + sizeof(Tail) > Size) {

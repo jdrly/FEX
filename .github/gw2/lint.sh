@@ -31,9 +31,11 @@ python3 -I .github/gw2/prune.py selftest
 python3 -I .github/gw2/prune.py .github/gw2/protected-pins.txt </dev/null
 tests/gw2/run-check.zsh
 tests/gw2/scope-check.zsh
-# FEX_BLOCKMAP_DIR's writer and file, which need nothing else of FEX
+# FEX_BLOCKMAP_DIR's writer and file, which need nothing else of FEX. FEXUnixLib's own CMakeLists.txt
+# sets no standard, and Apple's clang then takes C++17.
+"${CXX:-c++}" -std=c++17 -O2 -Wall -Werror -c -o "$tmp/FEXUnixLib.o" Source/Windows/UnixLib/FEXUnixLib.cpp
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Werror -pthread -IFEXCore/include -IFEXCore/Source -ISource/Windows -o "$tmp/blockmap" \
-  tests/gw2/native/blockmap.cpp FEXCore/Source/Utils/BlockMap.cpp Source/Windows/UnixLib/FEXUnixLib.cpp
+  tests/gw2/native/blockmap.cpp FEXCore/Source/Utils/BlockMap.cpp "$tmp/FEXUnixLib.o"
 mkdir "$tmp/blockmaps"
 "$tmp/blockmap" "$tmp/blockmaps"
 python3 -I .github/gw2/series.py
