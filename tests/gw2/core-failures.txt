@@ -1,3 +1,0 @@
-instcountci-numbers unittests/InstructionCountCI/FlagM/x87-HalfLife.json
-instcountci-numbers unittests/InstructionCountCI/FlagM/x87.json
-instcountci-numbers unittests/InstructionCountCI/x87.json

@@ -143,9 +143,8 @@ slots_check() {
 stats slots mine 120 slots.exe 'gw2 test slots: passed' 'thread <->: *'
 if [[ $which == mine ]]; then slots_check slots; fi
 
-# Mach9's smoke test with the option at 16, in FEX's default mode, and at 128, with
-# FEX_SMCCHECKS=full
-check smoke-default-16 mine 160 fex.exe "$smoke" FEX_INITIALCODEBUFFERMB=16
+# Mach9's smoke test with the option at 128 and FEX_SMCCHECKS=full. 16 is the default, which
+# smoke-default runs
 check smoke-smcchecks-full-128 mine 160 fex.exe "$smoke" FEX_SMCCHECKS=full FEX_INITIALCODEBUFFERMB=128
 
 # The watchdog's samples (jdrly/gw2-on-mac#132). hang.exe prints one line and sleeps for good, so
@@ -183,9 +182,7 @@ if [[ $which == mine ]]; then hang_check; fi
 # jdrly/gw2-on-mac#113: FEX_HARDWARETSOSYSCALLS, switch (the default) and keep. The engine's FEX
 # doesn't know the option, and its stats slots have no trap count, so these run under mine only.
 # tso-keep says whether keep took effect: FEX logs it only when threads are switched one by one,
-# so it has to agree with hardware-tso.
-check smoke-tso-switch mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=switch
-check smoke-tso-keep mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep
+# so it has to agree with hardware-tso. Mach9's smoke test runs under switch as smoke-default.
 # On Depot's M4 0 to 3 of the child's protects land inside a compile with keep, and with none the
 # program fails, having checked nothing: 8 of 20 runs (jdrly/gw2-on-mac#673)
 GW2_TEST_AGAIN='wine-build smoke test: x86_64 cross_process_protect failed, line 2455: no protect of the child ran inside a call' \
@@ -293,7 +290,7 @@ if [[ $which == mine ]]; then l1lookup_check l1lookup-on on; fi
 # the switch unset, which under mine is on, and under mine with it off. Mach9's smoke test, with
 # and without FEX_SMCCHECKS=full, whose invalidations clear L1 entries that the dispatcher reads,
 # runs above with the switch on, and here with it off. These three keep the host PC lookup on,
-# which the engine-like set at the end of this file turns off too.
+# which the cases named lookups-off turn off too.
 check singlestep both 60 singlestep.exe 'gw2 test singlestep: passed'
 check singlestep-l1lookup-off mine 60 singlestep.exe 'gw2 test singlestep: passed' FEX_DISPATCHERL1LOOKUP=0
 check smoke-l1lookup-off mine 160 fex.exe "$smoke" FEX_DISPATCHERL1LOOKUP=0
@@ -337,11 +334,12 @@ crash_check
 # (tests/gw2/entryfault.c) faults at a function's first block, after a call returns, three calls
 # deep and in a hot loop, writes into the block it runs in, and suspends a thread spinning in
 # translated code 1,000 times. Under both FEXes with the option unset: the engine's FEX, which
-# checks the program, and mine with it on. With it off, entryfault runs in the engine-like set at
-# the end of this file.
+# checks the program, and mine with it on. With both lookups off too: GW2 on Mac's sampler turns this
+# one off, and then FEX finds the block of a fault in the header.
 lookupsoff=(FEX_ENTRYHEADERLOOKUP=0 FEX_DISPATCHERL1LOOKUP=0)
 entryfault='gw2 test entryfault: passed'
 check entryfault both 120 entryfault.exe "$entryfault"
+check entryfault-lookups-off mine 120 entryfault.exe "$entryfault" $lookupsoff
 
 # jdrly/gw2-on-mac#118: FEX_HOSTFEATURES=disableavx hides AVX from an ARM64EC process. avx.exe
 # (tests/gw2/avx.c) asks every way a program can (CPUID, XGETBV, IsProcessorFeaturePresent,
@@ -480,10 +478,9 @@ abi_range abiflags-both
 # FEX_SKIPRETURNSITESUSPENDCHECK=1 the exit's check is the only poll in the loop: the block the call
 # returns to doesn't poll, and the loop closes with a je back, which doesn't either. A doorbell rung
 # while the thread runs JIT code is then answered there or not at all, so an exit that missed it
-# fails the suspend's 10 s, on and off. The dev set below has both switches and afp, and
-# counters-dev the counted exit with afp. The program prints how many suspends stopped in FEX's DLL,
-# and exitbell-in-fex says whether any did: a suspend the exit's doorbell check takes resumes there.
-# Then Mach9's smoke test with it.
+# fails the suspend's 10 s, on and off. The ship set below has both switches and afp. The program prints
+# how many suspends stopped in FEX's DLL, and exitbell-in-fex says whether any did: a suspend the exit's
+# doorbell check takes resumes there. Then Mach9's smoke test with it.
 exitbell='gw2 test exitbell: passed'
 bell=FEX_EXITDOORBELLFROMFRAME=1
 belllog='Exits to native code read the suspend doorbell from the frame'
@@ -611,7 +608,7 @@ inline_said inlinecall-unreadable "*FEX: InlineCalls: can't read *, nothing inli
 # copies (|dst - src| < 32) keep the byte-by-byte loop. memcpytail.exe tests every distance in
 # -64..+64 and every count in 0..130 in both directions, disjoint copies across all 16x16
 # alignments, guard bytes, final rdi/rsi/rcx, arithmetic flags and DF, MSVC's ERMS stub shape,
-# rep movsw/d/q and rep stosb. Off under both FEXes, on under mine, and in the rerun sets.
+# rep movsw/d/q and rep stosb. Off under both FEXes, on under mine, and in the ship set.
 memcpytail='gw2 test memcpytail: passed'
 memcpytailon=FEX_MEMCPYTAIL=1
 check memcpytail both 60 memcpytail.exe "$memcpytail"
@@ -647,7 +644,7 @@ check copyprop-on-extendeddebuginfo mine 60 copyprop.exe "$copyprop" $copypropon
 # (first-seen native and mixed with x86), single-stepping unarmed and armed sites, two threads
 # calling through one shared site with different targets while a third invalidates the first target
 # (100,000 rounds), and concurrent arming races on fresh unarmed sites. Off under both FEXes, on
-# under mine, and in the rerun sets.
+# under mine, and in the ship set.
 indirectcache='gw2 test indirectcache: passed'
 icacheon=FEX_INDIRECTCALLCACHE=1
 check indirectcache both 120 indirectcache.exe "$indirectcache"
@@ -691,79 +688,7 @@ suspfreeon=FEX_SUSPENDWITHOUTPOLL=1
 check suspfree both 60 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=jmp-only
 check suspfree-on mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon
 check suspfree-on-noatomics mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon FEX_HOSTFEATURES=disableatomics
-check suspfree-on-engine-like mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon $lookupsoff
-
-# The two rerun sets (jdrly/gw2-on-mac#325), under mine only. Every program whose cases ran again
-# under a set of my switches runs once under each:
-#   dev          each of my on-or-off switches on: both lookups (#161, #162), the return
-#                lookup's (#343), the guest address literals' (#391), the exit's FPCR check
-#                at afp (#392), the branch fold's (#395), the return site's suspend check (#389),
-#                the flags at calls and returns at both (#390), the lookup cache's unmark
-#                before its free (#406), which every thread's end runs, the exit's doorbell
-#                from the frame (#407), the rep movsb tail ladder (#393), the bit-test fold (#454),
-#                intra-block copy propagation (#455), and the indirect call inline cache (#394).
-#                The values of the others that dev-switches.conf sets (128 MB, keep, a fixed L1,
-#                disableavx) have cases of their own above.
-#   engine-like  both lookups at 0, as the engine's FEX finds blocks. A release build of my app
-#                runs the engine's FEX, so this is the path players run.
-# Each case is a base case above with the set's variables added, and its label is the base case's
-# with the set's name last, which is how engine.zsh's table tells the set. avx runs hidden in
-# both. Each set runs Mach9's smoke test and entryfault once, one of them with
-# FEX_SMCCHECKS=full: FEX's default mode finds a write into code by the page's fault, full
-# checks each block, so each set has both.
-dev=(FEX_ENTRYHEADERLOOKUP=1 FEX_DISPATCHERL1LOOKUP=1 $retout $addrlit FEX_EXITFPCRCHECK=afp $foldout $skipret $abiout
-  FEX_LOOKUPCACHEUNMARKFIRST=1 $bell $memcpytailon $bittestout $copypropon $icacheon)
-enginelike=($lookupsoff)
-check smoke-default-dev mine 160 fex.exe "$smoke" $dev
-check smoke-smcchecks-full-engine-like mine 160 fex.exe "$smoke" $enginelike FEX_SMCCHECKS=full
-stats counters-dev mine 300 counters.exe "$counters" "$counted<1->" $dev
-if [[ $which == mine ]]; then counters_check counters-dev '<1->'; fi
-stats counters-engine-like mine 300 counters.exe "$counters" "$counted<1->" $enginelike
-if [[ $which == mine ]]; then counters_check counters-engine-like '<1->'; fi
-codebuf codebuf-unset-dev discard mine $dev
-codebuf codebuf-unset-engine-like discard mine $enginelike
-stats slots-dev mine 120 slots.exe 'gw2 test slots: passed' 'thread <->: *' $dev
-if [[ $which == mine ]]; then slots_check slots-dev; fi
-stats slots-engine-like mine 120 slots.exe 'gw2 test slots: passed' 'thread <->: *' $enginelike
-if [[ $which == mine ]]; then slots_check slots-engine-like; fi
-check tsoqueue-keep-dev mine 150 tsoqueue.exe 'gw2 test tsoqueue: passed' FEX_HARDWARETSOSYSCALLS=keep $dev
-check tsoqueue-keep-engine-like mine 150 tsoqueue.exe 'gw2 test tsoqueue: passed' FEX_HARDWARETSOSYSCALLS=keep $enginelike
-stats tsocalls-keep-dev mine 300 tsocalls.exe 'gw2 test tsocalls: passed' 'thread <->: *' \
-  FEX_HARDWARETSOSYSCALLS=keep GW2_TSOCALLS_ITERATIONS=$tsocalls_iterations $dev
-tsocalls_traps tsocalls-keep-dev keep
-stats tsocalls-keep-engine-like mine 300 tsocalls.exe 'gw2 test tsocalls: passed' 'thread <->: *' \
-  FEX_HARDWARETSOSYSCALLS=keep GW2_TSOCALLS_ITERATIONS=$tsocalls_iterations $enginelike
-tsocalls_traps tsocalls-keep-engine-like keep
-check singlestep-dev mine 60 singlestep.exe 'gw2 test singlestep: passed' $dev
-check singlestep-engine-like mine 60 singlestep.exe 'gw2 test singlestep: passed' $enginelike
-if [[ $which == mine ]]; then crash_check crash-dev $dev; fi
-if [[ $which == mine ]]; then crash_check crash-engine-like $enginelike; fi
-check entryfault-smcchecks-full-dev mine 160 entryfault.exe "$entryfault" $dev FEX_SMCCHECKS=full
-check entryfault-engine-like mine 120 entryfault.exe "$entryfault" $enginelike
-check_avx_hidden avx-hidden-dev $noavx $dev
-check_avx_hidden avx-hidden-engine-like $noavx $enginelike
-check retlookup-dev mine 60 retlookup.exe "$retlookup" $dev
-check retlookup-engine-like mine 60 retlookup.exe "$retlookup" $enginelike
-check ripaddr-dev mine 60 ripaddr.exe "$ripaddr" $dev
-check ripaddr-engine-like mine 60 ripaddr.exe "$ripaddr" $enginelike
-check foldbranch-dev mine 60 foldbranch.exe "$foldbranch" $dev
-check foldbranch-engine-like mine 60 foldbranch.exe "$foldbranch" $enginelike
-check callloop-dev mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=leaf $dev
-check callloop-engine-like mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=both $enginelike
-check abiflags-dev mine 60 abiflags.exe "$abiflags" $dev
-check abiflags-engine-like mine 60 abiflags.exe "$abiflags" $enginelike
-check exitbell-dev mine 90 exitbell.exe "$exitbell" $dev
-check exitbell-engine-like mine 90 exitbell.exe "$exitbell" $enginelike
-check inlinecall-dev mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $dev
-check inlinecall-engine-like mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $enginelike
-check memcpytail-dev mine 60 memcpytail.exe "$memcpytail" $dev
-check memcpytail-engine-like mine 60 memcpytail.exe "$memcpytail" $enginelike
-check bittestfold-dev mine 60 bittestfold.exe "$bittestfold" $dev
-check bittestfold-engine-like mine 60 bittestfold.exe "$bittestfold" $enginelike
-check copyprop-dev mine 60 copyprop.exe "$copyprop" $dev
-check copyprop-engine-like mine 60 copyprop.exe "$copyprop" $enginelike
-check indirectcache-dev mine 120 indirectcache.exe "$indirectcache" $dev
-check indirectcache-engine-like mine 120 indirectcache.exe "$indirectcache" $enginelike
+check suspfree-on-lookups-off mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon $lookupsoff
 
 # Apple hardware PF/AF (jdrly/gw2-on-mac#397): apflg.exe tests negative-immediate AF, narrow 8/16-bit
 # flags, shifts, adcx/adox loop passthrough, ucomiss, repe/repne cmps, popfq, VEH fault recovery,
@@ -844,56 +769,39 @@ apflg_active_check apflg-active-tight-cas $tightcas
 apflg_active_check apflg-active-tight-cas-llsc $tightcas FEX_HOSTFEATURES=enableapflg,disableatomics
 check flags-fallthrough mine 90 apflg.exe "$apflg" GW2_APFLG_INLINE_FLAGS=1 $fallthrough
 apflg_active_check apflg-active-fallthrough GW2_APFLG_INLINE_FLAGS=1 $fallthrough
-check apflg-dev mine 90 apflg.exe "$apflg" $dev $apflgon
-apflg_active_check apflg-active-dev $dev
-check apflg-engine-like mine 90 apflg.exe "$apflg" $enginelike
 
-# The inline set (jdrly/gw2-on-mac#408, #456), under mine only: the dev set with FEX_INLINECALLS=64,
-# FEX_INLINERETELIDE=1 and no list, so every direct call to a callee that qualifies inlines and safe
-# single-site leaves elide their return check, in these programs and in the CRT code under them. The
-# programs whose checks don't depend on where a block starts or polls run again with it.
-# callloop.exe doesn't: its leaf inlines, and its suspends land at the loop's top.
-inlineset=($dev FEX_INLINECALLS=64 $retelide)
-check smoke-default-inline mine 160 fex.exe "$smoke" $inlineset
-check entryfault-inline mine 120 entryfault.exe "$entryfault" $inlineset
-check retlookup-inline mine 60 retlookup.exe "$retlookup" $inlineset
-check ripaddr-inline mine 60 ripaddr.exe "$ripaddr" $inlineset
-check foldbranch-inline mine 60 foldbranch.exe "$foldbranch" $inlineset
-check abiflags-inline mine 60 abiflags.exe "$abiflags" $inlineset
-check singlestep-inline mine 60 singlestep.exe 'gw2 test singlestep: passed' $inlineset
-check exitbell-inline mine 90 exitbell.exe "$exitbell" $inlineset
-check inlinecall-inline mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=inlined $inlineset
-check memcpytail-inline mine 60 memcpytail.exe "$memcpytail" $inlineset
-check bittestfold-inline mine 60 bittestfold.exe "$bittestfold" $inlineset
-check copyprop-inline mine 60 copyprop.exe "$copyprop" $inlineset
-check indirectcache-inline mine 120 indirectcache.exe "$indirectcache" $inlineset
-check apflg-inline mine 90 apflg.exe "$apflg" $inlineset $apflgon
-apflg_active_check apflg-active-inline $inlineset
-
-# The poll-free suspend set (jdrly/gw2-on-mac#410), under mine only: the dev set with
-# FEX_SUSPENDWITHOUTPOLL=1, plus FEX_INLINECALLS=64 and FEX_INLINERETELIDE=1 on the inline cases.
-# Runs suspfree.exe (all seven cases including call-free conditional, lock, rep movsb and cpuid
-# loops), callloop.exe (with GW2_CALLLOOP_EXPECT=any covering direct and indirect call loops at any
-# safe boundary), indirectcache.exe, and the core interaction programs (smoke, faults, single-step,
-# native exits, inline calls, memcpytail, folded branches, bit-test fold, copy propagation).
-suspfreeset=($dev $suspfreeon)
-check smoke-default-suspfree mine 160 fex.exe "$smoke" $suspfreeset
-check suspfree-dev mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeset
-check suspfree-inline mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $inlineset $suspfreeon
-check callloop-suspfree mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=any $suspfreeset
-check entryfault-suspfree mine 120 entryfault.exe "$entryfault" $suspfreeset
-check singlestep-suspfree mine 60 singlestep.exe 'gw2 test singlestep: passed' $suspfreeset
-check exitbell-suspfree mine 90 exitbell.exe "$exitbell" $suspfreeset
-check foldbranch-suspfree mine 60 foldbranch.exe "$foldbranch" $suspfreeset
-check retlookup-suspfree mine 60 retlookup.exe "$retlookup" $suspfreeset
-check ripaddr-suspfree mine 60 ripaddr.exe "$ripaddr" $suspfreeset
-check abiflags-suspfree mine 60 abiflags.exe "$abiflags" $suspfreeset
-check inlinecall-fallthrough-suspfree mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $inlineset FEX_INLINECALLS_FALLTHROUGH=1 $suspfreeon
-check inlinecall-suspfree mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $inlineset $suspfreeon
-check memcpytail-suspfree mine 60 memcpytail.exe "$memcpytail" $suspfreeset
-check bittestfold-suspfree mine 60 bittestfold.exe "$bittestfold" $suspfreeset
-check copyprop-suspfree mine 60 copyprop.exe "$copyprop" $suspfreeset
-check indirectcache-suspfree mine 120 indirectcache.exe "$indirectcache" $suspfreeset
-check cfgdispatch-suspfree mine 60 cfgdispatch.exe "$cfgdispatch" $suspfreeset $cfgfoldon
-check apflg-suspfree mine 90 apflg.exe "$apflg" GW2_APFLG_LOOP_INFINITE=1 $suspfreeset $apflgon
-apflg_active_check apflg-active-suspfree $suspfreeset
+# The ship set, under mine only: the switches the two apps start their games with, all at once, and each
+# program whose code they change once. It is SWTOR on Mac's block (its wrapper-arm64.sh), which has all
+# of GW2 on Mac's (its gw2om.sh, FEX_DEFAULTS) but two: FEX_HOSTFEATURES=disableavx, which avx-hidden-ship
+# adds, and FEX_INLINECALLS=256 with a list of the game's call sites, which inlinecall-ship has for its
+# own. Without a list FEX_INLINECALLS would inline nativeleaf.exe's callers too, and an inlined call gets
+# no body. The stock Wine here refuses enableapflg, so only apflg-active-ship has it on.
+ship=(FEX_HARDWARETSOSYSCALLS=keep $cfgfoldon FEX_TRUSTREADONLYDATA=1 FEX_SCALARUPPER=1 FEX_NATIVELEAFCALLS=1
+  FEX_X87REDUCEDPRECISION=1 FEX_INITIALCODEBUFFERMB=128 FEX_DYNAMICL1CACHE=0 $apflgon $retout $addrlit
+  FEX_EXITFPCRCHECK=afp $foldout $skipret
+  $abiout FEX_LOOKUPCACHEUNMARKFIRST=1 $bell FEX_INLINECALLS_SMALL=16 FEX_INLINECALLS_FALLTHROUGH=1 $retelide
+  $memcpytailon $bittestout $copypropon FEX_TIGHT_CAS=1 $icacheon $suspfreeon)
+check smoke-default-ship mine 160 fex.exe "$smoke" $ship
+check tsoqueue-ship mine 150 tsoqueue.exe 'gw2 test tsoqueue: passed' $ship
+check singlestep-ship mine 60 singlestep.exe 'gw2 test singlestep: passed' $ship
+check entryfault-ship mine 120 entryfault.exe "$entryfault" $ship
+check_avx_hidden avx-hidden-ship $ship FEX_HOSTFEATURES=disableavx,enableapflg
+check retlookup-ship mine 60 retlookup.exe "$retlookup" $ship
+check ripaddr-ship mine 60 ripaddr.exe "$ripaddr" $ship
+check foldbranch-ship mine 60 foldbranch.exe "$foldbranch" $ship
+check callloop-ship mine 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=any $ship
+check abiflags-ship mine 60 abiflags.exe "$abiflags" $ship
+check exitbell-ship mine 90 exitbell.exe "$exitbell" $ship
+if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
+  check inlinecall-ship mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $ship \
+    FEX_INLINECALLS=256 FEX_INLINECALLSITES=$sitelist
+fi
+check memcpytail-ship mine 60 memcpytail.exe "$memcpytail" $ship
+check bittestfold-ship mine 60 bittestfold.exe "$bittestfold" $ship
+check copyprop-ship mine 60 copyprop.exe "$copyprop" $ship
+check indirectcache-ship mine 120 indirectcache.exe "$indirectcache" $ship
+check cfgdispatch-ship mine 60 cfgdispatch.exe "$cfgdispatch" $ship
+check nativeleaf-ship mine 120 nativeleaf.exe "$nativeleaf" GW2_NATIVELEAF_EXPECT=on $ship
+check suspfree-ship mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $ship
+check apflg-ship mine 90 apflg.exe "$apflg" GW2_APFLG_LOOP_INFINITE=1 $ship
+apflg_active_check apflg-active-ship $ship

@@ -984,13 +984,20 @@ def selftest(engine):
     status.append(good)
     print(f"{'ok' if good else 'FAIL'}: the object compare: {len(touched)} touched, {untouched} untouched, "
           f"{len(new)} new, {len(removed)} gone, failures {bad}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, rec in (("base", base), ("head", head)):
+            os.mkdir(os.path.join(tmp, name))
+            with open(os.path.join(tmp, name, "record.json"), "w") as f:
+                json.dump(rec, f)
+        patched = ["patched", engine, engine, os.path.join(tmp, "base"), os.path.join(tmp, "head"), "Edited.cpp", "External/fmt"]
+        run("patched, with an object that drifted", lambda: main(patched), 1, "objects")
+        run("patched, with that object's source changed too", lambda: main(patched + ["Drift.cpp"]), 0, "")
 
     print(f"\nselftest: {sum(status)} of {len(status)} passed")
     return 0 if all(status) else 1
 
 
-def main():
-    a = sys.argv[1:]
+def main(a):
     if a[:1] == ["selftest"] and len(a) == 2:
         return selftest(a[1])
     if a[:1] == ["unixlib"] and len(a) == 2:
@@ -1026,4 +1033,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

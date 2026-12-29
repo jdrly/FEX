@@ -1,7 +1,29 @@
 # An ordinary pull request runs a short list, and pushes and nights run everything
 
-Decided 2026-12-24. Status: accepted, amended 2026-12-25 and 2026-12-26 by ADR 0028.
+Decided 2026-12-24. Status: accepted, amended 2026-12-25 and 2026-12-26 by ADR 0028, and 2026-12-29.
 Amends ADR 0009.
+
+## Amended 2026-12-29: a full run tests what ships
+
+Both apps now start their game on my FEX with nearly all my switches on, and both install its ARM64EC half
+only. So a full run no longer has:
+
+- **The four rerun sets**, 81 of the 202 engine cases. One set takes their place, `ship`: 21 cases with the
+  switches of both apps at once. `engine-like` was there because a release ran the engine's own FEX, which
+  none does now. GW2 on Mac's sampler still turns `FEX_ENTRYHEADERLOOKUP` off, so `entryfault` and
+  `suspfree` keep a case with both lookups off, and so do the core job's `asm-l1lookup-off` and
+  `asm-lookup-off`.
+- **Three repeats of Mach9's smoke program** with an option at its default, or the same as
+  `smoke-tso-keep-log`. That leaves 141 cases.
+- **The two broken builds** that tested the compares. `compare.py selftest` changes the engine's files by
+  hand for that, and now also runs `patched` on an object that drifted. No run shows any more that the report
+  names a changed function from my unstripped DLL.
+- **The 32-bit assembly tests**, 262 files in three modes and five passes. The archive still has the WoW64
+  half, and the gates against the engine's files still hold it. An app that installs it has to bring these back.
+- **The instruction count listings**, 126 files three times. They compile and disassemble, and run nothing. With
+  them goes the check that code generation with every switch off is what it was, or that `FormatVersion` moved.
+  The CodeSizeValidation probes stay. After a Mach9 move or a change to code generation,
+  `ninja instcountci_tests` runs the listings by hand on arm64 Linux.
 
 Since 2026-12-26 no pull request, push or night starts this workflow. A dispatch on a work branch owes
 what "an ordinary pull request" does below, and one on `gw2-on-mac` owes what the nightly run did,
