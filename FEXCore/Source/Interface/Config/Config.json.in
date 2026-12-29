@@ -1009,6 +1009,24 @@
           "for single-stepping, with SMCChecks=full, and with the disk cache or code caching."
         ]
       },
+      "TrustReadOnlyData": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "With FoldCFGDispatch on Windows ARM64EC: a call or jump that folds doesn't load and compare the dispatch slot while",
+          "the slot is on a read-only page of an image. A change of the page's protection drops the code that relies on it."
+        ]
+      },
+      "ScalarUpper": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "A scalar SSE operation whose destination is known to be zero above the element writes its result straight to it,",
+          "without a temporary and an insert. Does nothing on a host with FEAT_AFP, which needs no insert."
+        ]
+      },
       "SuspendWithoutPoll": {
         "Type": "bool",
         "Default": "false",

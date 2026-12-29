@@ -657,12 +657,15 @@ check indirectcache-on mine 120 indirectcache.exe "$indirectcache" $icacheon
 # dispatch slot goes straight to rax while the slot holds the image's `jmp rax`. cfgdispatch.exe
 # (tests/gw2/cfgdispatch.c) tests x86 and native ARM64EC targets, a target that faults, single-step,
 # and another slot value and other thunk code between two calls. Off under both FEXes, on under mine,
-# alone and with the indirect call cache, which then arms each site on its own target.
+# alone and with the indirect call cache, which then arms each site on its own target, and with
+# FEX_TRUSTREADONLYDATA, under which a site doesn't load the slot until a protect of its page.
 cfgdispatch='gw2 test cfgdispatch: passed'
 cfgfoldon=FEX_FOLDCFGDISPATCH=1
 check cfgdispatch both 60 cfgdispatch.exe "$cfgdispatch"
 check cfgdispatch-on mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon
 check cfgdispatch-on-indirectcache mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon $icacheon
+check cfgdispatch-trust mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon FEX_TRUSTREADONLYDATA=1
+check cfgdispatch-trust-indirectcache mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon $icacheon FEX_TRUSTREADONLYDATA=1
 
 # jdrly/gw2-on-mac#410: FEX_SUSPENDWITHOUTPOLL, under which the ARM64EC JIT emits no doorbell poll
 # at block entries, backward jumps or inlined loop headers, and FEXUnixLib wraps Wine's SIGUSR1

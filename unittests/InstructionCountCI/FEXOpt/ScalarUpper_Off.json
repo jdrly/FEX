@@ -1,0 +1,128 @@
+{
+  "Features": {
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "AFP",
+      "RPRES",
+      "MOPS",
+      "TPIDRRO"
+    ],
+    "BinaryCacheVersion": 82
+  },
+  "Comment": [
+    "The code of ScalarUpper.json without FEX_SCALARUPPER: every scalar operation goes through a temporary and an insert."
+  ],
+  "Instructions": {
+    "movss load, addss chain": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "movss xmm0, dword [rax]",
+        "addss xmm0, xmm1",
+        "mulss xmm0, xmm2",
+        "subss xmm0, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "fadd s0, s16, s17",
+        "mov v16.s[0], v0.s[0]",
+        "fmul s0, s16, s18",
+        "mov v16.s[0], v0.s[0]",
+        "fsub s0, s16, s19",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "movsd load, addsd chain": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movsd xmm0, qword [rax]",
+        "addsd xmm0, xmm1",
+        "mulsd xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr d16, [x4]",
+        "fadd d0, d16, d17",
+        "mov v16.d[0], v0.d[0]",
+        "fmul d0, d16, d18",
+        "mov v16.d[0], v0.d[0]"
+      ]
+    },
+    "xorps, cvtsi2ss, sqrtss": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "xorps xmm0, xmm0",
+        "cvtsi2ss xmm0, eax",
+        "sqrtss xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "movi v16.2d, #0x0",
+        "scvtf s0, w4",
+        "mov v16.s[0], v0.s[0]",
+        "fsqrt s0, s16",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "movsd load, cvtsd2ss keeps bits 32 to 63": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movsd xmm0, qword [rax]",
+        "cvtsd2ss xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr d16, [x4]",
+        "fcvt s0, d16",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "addss on an unknown register": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "addss xmm0, xmm1",
+        "mulss xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "fadd s0, s16, s17",
+        "mov v16.s[0], v0.s[0]",
+        "fmul s0, s16, s18",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "addss on a full vector": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movaps xmm0, [rax]",
+        "addss xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr q16, [x4]",
+        "fadd s0, s16, s17",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    },
+    "cmpneqss inserts by itself": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movss xmm0, dword [rax]",
+        "cmpss xmm0, xmm1, 4"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "fcmeq s0, s17, s16",
+        "mvn v0.8b, v0.8b",
+        "mov v16.s[0], v0.s[0]"
+      ]
+    }
+  }
+}

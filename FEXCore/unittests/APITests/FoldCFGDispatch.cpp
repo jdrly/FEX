@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // FEX_FOLDCFGDISPATCH: guest calls and jumps through a PE64 image's Control Flow Guard dispatch slot, run with the
-// switch off and on.
+// switch off and on. FEX_TRUSTREADONLYDATA on top of it, with the Windows build's own InvalidationTracker over FakeNT.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "FakeNT/winternl.h"
+#include "../../../Source/Windows/Common/InvalidationTracker.cpp"
 #include "TestContext.h"
 
 #include "Interface/Context/Context.h"
@@ -21,6 +23,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <sys/mman.h>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -93,10 +96,18 @@ public:
     Thread->CallRetStackBase = mmap(nullptr, CallRetSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     REQUIRE(Thread->CallRetStackBase != MAP_FAILED);
     Thread->CurrentFrame->Pointers.ThunkCallbackRet = Address(CALLBACK_RETURN);
+
+    FakeNT::Memory = {.Base = Address(0), .Size = IMAGE_SIZE};
+    for (uint64_t Page = 0; Page < IMAGE_SIZE; Page += PAGE) {
+      FakeNT::Memory.Protect[Address(Page)] = Executable[Page / PAGE] ? PAGE_EXECUTE_READ : PAGE_READONLY;
+    }
+    Threads = {{1, Thread}};
+    Tracker.emplace(*CTX, Threads);
   }
 
   ~Guest() override {
     void* const CallRetStack = Thread->CallRetStackBase;
+    Tracker.reset();
     CTX->DestroyThread(Thread);
     CTX.reset();
     FEXCore::Config::Shutdown();
@@ -138,6 +149,25 @@ public:
       }
     }
     return {Address(Page * PAGE), (End - Page) * PAGE, Page == WritablePage, Page == ValidatedPage};
+  }
+
+  bool TrackReadOnlyData(FEXCore::Core::InternalThreadState*, uint64_t GuestAddr) override {
+    return Tracker->TrackReadOnlyData(GuestAddr);
+  }
+
+  // This process's VirtualProtect of the slot's page, with the locks of NotifyMemoryProtect in the ARM64EC Module.cpp.
+  // Gives whether the block at Site is gone by the time the system call runs.
+  bool ProtectSlot(ULONG Prot, uint64_t Site) {
+    const bool TakesCodeAway = Tracker->ProtectTakesCodeAway(Address(LOAD_CONFIG), PAGE, Prot);
+    std::unique_lock Lock(CTX->GetCodeInvalidationMutex(), std::defer_lock);
+    if (TakesCodeAway) {
+      Lock.lock();
+      Tracker->UntrapForProtect(Address(LOAD_CONFIG), PAGE);
+    }
+    const bool Dropped = !HasBlock(Site);
+    FakeNT::Memory.Protect[Address(LOAD_CONFIG)] = Prot;
+    Tracker->HandleMemoryProtectionNotification(Address(LOAD_CONFIG), PAGE, Prot, TakesCodeAway);
+    return Dropped;
   }
 
   uint64_t Address(uint64_t Offset) const {
@@ -192,7 +222,14 @@ public:
   bool Folds(uint64_t Offset, uint64_t ThunkOffset = THUNK) {
     auto* const Impl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
     REQUIRE(Impl->CompileBlock(Thread->CurrentFrame, Address(Offset), 0) != 0);
+    // A block that was compiled before isn't decoded again
+    REQUIRE(Thread->FrontendDecoder->GetDecodedBlockInfo()->EntryPoints.contains(Address(Offset)));
     return Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages.contains(Address(ThunkOffset) & FEXCore::Utils::FEX_PAGE_MASK);
+  }
+
+  // Compiles the function at Offset and gives whether it relies on the slot, whose page it then tracks
+  bool TrustsSlot(uint64_t Offset) {
+    return Folds(Offset, LOAD_CONFIG);
   }
 
   bool FoldsSingleStep(uint64_t Offset) {
@@ -201,6 +238,7 @@ public:
     return Thread->FrontendDecoder->GetDecodedBlockInfo()->CodePages.contains(Address(THUNK));
   }
 
+  std::optional<FEX::Windows::InvalidationTracker> Tracker;
   Entry Record {};
   std::optional<Fault> LastFault;
   std::array<bool, MAPPED_SIZE / PAGE> Executable {false, false, true, true, false, true};
@@ -286,6 +324,7 @@ private:
   FEXCore::Core::CPUState::gdt_segment Gdt[32] {};
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   FEXCore::Core::InternalThreadState* Thread {};
+  std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 };
 
 using namespace FEXCore::Config;
@@ -455,5 +494,116 @@ TEST_CASE("FoldCFGDispatch - only the image's own dispatch slot and thunk fold")
     Change(G);
     CHECK_FALSE(G.Folds(CALL));
     CHECK_FALSE(G.Folds(CALL, OUTSIDE));
+  }
+}
+
+TEST_CASE("TrustReadOnlyData - the slot isn't read again, and a protect of its page drops the callers first") {
+  const char* Cache = GENERATE("0", "1");
+  const uint64_t Site = GENERATE(CALL, JUMP);
+  CAPTURE(Cache, Site);
+  Guest G {{CONFIG_INDIRECTCALLCACHE, Cache}, {CONFIG_FOLDCFGDISPATCH, "1"}, {CONFIG_TRUSTREADONLYDATA, "1"}};
+
+  CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  CHECK(G.Record.RAX == G.Address(TARGET_A));
+  CHECK(G.Record.StackTop == G.Address(Site == CALL ? CALL_RETURN : CALLBACK_RETURN));
+  CHECK_FALSE(G.HasBlock(THUNK));
+
+  // No guest can write to the page. This only shows that the block doesn't read it.
+  G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
+  CHECK(G.Run(Site, G.Address(TARGET_B)) == 0xB);
+  CHECK(G.Record.Counter == 0);
+  G.Put(SLOT, G.Address(THUNK));
+
+  // The same protection again changes nothing
+  CHECK_FALSE(G.ProtectSlot(PAGE_READONLY, Site));
+  CHECK(G.HasBlock(Site));
+
+  CHECK(G.ProtectSlot(PAGE_READWRITE, Site));
+  G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
+  CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  CHECK(G.Record.Counter == 1);
+
+  // Compiled while the page is writable, so a write takes effect with nothing invalidated
+  G.Put(SLOT, G.Address(THUNK));
+  G.InvalidatePage(TEXT);
+  CHECK_FALSE(G.TrustsSlot(Site));
+  CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
+  CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  CHECK(G.Record.Counter == 2);
+
+  // Read-only once more, with the new value
+  G.ProtectSlot(PAGE_READONLY, Site);
+  G.InvalidatePage(TEXT);
+  CHECK(G.Run(Site, G.Address(TARGET_B)) == 0xB);
+  CHECK(G.Record.Counter == 3);
+}
+
+TEST_CASE("TrustReadOnlyData - another process's protect, lost work and an unmap drop the callers") {
+  const uint64_t Site = GENERATE(CALL, JUMP);
+  CAPTURE(Site);
+  Guest G {{CONFIG_FOLDCFGDISPATCH, "1"}, {CONFIG_TRUSTREADONLYDATA, "1"}};
+  REQUIRE(G.TrustsSlot(Site));
+  CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  const uint64_t Page = G.Address(LOAD_CONFIG);
+
+  SECTION("protect") {
+    // It is queued after the other process's write, which may have made the page read-only again since
+    G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
+    G.Tracker->HandleCrossProcessProtectNotification(Page, PAGE, PAGE_READWRITE);
+  }
+  SECTION("lost work") {
+    FakeNT::Memory.Protect[Page] = PAGE_READWRITE;
+    G.Tracker->HandleCrossProcessWorkLost();
+    G.Tracker->InvalidateAlignedInterval(0, 0, false);
+    CHECK_FALSE(G.TrustsSlot(Site));
+    G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
+  }
+  SECTION("unmap") {
+    G.Tracker->InvalidateContainingSection(G.Address(0), true);
+    CHECK_FALSE(G.HasBlock(Site));
+    // Up to the system call the page is still there
+    CHECK_FALSE(G.TrustsSlot(Site));
+    G.InvalidatePage(TEXT);
+    G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
+    G.Tracker->FinishSectionUnmap();
+  }
+
+  CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  CHECK(G.Record.Counter == 1);
+}
+
+TEST_CASE("TrustReadOnlyData - only a read-only page of an image is trusted") {
+  const auto On = Options {{CONFIG_FOLDCFGDISPATCH, "1"}, {CONFIG_TRUSTREADONLYDATA, "1"}};
+  {
+    Guest G {On};
+    CHECK(G.TrustsSlot(CALL));
+    CHECK(G.TrustsSlot(JUMP));
+    CHECK_FALSE(G.TrustsSlot(CALL_OTHER));
+  }
+  {
+    Guest G {{CONFIG_FOLDCFGDISPATCH, "1"}};
+    CHECK(G.Folds(CALL));
+    CHECK_FALSE(G.TrustsSlot(CALL));
+  }
+  {
+    Guest G {{CONFIG_TRUSTREADONLYDATA, "1"}};
+    CHECK_FALSE(G.TrustsSlot(CALL));
+  }
+
+  const std::pair<const char*, std::function<void(Guest&)>> Cases[] = {
+    {"writable", [](Guest& G) { FakeNT::Memory.Protect[G.Address(LOAD_CONFIG)] = PAGE_READWRITE; }},
+    {"copy-on-write", [](Guest& G) { FakeNT::Memory.Protect[G.Address(LOAD_CONFIG)] = PAGE_WRITECOPY; }},
+    {"guard page", [](Guest& G) { FakeNT::Memory.Protect[G.Address(LOAD_CONFIG)] = PAGE_READONLY | PAGE_GUARD; }},
+    {"private memory", [](Guest&) { FakeNT::Memory.Type = MEM_PRIVATE; }},
+    {"a mapped file", [](Guest&) { FakeNT::Memory.Type = MEM_MAPPED; }},
+    {"DEP off", [](Guest& G) { G.Tracker->HandleProcessExecuteFlagsChange(MEM_EXECUTE_OPTION_ENABLE); }},
+  };
+  for (const auto& [Name, Change] : Cases) {
+    CAPTURE(Name);
+    Guest G {On};
+    Change(G);
+    CHECK(G.Folds(CALL));
+    CHECK_FALSE(G.TrustsSlot(CALL));
   }
 }
