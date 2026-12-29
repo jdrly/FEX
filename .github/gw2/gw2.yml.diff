@@ -90,9 +90,6 @@
 >           others=$(gh run list --workflow gw2.yml --limit 50 --json databaseId,status \
 >             -q "[.[] | select(.databaseId != $GITHUB_RUN_ID and .status != \"completed\")] | map(.databaseId) | join(\" \")")
 >           [[ -z $others ]] || { echo "::error::other runs of this workflow are queued or running: $others"; exit 1; }
->       # GitHub's Ubuntu image has no zsh
->       - name: zsh
->         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh
 <           (( job <= 360 )) || { echo "::error::$ROUNDS rounds need $job minutes, more than the 360 I give a job"; exit 1; }
 ---
 >           (( job <= 360 )) || { echo "::error::$ROUNDS rounds need $job minutes, more than the 360 GitHub gives a job"; exit 1; }

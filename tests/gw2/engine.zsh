@@ -36,8 +36,7 @@
 # The summary ends with a table of every case and whether it passed under each FEX. A case is
 # open from its check or stats line (or begin_case, for a check in cases.zsh that runs run.zsh
 # itself) until the next one, and fails when anything failed while it was open, its own checks
-# included. A label that ends in -dev, -engine-like, -inline or -suspfree is a case of that rerun set
-# (jdrly/gw2-on-mac#325), and the table names the set.
+# included. A label that ends in -ship is a case of the ship set, and the table names the set.
 #
 # With GW2_LANE=long or GW2_LANE=short in the environment it runs a part of the cases, so the
 # workflow can run two of these side by side (see "lane" below). Unset, it runs every case.
@@ -65,13 +64,13 @@ lane=${GW2_LANE:-all}
 long_programs=(counters.exe codebuf.exe)
 both_lanes=(smoke-log hardware-tso)
 # GW2_SCOPE and GW2_SWITCHES, see the top. A new case is in the short list unless its label matches
-# here: the four rerun sets, the repeats of counters.exe, codebuf.exe, tsoqueue.exe and Mach9's
-# smoke program, and hang, which waits for its limit and tests run.zsh. smoke-tso-keep-log stays,
-# since the checks of tsocalls.exe read its answer.
+# here: the ship set, the cases with both lookups off, the repeats of counters.exe, codebuf.exe,
+# tsoqueue.exe and Mach9's smoke program, and hang, which waits for its limit and tests run.zsh.
+# smoke-tso-keep-log stays, since the checks of tsocalls.exe read its answer.
 scope=${GW2_SCOPE:-full}
 [[ $scope == (full|fast) ]] || { print -u2 "engine.zsh: GW2_SCOPE is full or fast, or unset"; exit 2 }
 switches=(${=GW2_SWITCHES:-})
-full_only=('*-dev' '*-engine-like' '*-inline' '*-suspfree' 'counters-*' 'codebuf-*~codebuf-unset' 'tsoqueue-*'
+full_only=('*-ship' '*-lookups-off' 'counters-*' 'codebuf-*~codebuf-unset' 'tsoqueue-*'
   'smoke-*~smoke-default~smoke-smcchecks-full~smoke-log~smoke-tso-keep-log' hang)
 # The short list has too little for the long lane, so there it also takes the two programs that run
 # under GW2_APFLG_WINE. Both, since that engine must never have two lanes' processes. The report on
@@ -211,12 +210,7 @@ print "| case | set | the engine's FEX | my FEX |"
 print "|---|---|---|---|"
 for label in $result_labels; do
   in_set=
-  case $label in
-    (*-engine-like) in_set=engine-like ;;
-    (*-dev) in_set=dev ;;
-    (*-inline) in_set=inline ;;
-    (*-suspfree) in_set=suspfree ;;
-  esac
+  [[ $label != *-ship ]] || in_set=ship
   print "| $label | $in_set | ${results[$label/engine]:--} | ${results[$label/mine]:--} |"
 done
 print
