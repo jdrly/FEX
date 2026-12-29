@@ -2709,7 +2709,7 @@ bool Decoder::UsesCodeCache() const {
          EnableCodeCaching() || EnableCodeCacheValidation();
 }
 
-std::optional<uint64_t> Decoder::TrackCFGDispatchThunk(uint64_t SlotAddress) {
+std::optional<Decoder::CFGDispatchThunk> Decoder::TrackCFGDispatchThunk(uint64_t SlotAddress) {
   const auto& State = Thread->CurrentFrame->State;
   // A step or a breakpoint has to stop on the thunk, full checks validate only the unit's own instructions, and a
   // cache's key doesn't cover the thunk
@@ -2755,6 +2755,10 @@ std::optional<uint64_t> Decoder::TrackCFGDispatchThunk(uint64_t SlotAddress) {
     return std::nullopt;
   }
 
+  // Before the read, as a value from before the page is tracked could be out of date. An unaligned slot can be on two pages.
+  const bool SlotIsConstant =
+    CTX->Config.TrustReadOnlyData() && SlotAddress % sizeof(Thunk) == 0 && CTX->SyscallHandler->TrackReadOnlyData(Thread, SlotAddress);
+
   std::array<uint8_t, 2> Code;
   if (!Read(SlotAddress - Base, &Thunk) || Thunk < Base || Thunk - Base >= Size) {
     return std::nullopt;
@@ -2771,7 +2775,10 @@ std::optional<uint64_t> Decoder::TrackCFGDispatchThunk(uint64_t SlotAddress) {
 
   BlockInfo.CodePages.insert(Thunk & FEXCore::Utils::FEX_PAGE_MASK);
   BlockInfo.CodePages.insert((Thunk + Code.size() - 1) & FEXCore::Utils::FEX_PAGE_MASK);
-  return Thunk;
+  if (SlotIsConstant) {
+    BlockInfo.CodePages.insert(SlotAddress & FEXCore::Utils::FEX_PAGE_MASK);
+  }
+  return CFGDispatchThunk {Thunk, SlotIsConstant};
 }
 
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {

@@ -293,11 +293,18 @@ void Arm64JITCore::VFScalarFMAOperation(IR::OpSize OpSize, IR::OpSize ElementSiz
 // storing it into Dst. This is a scalar operation, so the only lowest element of each vector is used for the operation.
 // The result is stored into the destination. The untouched bits of the destination come from Vector1, unless it's a 256 vector
 // and ZeroUpperBits is true, in which case the upper bits are zero.
+// For a 128-bit vector ZeroUpperBits says that Vector1's untouched bits are zero already, see ScalarUpperPass.cpp, so the
+// zeroes the scalar instruction writes there are the result.
 void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarBinaryOpCaller ScalarEmit,
                                      ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2) {
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-  LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits, "128-bit operation doesn't support ZeroUpperBits in {}", __func__);
+  LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits || !HostSupportsAFP, "128-bit operation doesn't support ZeroUpperBits with AFP in {}", __func__);
+
+  if (!Is256Bit && ZeroUpperBits) {
+    ScalarEmit(Dst, Vector1, Vector2);
+    return;
+  }
 
   // Bit of a tricky detail.
   // The upper bits of the destination comes from Vector1.
@@ -366,12 +373,19 @@ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, 
 // However the result of the scalar operation is inserted into Vector1 and moved to Destination.
 // The untouched bits of the destination come from Vector1, unless it's a 256 vector
 // and ZeroUpperBits is true, in which case the upper bits are zero.
+// For a 128-bit vector ZeroUpperBits says that Vector1's untouched bits are zero already, see ScalarUpperPass.cpp, so the
+// zeroes the scalar instruction writes there are the result.
 void Arm64JITCore::VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarUnaryOpCaller ScalarEmit,
                                           ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1,
                                           std::variant<ARMEmitter::VRegister, ARMEmitter::Register> Vector2) {
   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
-  LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits, "128-bit operation doesn't support ZeroUpperBits in {}", __func__);
+  LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits || !HostSupportsAFP, "128-bit operation doesn't support ZeroUpperBits with AFP in {}", __func__);
+
+  if (!Is256Bit && ZeroUpperBits) {
+    ScalarEmit(Dst, Vector2);
+    return;
+  }
 
   LOGMAN_THROW_A_FMT(ElementSize == IR::OpSize::i16Bit || ElementSize == IR::OpSize::i32Bit || ElementSize == IR::OpSize::i64Bit, "Invalid "
                                                                                                                                   "size");

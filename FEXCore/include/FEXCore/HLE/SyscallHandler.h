@@ -40,6 +40,11 @@ public:
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
   virtual std::optional<ExecutableFileSectionInfo> LookupExecutableFileSection(Core::InternalThreadState* Thread, uint64_t GuestAddr) = 0;
+  // Whether the page of Address is read-only data of an image, and every unit with the page among its CodePages is dropped
+  // when that changes, see docs/gw2/adr/0031. Called in a compile, before it reads the data.
+  virtual bool TrackReadOnlyData(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+    return false;
+  }
 
   virtual void PreCompile() {}
 

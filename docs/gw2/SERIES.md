@@ -665,6 +665,7 @@ a31b3fc8a4b4718d36007516020df0f98c6dfc04 inline-calls
 ee817f00a86a6ede9237c32d507a3ea98f39e5b0 suspend-no-poll
 62909f7fc35d68bcadd511f41f3f6850f448d9de cfg-fold
 7deba23ae3735e2b8ddaf6116c682a55153fcdd6 back-edge-resume
+c5a5a0c66dc792995d25d1773bb57b686d010ee7 block-map
 ```
 
 ```series-rules
@@ -716,6 +717,7 @@ tight-cas
 disk-cache-memory
 cfg-fold
 back-edge-resume
+block-map
 engine-pins
 ```
 
@@ -758,6 +760,7 @@ tight-cas Tight CAS: Tight LSE lowering for memory CMPXCHG and XADD
 disk-cache-memory Disk cache: A disk hit's copy in memory starts at the blob's header
 cfg-fold Indirect calls: A call through the CFG dispatch slot goes straight to rax, behind a switch
 back-edge-resume Suspend: A back-edge that polls keeps what its resume needs
+block-map Diagnostics: An offline map says which guest code a host address held, behind a switch
 engine-pins Engine pins: Keep the Mach9 v0.9.0 listings and my probes at my disk cache version
 ```
 

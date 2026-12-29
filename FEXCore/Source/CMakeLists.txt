@@ -67,6 +67,7 @@ set(SRCS
   Interface/IR/Passes/IRValidation.cpp
   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
   Interface/IR/Passes/RegisterAllocationPass.cpp
+  Interface/IR/Passes/ScalarUpperPass.cpp
   Interface/IR/Passes/x87StackOptimizationPass.cpp
   Utils/BlockMap.cpp
   Utils/LongJump.cpp

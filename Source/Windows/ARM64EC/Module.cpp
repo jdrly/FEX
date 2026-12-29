@@ -1053,6 +1053,10 @@ public:
     return InvalidationTracker->QueryExecutableRange(Address);
   }
 
+  bool TrackReadOnlyData(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override {
+    return InvalidationTracker->TrackReadOnlyData(Address);
+  }
+
   void PreCompile() override {
     ProcessCrossProcessWork();
   }
