@@ -668,6 +668,7 @@ ee817f00a86a6ede9237c32d507a3ea98f39e5b0 suspend-no-poll
 c5a5a0c66dc792995d25d1773bb57b686d010ee7 block-map
 32f1888d5a6f50159c425d2123f4ee2cbc753434 slot-and-scalars
 353a43032ab45c20c3f45f1e7cc6aaaa838f89a8 native-leaves
+88eef84a4edc9ab180d3e47c4c6862940d83a008 native-leaves
 ```
 
 ```series-rules

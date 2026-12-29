@@ -1,5 +1,6 @@
 # The one workflow that starts by itself, since GitHub's Linux runners are free here
-# (jdrly/gw2-on-mac#690, docs/gw2/adr/0028). It builds nothing. .github/gw2/lint.sh has the checks.
+# (jdrly/gw2-on-mac#690, docs/gw2/adr/0028). .github/gw2/lint.sh has the checks, and the second job runs
+# the FEXCore tests that need no arm64 machine.
 name: Lint
 
 on:
@@ -31,3 +32,51 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends zsh shellcheck python3-yaml
       - name: Lint
         run: .github/gw2/lint.sh
+
+  # NativeLeaf runs AArch64 code with a guest's registers in it, so it needs VIXL's simulator, which
+  # gw2.yml's arm64 build doesn't have
+  tests:
+    name: FEXCore tests in the simulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CC: clang
+      CXX: clang++
+      CCACHE_DIR: /home/runner/fex-simulator-ccache
+      CCACHE_MAXSIZE: 500M
+      FEX_DISABLETELEMETRY: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Submodules, and the tools
+        run: |
+          git submodule update --init --depth 1 --jobs 4 Source/Common/cpp-optparse \
+            External/{Catch2,fmt,jemalloc_glibc,range-v3,rpmalloc,tracy,unordered_dense,vixl,xxhash}
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang ninja-build nasm ccache
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-simulator-ccache-${{ github.sha }}
+          restore-keys: fex-simulator-ccache-
+          path: ${{ env.CCACHE_DIR }}
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DENABLE_ASSERTIONS=True \
+            -DENABLE_X86_HOST_DEBUG=True -DENABLE_VIXL_SIMULATOR=True -DBUILD_TESTING=True -DBUILD_THUNKS=False \
+            -DBUILD_FEXCONFIG=False
+          cmake --build build --target FEXCore_Tests_NativeLeaf FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG
+          ccache --show-stats
+      # on gw2-on-mac only: every pull request restores that one, and the paid runs' caches share the
+      # repository's 10 GB
+      - name: Save ccache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: fex-simulator-ccache-${{ github.sha }}
+          path: ${{ env.CCACHE_DIR }}
+      - name: Run them
+        run: |
+          ctest --test-dir build --no-tests=error --output-on-failure --timeout 60 -j"$(nproc)" \
+            -R '\.(NativeLeaf|SuspendWithoutPoll|APFLG)\.FEXCore_Tests$'

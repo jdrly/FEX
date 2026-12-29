@@ -6,6 +6,7 @@
 #   compare.py baseline <mine> <engine> [strict | structural]
 #   compare.py record <record dir> <source dir> <build dir> [<since>]
 #   compare.py patched <mine> <engine> <base record> <head record> [<changed path>...]
+#   compare.py unixlib <object>
 #   compare.py info <dll>
 #   compare.py selftest <engine>
 #
@@ -46,6 +47,9 @@
 #   most files include lists most objects: none is hidden.
 #   With the baseline that makes the chain: the engine's file = my base build, and my base
 #   build's objects = this build's, except the touched ones.
+# unixlib: FEXUnixLib.cpp as lint.sh compiles it for macOS on Linux. Every symbol it imports has to be
+#   one the engine's .so files import or one of PATCHED_MACHO_EXTRA_IMPORTS, so a missing one fails lint
+#   before a paid run's patched compare. An object doesn't say which library a symbol is from.
 import difflib
 import hashlib
 import json
@@ -318,6 +322,50 @@ PATCHED_MACHO_EXTRA_IMPORTS = {
     "sigaction": "/usr/lib/libSystem.B.dylib",
     # jdrly/gw2-on-mac#397 (FEX_HOSTFEATURES=enableapflg): kern.hv_vmm_present check so macOS VMs stay on software PF/AF.
     "sysctlbyname": "/usr/lib/libSystem.B.dylib",
+    # #64 (FEX_BLOCKMAP_DIR): opens the block map's directory and file, maps the file and reads the clock.
+    "fstat": "/usr/lib/libSystem.B.dylib",
+    "fstatvfs": "/usr/lib/libSystem.B.dylib",
+    "geteuid": "/usr/lib/libSystem.B.dylib",
+    "mach_continuous_time": "/usr/lib/libSystem.B.dylib",
+    "mach_timebase_info": "/usr/lib/libSystem.B.dylib",
+    "open": "/usr/lib/libSystem.B.dylib",
+    "openat": "/usr/lib/libSystem.B.dylib",
+    "unlinkat": "/usr/lib/libSystem.B.dylib",
+    # #64 too: libc++ inlines its std::string of the directory's name, with the throw for one that is too long.
+    "memmove": "/usr/lib/libSystem.B.dylib",
+    "strlen": "/usr/lib/libSystem.B.dylib",
+    "_Znwm": "/usr/lib/libc++.1.dylib",
+    "_ZNSt11logic_errorC2EPKc": "/usr/lib/libc++.1.dylib",
+    "_ZNSt12length_errorD1Ev": "/usr/lib/libc++.1.dylib",
+    "_ZTISt12length_error": "/usr/lib/libc++.1.dylib",
+    "_ZTVSt12length_error": "/usr/lib/libc++.1.dylib",
+    "__cxa_allocate_exception": "/usr/lib/libc++.1.dylib",
+    "__cxa_free_exception": "/usr/lib/libc++.1.dylib",
+    "__cxa_throw": "/usr/lib/libc++.1.dylib",
+}
+
+# What both of the engine's .so files import, for the unixlib check, which has no engine. The selftest
+# compares it with them.
+ENGINE_MACHO_IMPORTS = {
+    "_Unwind_Resume",
+    "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc",
+    "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc",
+    "_ZNSt3__19to_stringEi",
+    "_ZdlPv",
+    "__error",
+    "__gxx_personality_v0",
+    "close",
+    "ftruncate",
+    "getenv",
+    "getpid",
+    "madvise",
+    "mmap",
+    "munmap",
+    "pthread_jit_write_protect_np",
+    "pthread_jit_write_protect_supported_np",
+    "shm_open",
+    "shm_unlink",
+    "thread_set_x86_64_compat",
 }
 
 
@@ -771,6 +819,21 @@ def finish(failed):
     return 1 if failed else 0
 
 
+def unixlib(path):
+    imports = set(MachO(path).imports)
+    if not imports:
+        print(f"::error::{path} imports nothing, so it isn't FEXUnixLib.cpp's object")
+        return 1
+    missing = imports - ENGINE_MACHO_IMPORTS - PATCHED_MACHO_EXTRA_IMPORTS.keys()
+    for name in sorted(missing):
+        print(f"::error::FEXUnixLib.cpp imports {name}, which is neither the engine's nor in compare.py's "
+              f"PATCHED_MACHO_EXTRA_IMPORTS")
+    if missing:
+        return 1
+    print(f"FEXUnixLib.cpp imports {len(imports)} symbols, each the engine's or an allowed patched one")
+    return 0
+
+
 def info(path):
     p = PE(path)
     g, a = p.build_id()
@@ -810,6 +873,9 @@ def selftest(engine):
             return d
 
         run("the engine's files against themselves", lambda: finish(run_files(engine, engine, True)), 0, "")
+
+        status.append(all(set(MachO(os.path.join(engine, rel)).imports) == ENGINE_MACHO_IMPORTS for rel in FILES[2:]))
+        print(f"{'ok' if status[-1] else 'FAIL'}: ENGINE_MACHO_IMPORTS are the engine's imports")
 
         d = copy()
         for rel in ALIASES:
@@ -927,6 +993,8 @@ def main():
     a = sys.argv[1:]
     if a[:1] == ["selftest"] and len(a) == 2:
         return selftest(a[1])
+    if a[:1] == ["unixlib"] and len(a) == 2:
+        return unixlib(a[1])
     if a[:1] == ["info"] and len(a) == 2:
         return info(a[1])
     if a[:1] == ["record"] and len(a) in (4, 5):
@@ -951,6 +1019,7 @@ def main():
     print("usage: compare.py baseline <mine> <engine> [strict | structural]\n"
           "       compare.py record <record dir> <source dir> <build dir> [<since>]\n"
           "       compare.py patched <mine> <engine> <base record> <head record> [<changed path>...]\n"
+          "       compare.py unixlib <object>\n"
           "       compare.py info <dll>\n"
           "       compare.py selftest <engine>", file=sys.stderr)
     return 2
