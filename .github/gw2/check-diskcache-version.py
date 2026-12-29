@@ -42,6 +42,7 @@ PIECES = {
     CORE + "DiskCache.cpp": [
         (r"struct __attribute__\(\(packed\)\) mesa_index_db_file_entry \{", None),
         (r"\bIndexExtraBlobHeader \{", None),
+        (r"MesaFOZ::foz_payload_key Key = \{\};", r"bool StoreDisk = true;"),
         (r"const size_t HeaderOffset = 0;", r"fextl::vector<uint32_t> ExactGuestCodeExtents;"),
     ],
 }

@@ -19,21 +19,26 @@ import tempfile
 SAVED = {f"x{n}" for n in range(18, 31)} | {f"v{n}" for n in range(6, 16)}
 SIZE = {"w": 4, "x": 8, "b": 1, "h": 2, "s": 4, "d": 8, "q": 16}
 
-# What the code under a label changes on purpose. Module.S has the reasons.
+# What a call may change: AAPCS64 has a callee keep only the lower half of v8-v15
+CALL = {"x30"} | {f"v{n}" for n in range(6, 16)}
+
+# What the code under a label, or a call there, changes on purpose. The sources have the reasons.
 EXEMPT = {
     "Module.S": {
         # an exit from the JIT, which keeps nothing in x23, takes the x64 return address into lr
         "ExitFunctionSuspendResumePoint": {"x23", "x30"},
         "ret_sp_misaligned": {"x30"},
         # never returns to a caller
-        "BeginSimulation": {"x30"},
-        # Wine's dispatcher returns with the lr it gets in x9
-        "#NtContinueNative": {"x30"},
-        "#NtRaiseExceptionNative": {"x30"},
-        "#NtAllocateVirtualMemoryExNative": {"x30"},
-        "#NtProtectVirtualMemoryNative": {"x30"},
-        "#NtQueryVirtualMemoryNative": {"x30"},
+        "a call in BeginSimulation": CALL,
+        # C++ calls these, and Wine's dispatcher returns with the lr it gets in x9
+        "a call in #NtContinueNative": CALL,
+        "a call in #NtRaiseExceptionNative": CALL,
+        "a call in #NtAllocateVirtualMemoryExNative": CALL,
+        "a call in #NtProtectVirtualMemoryNative": CALL,
+        "a call in #NtQueryVirtualMemoryNative": CALL,
     },
+    # C++ calls this too
+    "LoadConfig.S": {"a call in __icall_helper_arm64ec": CALL - {"x30"}},
 }
 
 NO_RESULT = re.compile(r"(b|b\..*|br|ret|brk|[ct]bn?z|cmp|cmn|tst|ccmp|ccmn|fcmpe?|fccmpe?|msr|nop|hint|bti|svc|prfu?m|dmb|dsb|isb|"
@@ -90,7 +95,7 @@ def memory(operands):
 
 def results(mnemonic, operands):
     if mnemonic in ("bl", "blr"):
-        return ["x30"]
+        return sorted(CALL)
     found = []
     if NO_RESULT.match(mnemonic) or not operands:
         pass
@@ -104,7 +109,7 @@ def results(mnemonic, operands):
     else:
         found = [register(o) for o in operands[:2 if TWO_RESULTS.match(mnemonic) else 1]]
     base, _, writeback = memory(operands)
-    return [r for r in found + ([register(base)] if writeback else []) if r]
+    return found + ([register(base)] if writeback else [])
 
 
 def step(index, instruction, state):
@@ -132,9 +137,10 @@ def step(index, instruction, state):
             name = register(value)
             if name in SAVED and value[0] in "xq" and name not in dict(changed):
                 slots[at[0], start] = value
-    if operands and operands[0] == "sp" and mnemonic in ("add", "sub", "mov", "and"):
+    if operands and operands[0] == "sp" and not NO_RESULT.match(mnemonic):
         by = re.fullmatch(r"#(\w+)", operands[2]) if len(operands) == 3 and operands[1] == "sp" else None
-        sp = (sp[0], sp[1] + int(by[1], 0) * (1 if mnemonic == "add" else -1)) if sp and by and mnemonic != "and" else (index, 0)
+        sign = {"add": 1, "sub": -1}.get(mnemonic)
+        sp = (sp[0], sp[1] + sign * int(by[1], 0)) if sp and by and sign else (index, 0)
     for i, name in enumerate(results(mnemonic, operands)):
         if name not in SAVED:
             continue
@@ -142,7 +148,8 @@ def step(index, instruction, state):
         value = operands[i] if i < len(operands) else ""
         if not (at and LOAD.match(mnemonic) and value[0] in "xq" and slots.get((at[0], at[1] + i * SIZE[value[0]])) == value):
             changed |= {(name, index)}
-    return changed, frozenset(slots.items()), sp
+    # What is below sp belongs to whatever is called or interrupts next
+    return changed, frozenset(s for s in slots.items() if sp and s[0][0] == sp[0] and s[0][1] >= sp[1]), sp
 
 
 def merge(a, b):
@@ -154,6 +161,9 @@ def check(text, exempt=None):
     code, labels = parse(text)
     exported = set(re.findall(r'^\s*\.globl\s+"?([^"\s]+)', text, re.M))
     found, reached, used = {}, set(), set()
+
+    def show(index):
+        return f"{code[index][1]} {', '.join(code[index][2])}".strip()
 
     def follow(entry):
         states = {labels[entry]: (frozenset(), frozenset(), (-1, 0))}
@@ -173,12 +183,12 @@ def check(text, exempt=None):
                 follows = ([] if mnemonic == "b" else follows) + ([] if target is None else [target])
                 leaves = target is None
             for name, by in after[0] if leaves else ():
-                label = code[by][0]
+                label = ("a call in " if code[by][1] in ("bl", "blr") else "") + code[by][0]
                 if name in exempt.get(label, ()):
                     used.add((label, name))
                 else:
-                    found.setdefault((name, by), f"{entry}: `{' '.join([code[by][1], ', '.join(code[by][2])])}` under {label} "
-                                     f"changes {name}, which isn't put back at `{mnemonic} {', '.join(operands)}`".replace(" `", " `"))
+                    found.setdefault((name, by), f"{entry}: `{show(by)}` under {code[by][0]} "
+                                     f"changes {name}, which isn't put back at `{show(index)}`")
             for target in follows:
                 state = merge(states[target], after) if target in states else after
                 if states.get(target) != state:
@@ -216,8 +226,17 @@ CASES = [
     ("a branch out of the file", "mov x27, x0\n b other", "x27"),
     ("a conditional one", "mov x27, x0\n cbz x0, other\n mov x27, x1\n brk #0", "x27"),
     ("an indirect jump", "mov x28, x0\n br x1", "x28"),
-    ("a save and restore", "stp x19, x30, [sp, #-32]!\n str q8, [sp, #16]\n mov x19, x0\n movi v8.4s, #0\n bl other\n"
+    ("a save and restore", "stp x19, x30, [sp, #-32]!\n str q8, [sp, #16]\n mov x19, x0\n movi v8.4s, #0\n"
      " ldr q8, [sp, #16]\n ldp x19, x30, [sp], #32\n ret", None),
+    ("one around a call", "stp x29, x30, [sp, #-176]!\n stp q6, q7, [sp, #16]\n stp q8, q9, [sp, #48]\n stp q10, q11, [sp, #80]\n"
+     " stp q12, q13, [sp, #112]\n stp q14, q15, [sp, #144]\n bl other\n ldp q6, q7, [sp, #16]\n ldp q8, q9, [sp, #48]\n"
+     " ldp q10, q11, [sp, #80]\n ldp q12, q13, [sp, #112]\n ldp q14, q15, [sp, #144]\n ldp x29, x30, [sp], #176\n ret", None),
+    ("a vector register across a call", "bl other\n ret", "v6"),
+    ("the upper half of one across an indirect call", "blr x16\n ret", "v15"),
+    ("a save below sp", "stp x29, x30, [sp, #-16]\n blr x16\n ldp x29, x30, [sp, #-16]\n ret", "x30"),
+    ("a restore from below sp", "str x19, [sp, #-16]!\n mov x19, x0\n add sp, sp, #16\n bl other\n ldr x19, [sp, #-16]\n ret", "x19"),
+    ("another sp", "str x19, [sp, #-16]!\n mov x19, x0\n orr sp, x0, #0x10\n ldr x19, [sp], #16\n ret", "x19"),
+    ("a restore after xzr", "stp x20, x19, [sp, #-16]!\n mov x19, x0\n ldp xzr, x19, [sp], #16\n ret", None),
     ("one with sub and add", "sub sp, sp, #32\n stp x19, x20, [sp, #16]\n mov x19, x0\n mov x20, x0\n"
      " ldp x19, x20, [sp, #16]\n add sp, sp, #32\n ret", None),
     ("a save without a restore", "str x19, [sp, #-16]!\n mov x19, x0\n add sp, sp, #16\n ret", "x19"),
