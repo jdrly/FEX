@@ -9,6 +9,7 @@
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/variable_length_integer.h"
 #include "../../../Source/Windows/Common/SuspendRelocator.h"
 
 #include <CodeEmitter/Emitter.h>
@@ -742,4 +743,70 @@ TEST_CASE("LookupSuspendBlockInfo - a safe point resumes at its block's start wh
     Config::Shutdown();
     munmap(CallRetStack, CallRetSize);
   }
+}
+
+TEST_CASE("LookupSuspendBlockInfo - a safe point count that can't fit in the tail reserves nothing") {
+  using namespace FEXCore;
+  using Backend = CPU::CPUBackend;
+  Config::Initialize();
+  Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
+  Config::Set(Config::CONFIG_SUSPENDWITHOUTPOLL, "1");
+
+  HostFeatures Features {};
+  Features.DCacheLineLog2 = 6;
+  auto CTX = Context::Context::CreateNewContext(Features);
+  DummySyscallHandler Syscall;
+  DummySignalDelegator Signal;
+  CTX->SetSyscallHandler(&Syscall);
+  CTX->SetSignalDelegator(&Signal);
+  CTX->SetSuspendWithoutPollActive(true);
+  REQUIRE(CTX->InitCore());
+  auto* const Thread = CTX->CreateThread(nullptr);
+  REQUIRE(Thread != nullptr);
+
+  // A block of 16 instructions whose tail says Count safe points and has the bytes of 1024, one for each offset
+  constexpr uint64_t CodeSize = 64;
+  constexpr size_t Fitting = 1024;
+  const auto Lookup = [&](size_t Count, Context::Context::SuspendBlockInfo& Info) {
+    std::vector<uint8_t> Block(CodeSize + sizeof(Backend::JITCodeTail));
+    const auto Append = [&](int64_t Value) {
+      uint8_t Bytes[9];
+      const size_t Size = Utils::vl64::Encode(Bytes, Value);
+      Block.insert(Block.end(), Bytes, Bytes + Size);
+    };
+    for (int i = 0; i < 3; ++i) {
+      Append(CodeSize / 4);
+    }
+    Append(Count);
+    for (size_t i = 0; i < 2 * Fitting; ++i) {
+      Append(0);
+    }
+    Block.resize((Block.size() + 15) & ~size_t {15});
+
+    const Backend::JITCodeHeader Header {.OffsetToBlockTail = CodeSize};
+    memcpy(Block.data(), &Header, sizeof(Header));
+    Backend::JITCodeTail Tail {};
+    Tail.Size = Block.size();
+    Tail.RIP = 0x1000;
+    Tail.OffsetToRIPEntries = sizeof(Tail);
+    Tail.HasSuspendSafePoints = true;
+    memcpy(Block.data() + CodeSize, &Tail, sizeof(Tail));
+
+    const auto Loaded = Thread->CPUBackend->LoadCachedCode(Block);
+    return CTX->LookupSuspendBlockInfo(Thread, reinterpret_cast<uint64_t>(Loaded.BlockBegin), Info);
+  };
+
+  Context::Context::SuspendBlockInfo Fits;
+  CHECK(Lookup(Fitting, Fits));
+  CHECK(Fits.SafePoints.size() == Fitting);
+  CHECK(Fits.SafePointRIP == 0x1000);
+
+  // 16 more than fit, as the bound counts the count's own bytes and the padding
+  Context::Context::SuspendBlockInfo TooMany;
+  CHECK_FALSE(Lookup(Fitting + 16, TooMany));
+  CHECK(TooMany.SafePoints.capacity() == 0);
+
+  CTX->DestroyThread(Thread);
+  CTX.reset();
+  Config::Shutdown();
 }
