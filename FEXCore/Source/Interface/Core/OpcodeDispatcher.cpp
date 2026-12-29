@@ -1224,10 +1224,11 @@ bool OpDispatchBuilder::NativeLeafCall(const X86Tables::DecodedOp& Op) {
     Ref Target = Op->OP == 0xE8 ? nullptr : LoadSourceGPR(Op, Op->Src[0], Op->Flags);
     Push(OpSize::i64Bit, ReturnPC);
     ABIFlagsDeadAtExit = true;
+    // A jump, as no ret of the native function would pop a call's entry from the call-return stack
     if (Target) {
-      ExitFunction(Target, BranchHint::Call, ReturnPC, InvalidNode);
+      ExitFunction(Target, BranchHint::IndirectJump);
     } else {
-      ExitRelocatedPC(Op, Op->Src[0].Literal(), BranchHint::Call, ReturnPC, InvalidNode);
+      ExitRelocatedPC(Op, Op->Src[0].Literal());
     }
   } else {
     Jump(Next);

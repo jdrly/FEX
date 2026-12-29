@@ -1927,7 +1927,7 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
     memcpy(Dest, HostBytes.data(), HostBytes.size());
   }
   ClearICache(Dest, HostBytes.size());
-  if (EntryHeaderLookup) {
+  if (TrackBlockStarts) {
     CurrentCodeBuffer->RegisterBlock(Dest);
   }
   if (BlockMap::Enabled()) {

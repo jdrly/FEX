@@ -457,6 +457,22 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
         REQUIRE(CTX->LookupSuspendBlockInfo(Thread, HostEntry + 4, MidInfo));
         CHECK(!MidInfo.IsAtSafePoint);
       }
+
+      // The copy a disk cache hit makes of the block has to be found as well
+      using Backend = FEXCore::CPU::CPUBackend;
+      const auto* const Begin = reinterpret_cast<const uint8_t*>(Info.BlockBegin);
+      Backend::JITCodeHeader Header;
+      memcpy(&Header, Begin, sizeof(Header));
+      Backend::JITCodeTail Tail;
+      memcpy(&Tail, Begin + Header.OffsetToBlockTail, sizeof(Tail));
+      const auto Loaded = Thread->CPUBackend->LoadCachedCode({Begin, Tail.Size});
+      const uint64_t LoadedBegin = reinterpret_cast<uint64_t>(Loaded.BlockBegin);
+      REQUIRE(LoadedBegin != Info.BlockBegin);
+      FEXCore::Context::Context::SuspendBlockInfo LoadedInfo;
+      REQUIRE(CTX->LookupSuspendBlockInfo(Thread, LoadedBegin + (HostEntry - Info.BlockBegin), LoadedInfo));
+      CHECK(LoadedInfo.BlockBegin == LoadedBegin);
+      CHECK(LoadedInfo.IsAtSafePoint);
+      CHECK(LoadedInfo.SafePointRIP == GuestRIP);
     }
 
     // Verify a predicted call-return branch shim (x87 reduced-precision copy ending in a direct call) is NOT
