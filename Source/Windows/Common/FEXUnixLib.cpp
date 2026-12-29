@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <FEXCore/fextl/fmt.h>
+#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include "Allocator.h"
 #include "FEXUnixLib.h"
 #include "Priv.h"
+#include "git_version.h"
 
 #define PR_SET_VMA 0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
@@ -295,6 +297,39 @@ bool CheckAPFLGHost(FEXUnixLib_CheckAPFLGHostArgs& Args) {
   }
 
   return Call(FEXUnixLibFunctions::CheckAPFLGHost, &Args) == STATUS_SUCCESS;
+}
+
+static uint64_t GetBlockMapTicks() {
+  FEXUnixLib_GetBlockMapTicksArgs Args {};
+  Call(FEXUnixLibFunctions::GetBlockMapTicks, &Args);
+  return Args.Ticks;
+}
+
+bool OpenBlockMap(const char* Directory) {
+  if (!Available()) {
+    return false;
+  }
+
+  FEXUnixLib_OpenBlockMapArgs Args {
+    .Directory = Directory,
+    .Capacity = FEXCore::BlockMap::FEX_BMAP_CAPACITY,
+    .MinAddress = FEX::Windows::Allocator::LowestFEXAddress,
+  };
+  if (Call(FEXUnixLibFunctions::OpenBlockMap, &Args) != STATUS_SUCCESS) {
+    return false;
+  }
+
+  FEXCore::BlockMap::Enable({
+    .Base = Args.Base,
+    .Capacity = Args.Capacity,
+    .PID = Args.PID,
+    .TimebaseNumer = Args.TimebaseNumer,
+    .TimebaseDenom = Args.TimebaseDenom,
+    .StartTicks = Args.StartTicks,
+    .Ticks = GetBlockMapTicks,
+    .BuildID = GIT_DESCRIBE_STRING,
+  });
+  return true;
 }
 
 } // namespace FEX::Windows::UnixLib

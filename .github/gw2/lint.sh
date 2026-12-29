@@ -31,4 +31,9 @@ python3 -I .github/gw2/prune.py selftest
 python3 -I .github/gw2/prune.py .github/gw2/protected-pins.txt </dev/null
 tests/gw2/run-check.zsh
 tests/gw2/scope-check.zsh
+# FEX_BLOCKMAP_DIR's writer and file, which need nothing else of FEX
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Werror -pthread -IFEXCore/include -IFEXCore/Source -ISource/Windows -o "$tmp/blockmap" \
+  tests/gw2/native/blockmap.cpp FEXCore/Source/Utils/BlockMap.cpp Source/Windows/UnixLib/FEXUnixLib.cpp
+mkdir "$tmp/blockmaps"
+"$tmp/blockmap" "$tmp/blockmaps"
 python3 -I .github/gw2/series.py

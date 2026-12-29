@@ -594,6 +594,17 @@
           "Requires a supported version of Mangohud to see the results"
         ]
       },
+      "BlockMap_Dir": {
+        "Type": "str",
+        "Default": "",
+        "AffectsCodeGen": "false",
+        "Desc": [
+          "ARM64EC only: an absolute host path. FEX writes fex-blockmap-<pid>.bin there, a log of the code buffers, blocks,",
+          "dispatcher ranges and guest images of the process, from which raw host PCs can be resolved offline.",
+          "The directory must exist, not be a symbolic link, belong to the user and be writable by nobody else.",
+          "Without one, or when the file can't be made, nothing is written. The generated code is the same either way."
+        ]
+      },
       "EnableGpuvisProfiling": {
         "Type": "bool",
         "Default": "false",

@@ -99,6 +99,11 @@ struct CodeBuffer {
   void RegisterBlock(const uint8_t* BlockBegin);
   const uint8_t* FindBlock(uintptr_t Address);
 
+  // The buffer's ID in the block map, 0 without one
+  uint32_t GetBlockMapLifetime() const {
+    return BlockMapLifetime;
+  }
+
   // Returns the base of the buffer.
   uint8_t* GetBufferBase() const {
     return Ptr;
@@ -112,6 +117,7 @@ private:
   uint8_t* Ptr;
   uint8_t* CodeBufferEnd;
   size_t AllocatedSize; // including guard page; see UsableSize()
+  uint32_t BlockMapLifetime {};
   void (*FreeCallback)(uint64_t Begin, uint64_t End) {};
 
   // Code buffer allocation information.
