@@ -2945,6 +2945,7 @@ private:
   fextl::set<uint64_t> InlineRetElideCallees;
   fextl::set<uint64_t> InlineFallthroughCallees;
   bool InlinedCall(const X86Tables::DecodedOp& Op, uint64_t Target);
+  bool NativeLeafCall(const X86Tables::DecodedOp& Op);
   bool InlinedRet(const X86Tables::DecodedOp& Op);
   bool Is64BitMode {};
   uint64_t Entry {};

@@ -402,6 +402,14 @@
         "HasSideEffects": true
       },
 
+      "NativeLeafCall u64:$Address": {
+        "Desc": ["Calls a body of the frontend's, see HLE::NativeLeaf, with the guest's registers in their static registers",
+                 "It changes any of the guest's volatile registers and NZCV. No SSA value may live across it",
+                 "One that can refuse returns with NZCV.Z clear if it did nothing"
+                ],
+        "HasSideEffects": true
+      },
+
       "CPUID i8:$InstSize": {
         "Desc": ["Calls in to the CPUID handler function to return emulated CPUID"],
         "HasSideEffects": true

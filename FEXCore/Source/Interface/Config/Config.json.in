@@ -1018,6 +1018,17 @@
           "the slot is on a read-only page of an image. A change of the page's protection drops the code that relies on it."
         ]
       },
+      "NativeLeafCalls": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "With TrustReadOnlyData and ABIFlags on Windows ARM64EC: a 64-bit call to one of a few short functions of the",
+          "engine's DLLs, such as memcpy or EnterCriticalSection, runs FEX's own body of it without leaving the block, while",
+          "the function's code is the one the body was written against. Off for a block compiled for single-stepping, with",
+          "SMCChecks=full, on a host with FEAT_AFP, and with the disk cache or code caching."
+        ]
+      },
       "ScalarUpper": {
         "Type": "bool",
         "Default": "false",

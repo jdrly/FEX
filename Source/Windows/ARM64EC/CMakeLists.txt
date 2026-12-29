@@ -1,6 +1,8 @@
 add_library(arm64ecfex SHARED
   Module.cpp
   Module.S
+  NativeLeaves.cpp
+  NativeLeaves.S
   libarm64ecfex.def
   $<TARGET_OBJECTS:FEXCore_object>)
 

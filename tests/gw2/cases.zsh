@@ -667,6 +667,17 @@ check cfgdispatch-on-indirectcache mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfo
 check cfgdispatch-trust mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon FEX_TRUSTREADONLYDATA=1
 check cfgdispatch-trust-indirectcache mine 60 cfgdispatch.exe "$cfgdispatch" $cfgfoldon $icacheon FEX_TRUSTREADONLYDATA=1
 
+# FEX_NATIVELEAFCALLS, under which a call to a short function of the engine's DLLs runs FEX's own body of
+# it. nativeleaf.exe (tests/gw2/nativeleaf.c) tests results, a refused call, a fault, a contested lock,
+# a suspended thread and another slot value. The fault's Rip says whether a body ran, which
+# GW2_NATIVELEAF_EXPECT=on asks for. Off under both FEXes, on under mine, alone and with
+# FEX_SUSPENDWITHOUTPOLL, whose suspends move the call out of line.
+nativeleaf='gw2 test nativeleaf: passed'
+leafon=(FEX_NATIVELEAFCALLS=1 FEX_TRUSTREADONLYDATA=1 FEX_ABIFLAGS=call GW2_NATIVELEAF_EXPECT=on)
+check nativeleaf both 120 nativeleaf.exe "$nativeleaf"
+check nativeleaf-on mine 120 nativeleaf.exe "$nativeleaf" $leafon
+check nativeleaf-on-suspendwithoutpoll mine 120 nativeleaf.exe "$nativeleaf" $leafon FEX_SUSPENDWITHOUTPOLL=1
+
 # jdrly/gw2-on-mac#410: FEX_SUSPENDWITHOUTPOLL, under which the ARM64EC JIT emits no doorbell poll
 # at block entries, backward jumps or inlined loop headers, and FEXUnixLib wraps Wine's SIGUSR1
 # handler to advance interrupted JIT threads out-of-line to the next guest basic-block boundary.

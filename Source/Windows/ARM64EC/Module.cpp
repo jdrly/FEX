@@ -54,6 +54,7 @@ $end_info$
 #include "Common/Handle.h"
 #include "DummyHandlers.h"
 #include "BTInterface.h"
+#include "NativeLeaves.h"
 #include "Windows/Common/SHMStats.h"
 
 #include <algorithm>
@@ -209,6 +210,7 @@ std::optional<FEX::Windows::InvalidationTracker> InvalidationTracker;
 std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
 std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
+std::optional<FEX::Windows::NativeLeaves> NativeLeaves; // With NativeLeafCalls
 bool X87ReducedPrecision {};
 // Set before ProcessInit by a Wine that calls __wine_fix_memory_info after each query of the guest
 bool WineFixesMemoryInfo {};
@@ -613,7 +615,8 @@ bool IsSuspendScratchAddress(FEXCore::Core::InternalThreadState* Thread, uint64_
 // Called before resuming a context with NtContinueNative, which bypasses the JIT entry points.
 void EnsureHardwareTSOForContinue(const ThreadCPUArea CPUArea, uint64_t Pc) {
   auto* Thread = CPUArea.ThreadState();
-  if (Thread && (IsDispatcherAddress(Pc) || CTX->IsAddressInCodeBuffer(Thread, Pc) || IsSuspendScratchAddress(Thread, Pc))) {
+  if (Thread && (IsDispatcherAddress(Pc) || CTX->IsAddressInCodeBuffer(Thread, Pc) || IsSuspendScratchAddress(Thread, Pc) ||
+                 FEX::Windows::NativeLeaves::Contains(Pc))) {
     FEX::Windows::HardwareTSO::EnsureOn(Thread->CurrentFrame);
   }
 }
@@ -622,10 +625,16 @@ void HandleImageMap(uint64_t Address, bool MainImage = false) {
   fextl::string ModulePath = FEX::Windows::GetSectionFilePath(Address);
   fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
   InvalidationTracker->HandleImageMap(ModuleName, Address);
+  if (NativeLeaves) {
+    NativeLeaves->HandleImageMap(ModuleName, Address);
+  }
   ImageTracker->HandleImageMap(ModulePath, Address, MainImage);
 }
 
 void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+  if (NativeLeaves) {
+    NativeLeaves->HandleImageUnmap(Address, Size);
+  }
   ImageTracker->HandleImageUnmap(Address, Size);
 }
 } // namespace
@@ -1057,6 +1066,11 @@ public:
     return InvalidationTracker->TrackReadOnlyData(Address);
   }
 
+  std::optional<FEXCore::HLE::NativeLeaf>
+  FindNativeLeaf(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, fextl::set<uint64_t>& CodePages) override {
+    return NativeLeaves ? NativeLeaves->Find(*this, Thread, Address, CodePages) : std::nullopt;
+  }
+
   void PreCompile() override {
     ProcessCrossProcessWork();
   }
@@ -1140,6 +1154,16 @@ static void AppendModuleRanges() {
   }
 }
 
+// Adds NativeLeaves.S to the block map, one range for each body
+static void AppendNativeLeafRanges() {
+  static constexpr uint32_t FirstID = 0x200; // After Module.S's
+  const auto Bodies = FEX::Windows::NativeLeaves::Bodies();
+  for (size_t i = 0; i < Bodies.size(); ++i) {
+    const auto* End = i + 1 < Bodies.size() ? Bodies[i + 1].first : NativeLeavesEnd;
+    FEXCore::BlockMap::AppendRange(FirstID + i, reinterpret_cast<uint64_t>(Bodies[i].first), reinterpret_cast<uint64_t>(End), Bodies[i].second);
+  }
+}
+
 NTSTATUS ProcessInit() {
   if (!InitSyscalls()) {
     return STATUS_NOT_SUPPORTED;
@@ -1182,6 +1206,7 @@ NTSTATUS ProcessInit() {
   if (!BlockMapDir().empty()) {
     if (FEX::Windows::UnixLib::OpenBlockMap(BlockMapDir().c_str())) {
       AppendModuleRanges();
+      AppendNativeLeafRanges();
     } else {
       LogMan::Msg::EFmt("FEX: Couldn't make the block map file; running without it");
     }
@@ -1238,6 +1263,11 @@ NTSTATUS ProcessInit() {
   Exception::HandlerConfig.emplace();
   InvalidationTracker.emplace(*CTX, Threads, WineFixesMemoryInfo);
   ImageTracker.emplace(*CTX, false);
+  FEX_CONFIG_OPT(NativeLeafCalls, NATIVELEAFCALLS);
+  FEX_CONFIG_OPT(TrustReadOnlyData, TRUSTREADONLYDATA);
+  if (NativeLeafCalls() && TrustReadOnlyData()) {
+    NativeLeaves.emplace();
+  }
 
   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
   HandleImageMap(reinterpret_cast<uint64_t>(MainModule), true);
@@ -1639,6 +1669,27 @@ static void PrepareContinueToJIT(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& 
                   Rung ? FEX::Windows::SuspendRelocator::Mode::Suspend : FEX::Windows::SuspendRelocator::Mode::ContinueCheck);
 }
 
+// The JIT's PC of the call to the native leaf a thread is in. The call may have run out of line, see StartSuspendXOL.
+static uint64_t NativeLeafCallSite(FEXCore::Core::InternalThreadState* Thread, const ARM64_NT_CONTEXT& NativeContext) {
+  const uint64_t Site = FEX::Windows::NativeLeaves::CallSite(NativeContext.Lr);
+  return IsSuspendScratchAddress(Thread, Site) ? GetFrontendThreadData(Thread)->SuspendScratch.LookupOrigPC(Site) : Site;
+}
+
+// Goes back from the native leaf to its call. A leaf changes nothing the call needs before the last instruction that can
+// fault, see NativeLeaves.S.
+static void RewindNativeLeaf(FEXCore::Core::InternalThreadState* Thread, ARM64_NT_CONTEXT& NativeContext) {
+  const uint64_t Site = NativeLeafCallSite(Thread, NativeContext);
+  if (IsSuspendScratchAddress(Thread, NativeContext.Lr)) {
+    auto* Data = GetFrontendThreadData(Thread);
+    if (Data->SuspendState) {
+      __atomic_store_n(&Data->SuspendState->ScratchCheckBegin, uint64_t {0}, __ATOMIC_RELEASE);
+      __atomic_store_n(&Data->SuspendState->ScratchCheckEnd, uint64_t {0}, __ATOMIC_RELEASE);
+    }
+    Data->SuspendScratch = {};
+  }
+  NativeContext.Pc = Site;
+}
+
 // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
 bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
   auto Thread = CPUArea.ThreadState();
@@ -1741,10 +1792,16 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress,
                                                                              FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-      CTX->SyncCurrentBlock(Thread, NativeContext->Pc);
-      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+      // A leaf goes back into the block that called it, so its write is one of that block's
+      const bool InLeaf = FEX::Windows::NativeLeaves::Contains(NativeContext->Pc);
+      const uint64_t BlockPC = InLeaf ? NativeLeafCallSite(Thread, *NativeContext) : NativeContext->Pc;
+      CTX->SyncCurrentBlock(Thread, BlockPC);
+      if (CTX->IsAddressInCodeBuffer(Thread, BlockPC) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
+        if (InLeaf) {
+          RewindNativeLeaf(Thread, *NativeContext);
+        }
         Exception::ReconstructThreadState(Thread, *NativeContext);
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
                           Thread->CurrentFrame->State.rip, FaultAddress);
@@ -1769,6 +1826,11 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {
     LogMan::Msg::DFmt("FEX: Forced assert");
     NtTerminateProcess(NtCurrentProcess(), 0x42);
+  }
+
+  if (FEX::Windows::NativeLeaves::Contains(NativeContext->Pc)) {
+    RewindNativeLeaf(Thread, *NativeContext);
+    IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
   }
 
   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {

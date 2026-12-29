@@ -194,6 +194,7 @@ namespace {
             break;
           }
           case OP_THUNK:
+          case OP_NATIVELEAFCALL:
             // Comes back with the guest registers host code left. No other operation that hands them out returns here.
             Regs.fill(Unknown);
             break;
