@@ -250,6 +250,8 @@ public:
     uint64_t SubblocksEnd {};
     uint64_t JumpThunksBegin {};
     bool IsAtSafePoint {};
+    // The start of the guest block at HostPC, if IsAtSafePoint
+    uint64_t SafePointRIP {};
     fextl::vector<uint64_t> SafePoints;
   };
 
