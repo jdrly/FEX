@@ -60,6 +60,7 @@ DispatchJump:
 RetToEntryThunk:
   mov x9, lr
 
+.globl check_target_ec
 check_target_ec:
   // Check if target is in fact x86 code
   ldr x16, [x18, #0x60] // TEB->PEB
@@ -74,6 +75,7 @@ check_target_ec:
   // The work runs on the emulator stack, which holds nothing while the thread is outside of the JIT, as in
   // BeginSimulation. It may change every register an ARM64 function may, so all that can hold x64 state are saved. The
   // full vector registers are, as x64 code expects all of xmm6-xmm15 back.
+.globl enter_jit_process_work
 enter_jit_process_work:
   ldr x16, [x17, #0x8] // ChpeV2CpuAreaInfo->EmulatorStackBase
   sub x16, x16, #0x190
@@ -151,6 +153,7 @@ enter_jit_dispatch:
   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
   br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
 
+.globl enter_jit_tso_on
 enter_jit_tso_on:
   TSO_SAVE_X64_STATE
   mov w0, #1
@@ -441,3 +444,7 @@ EXIT_FUNCTION_COUNTED ExitFunctionECCountedSkipFPCRFrameDoorbell, ExitFunctionEC
 .global SuspendRedirectStub
 SuspendRedirectStub:
   brk #0xCAF0
+
+  // The end of this file's code for the block map (AppendModuleRanges). Nothing may come after it.
+.global ModuleCodeEnd
+ModuleCodeEnd:

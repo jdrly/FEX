@@ -17,6 +17,7 @@ $end_info$
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Utils/Allocator.h>
+#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Threads.h>
 #include <FEXCore/Utils/Profiler.h>
@@ -89,6 +90,14 @@ extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
 extern void* ExitFunctionSuspendResumePoint;
 extern void* SuspendRedirectStub;
+extern void* DispatchJump;
+extern void* RetToEntryThunk;
+extern void* check_target_ec;
+extern void* enter_jit_process_work;
+extern void* ExitToX64;
+extern void* enter_jit_tso_on;
+extern void* BeginSimulation;
+extern void* ModuleCodeEnd;
 extern uint64_t SyscallTable[];
 extern uint64_t SyscallTableEnd[];
 
@@ -1092,6 +1101,41 @@ static_assert(offsetof(FEXCore::Core::CpuStateFrame, SuspendDoorbell) == 0x530,
 
 FEX_DEFINE_WINE_APFLG_CPSR_PROBE(ProbeWineAPFLGCPSR, "\"#NtContinueNative\"")
 
+// Adds Module.S to the block map, one range from each of these labels to the next. They are in the file's order.
+static void AppendModuleRanges() {
+  static constexpr uint32_t FirstID = 0x100; // After the dispatcher's
+  const std::pair<const void*, std::string_view> Labels[] = {
+    {&DispatchJump, "ec_dispatch_jump"},
+    {&RetToEntryThunk, "ec_dispatch_ret"},
+    {&check_target_ec, "ec_check_target"},
+    {&enter_jit_process_work, "ec_process_work"},
+    {&ExitToX64, "ec_entry"},
+    {&enter_jit_tso_on, "ec_entry_tso_on"},
+    {&BeginSimulation, "ec_begin_simulation"},
+    {&ExitFunctionEC, "ec_exit"},
+    {&ExitFunctionECSkipFPCR, "ec_exit_skip_fpcr"},
+    {&ExitFunctionSuspendResumePoint, "ec_exit_thunk"},
+    {&ExitFunctionSuspendPoint, "ec_exit_suspend"},
+    {&TSOSyscallDispatcher, "tso_syscall_dispatcher"},
+    {&TSOUnixCallDispatcher, "tso_unix_call_dispatcher"},
+    {SyscallTable, "syscall_table"},
+    {SyscallTableEnd, "direct_syscalls"},
+    {&CheckCall, "check_call"},
+    {&ExitFunctionECCounted, "ec_exit_counted"},
+    {&ExitFunctionECCountedSkipFPCR, "ec_exit_counted_skip_fpcr"},
+    {&ExitFunctionECFrameDoorbell, "ec_exit_frame_doorbell"},
+    {&ExitFunctionECSkipFPCRFrameDoorbell, "ec_exit_skip_fpcr_frame_doorbell"},
+    {&ExitFunctionECCountedFrameDoorbell, "ec_exit_counted_frame_doorbell"},
+    {&ExitFunctionECCountedSkipFPCRFrameDoorbell, "ec_exit_counted_skip_fpcr_frame_doorbell"},
+    {&SuspendRedirectStub, "suspend_redirect"},
+    {&ModuleCodeEnd, {}},
+  };
+  for (size_t i = 0; i + 1 < std::size(Labels); ++i) {
+    FEXCore::BlockMap::AppendRange(FirstID + i, reinterpret_cast<uint64_t>(Labels[i].first),
+                                   reinterpret_cast<uint64_t>(Labels[i + 1].first), Labels[i].second);
+  }
+}
+
 NTSTATUS ProcessInit() {
   if (!InitSyscalls()) {
     return STATUS_NOT_SUPPORTED;
@@ -1127,6 +1171,16 @@ NTSTATUS ProcessInit() {
   }
   if (FEX::Windows::UnixLib::JITWriteProtectSupported()) {
     FEX::Windows::Allocator::EnableJITWriteProtect();
+  }
+
+  // Before the context, whose dispatcher and code buffers it records
+  FEX_CONFIG_OPT(BlockMapDir, BLOCKMAP_DIR);
+  if (!BlockMapDir().empty()) {
+    if (FEX::Windows::UnixLib::OpenBlockMap(BlockMapDir().c_str())) {
+      AppendModuleRanges();
+    } else {
+      LogMan::Msg::EFmt("FEX: Couldn't make the block map file; running without it");
+    }
   }
 
   {
@@ -1244,6 +1298,10 @@ NTSTATUS ProcessInit() {
 // for another process, or for the current one by handle, which ends it without running more code in it, needs nothing.
 void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
   if (Handle) {
+    if (Handle == NtCurrentProcess() && !After) {
+      // The last call of a normal exit, once the DLL detach routines ran
+      FEXCore::BlockMap::Seal();
+    }
     return;
   }
 

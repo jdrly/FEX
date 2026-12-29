@@ -50,6 +50,7 @@ private:
   struct MappedImageInfo {
     FEXCore::ExecutableFileInfo Info;
     FEXCore::ExecutableFileSectionInfo SectionInfo;
+    uint32_t BlockMapLifetime {}; // The image's ID in the block map, 0 without one
 
     MappedImageInfo(std::string_view Path, uint64_t Address, ArchImageNtHeaders* Nt,
                     fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations);

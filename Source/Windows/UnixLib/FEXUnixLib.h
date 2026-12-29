@@ -19,6 +19,8 @@ enum class FEXUnixLibFunctions : uint32_t {
   InstallSuspendHandler,
   RegisterSuspendThread,
   CheckAPFLGHost,
+  OpenBlockMap,
+  GetBlockMapTicks,
   MAX,
 };
 
@@ -166,3 +168,24 @@ struct FEXUnixLib_CheckAPFLGHostArgs {
   uint32_t AllowInVM;
 };
 static_assert(sizeof(FEXUnixLib_CheckAPFLGHostArgs) == 8);
+
+// FEX_BLOCKMAP_DIR: creates and maps <Directory>/fex-blockmap-<pid>.bin, Capacity zeroed bytes. Its format is FEXCore's
+// (FEXCore/Utils/BlockMap.h).
+struct FEXUnixLib_OpenBlockMapArgs {
+  const char* Directory;
+  uint64_t Capacity;
+  // The mapping must start at or above this address
+  uint64_t MinAddress;
+  void* Base;
+  uint64_t StartTicks;
+  uint32_t PID;
+  uint32_t TimebaseNumer;
+  uint32_t TimebaseDenom;
+  uint32_t Pad;
+};
+static_assert(sizeof(FEXUnixLib_OpenBlockMapArgs) == 56);
+
+struct FEXUnixLib_GetBlockMapTicksArgs {
+  uint64_t Ticks;
+};
+static_assert(sizeof(FEXUnixLib_GetBlockMapTicksArgs) == 8);

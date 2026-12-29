@@ -26,6 +26,7 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/EnumUtils.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -1711,6 +1712,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     }
   }
 
+  const size_t RIPEntriesSize = JITRIPEntriesLocation - JITRIPEntriesBegin;
+
   if (PendingVectorSize) {
     JITBlockTail.HasPendingVectors = true;
     JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, SpillSlots);
@@ -1788,6 +1791,21 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     CurrentCodeBuffer->RegisterBlock(CodeData.BlockBegin);
   }
 
+  if (BlockMap::Enabled()) {
+    // The RIP entries are read from the temporary buffer, so before it is given up
+    BlockMap::AppendBlock({
+      .LifetimeID = CurrentCodeBuffer->GetBlockMapLifetime(),
+      .BlockBegin = CodeData.BlockBegin,
+      .GuestRIP = Entry,
+      .SubblocksEnd = SubblocksEndOffset,
+      .JumpThunksBegin = JumpThunksBeginOffset,
+      .ExecCodeEnd = ExecCodeEndOffset,
+      .Copied = false,
+      .NumberOfRIPEntries = JITBlockTail.NumberOfRIPEntries,
+      .RIPEntries = {JITRIPEntriesBegin, RIPEntriesSize},
+    });
+  }
+
   TempCodeBufferAllocator.DelayedDisownBuffer();
 
   ClearICache(CodeBegin, CodeOnlySize);
@@ -1827,6 +1845,61 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   return std::move(CodeData);
 }
 
+// The size of the Count RIP entries at the start of Data, or nullopt when one of them ends outside of Data or lies
+// outside of the CodeSize bytes from the block's header.
+static std::optional<size_t> ValidateRIPEntries(std::span<const uint8_t> Data, uint32_t Count, uint64_t CodeSize) {
+  size_t Size {};
+  uint64_t HostOffset {};
+  for (uint32_t i = 0; i < Count; ++i) {
+    // Decodes from a copy, as a vl64pair can read past its first byte before its size is known
+    uint8_t Bytes[17] {};
+    memcpy(Bytes, Data.data() + Size, std::min(sizeof(Bytes), Data.size() - Size));
+    const auto Entry = FEXCore::Utils::vl64pair::Decode(Bytes);
+    if (Entry.Size > Data.size() - Size || Entry.IntegerARMPC > CodeSize - HostOffset) {
+      return std::nullopt;
+    }
+    Size += Entry.Size;
+    HostOffset += Entry.IntegerARMPC;
+  }
+  return Size;
+}
+
+static void AppendCopiedBlock(uint32_t LifetimeID, const uint8_t* BlockBegin, size_t Size) {
+  CPUBackend::JITCodeHeader Header;
+  CPUBackend::JITCodeTail Tail;
+  if (Size < sizeof(Header)) {
+    return;
+  }
+  memcpy(&Header, BlockBegin, sizeof(Header));
+  const uint64_t TailOffset = Header.OffsetToBlockTail;
+  if (TailOffset + sizeof(Tail) > Size) {
+    return;
+  }
+  memcpy(&Tail, BlockBegin + TailOffset, sizeof(Tail));
+
+  // The cache doesn't store where the block's parts end, so all three offsets are the end of its code and literals
+  BlockMap::JITBlock Block {
+    .LifetimeID = LifetimeID,
+    .BlockBegin = BlockBegin,
+    .GuestRIP = Tail.RIP,
+    .SubblocksEnd = TailOffset,
+    .JumpThunksBegin = TailOffset,
+    .ExecCodeEnd = TailOffset,
+    .Copied = true,
+    .NumberOfRIPEntries = 0,
+    .RIPEntries = {},
+  };
+  const uint64_t EntriesOffset = TailOffset + Tail.OffsetToRIPEntries;
+  if (Tail.OffsetToRIPEntries >= sizeof(Tail) && EntriesOffset <= Size) {
+    const std::span<const uint8_t> Entries {BlockBegin + EntriesOffset, Size - EntriesOffset};
+    if (const auto EntriesSize = ValidateRIPEntries(Entries, Tail.NumberOfRIPEntries, TailOffset)) {
+      Block.NumberOfRIPEntries = Tail.NumberOfRIPEntries;
+      Block.RIPEntries = Entries.first(*EntriesSize);
+    }
+  }
+  BlockMap::AppendBlock(Block);
+}
+
 CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> HostBytes) {
   // we stored it aligned, better still be?
   LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
@@ -1840,6 +1913,9 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
   ClearICache(Dest, HostBytes.size());
   if (EntryHeaderLookup) {
     CurrentCodeBuffer->RegisterBlock(Dest);
+  }
+  if (BlockMap::Enabled()) {
+    AppendCopiedBlock(CurrentCodeBuffer->GetBlockMapLifetime(), Dest, HostBytes.size());
   }
 
   CPUBackend::CompiledCode Result;
