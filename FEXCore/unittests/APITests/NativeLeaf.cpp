@@ -726,7 +726,8 @@ TEST_CASE("NativeLeaf - a call that faulted can run again") {
 
 namespace {
 // The guest: a program with import slots and stubs, and a DLL whose exports start with an ARM64EC fast-forward sequence.
-// What would be the native function behind one is x86 code here, which counts its calls and returns ORDINARY.
+// What would be the native function behind one is x86 code here, which counts its calls and returns ORDINARY. It goes back
+// without a ret, as a native one pops no entry of the call-return stack for a return the caller's unit has no code for.
 constexpr uint64_t SLOTS = 0 * PAGE;
 constexpr uint64_t TEXT = 1 * PAGE;
 constexpr uint64_t STUBS = 2 * PAGE;
@@ -1030,10 +1031,11 @@ private:
         Put<uint32_t>(Function, 0x14000000U | (((FunctionOf(Index("memmove")) - Function) / 4) & 0x03FFFFFFU));
       } else {
         PutBranch(Function, {0x48, 0xFF, 0x05}, COUNTER); // inc qword [rip + COUNTER]
-        PutCode(Function + 7, {0xB8});                    // mov eax, ORDINARY; ret
+        PutCode(Function + 7, {0xB8});                    // mov eax, ORDINARY
         Put<uint32_t>(Function + 8, ORDINARY);
-        PutCode(Function + 12, {0xC3});
-        Put<uint32_t>(Function + 16, i); // Makes each one's bytes its own
+        PutCode(Function + 12, {0x48, 0x8D, 0x64, 0x24, 0x08, // lea rsp, [rsp + 8]
+                                0xFF, 0x64, 0x24, 0xF8});     // jmp [rsp - 8]
+        Put<uint32_t>(Function + 24, i); // Makes each one's bytes its own
       }
       Put<uint32_t>(DLL_EXPORTS + 0x100 + 4 * i, Entry - DLL);
       Put(SLOTS + 8 * i, Address(Entry));
@@ -1477,8 +1479,8 @@ TEST_CASE("NativeLeafCalls - a suspend that waited for a leaf goes on through it
   const uint64_t Refused = RefusedAt(G.LastLR);
   CHECK(!FEX::Windows::SuspendRelocator::detail::ContainsSorted(Info.SafePoints, Refused));
   CHECK(Copy.LookupOrigPC(RefusedAt(Copy.ScratchEntryPC)) == Refused);
-  // The linker makes the direct call a plain branch, as its return is unknown
-  const auto Kind = How == Via::Slot ? TrapKind::IndirectCall : TrapKind::DirectBranch;
+  // The call leaves as a jump, as its return is unknown
+  const auto Kind = How == Via::Slot ? TrapKind::IndirectBranch : TrapKind::DirectBranch;
   const auto Exit = std::ranges::find_if(Copy.Traps, [&](const auto& Trap) { return Trap.OrigPC >= Refused && Trap.Kind == Kind; });
   REQUIRE(Exit != Copy.Traps.end());
   if (How == Via::Stub) {

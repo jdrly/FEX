@@ -62,6 +62,10 @@ differently. The hash is what makes this safe: a `d3dx9_43.dll` compiled another
 - What differs from the ordinary call when it's on: the return address and `rbx` aren't written to the guest's stack
   below and above `rsp`, a fault's address is the `call`, and Wine's `TRACE` in the D3DX functions prints nothing.
 - After a refusal the return address isn't an entry point of the block, so the first return compiles a block there.
+- The ordinary call after a refusal leaves the unit as a jump and pushes nothing on the call-return stack, whatever the
+  inlining options are. The function is native, and its return comes in through `ec_enter` (`Dispatcher.cpp`), which
+  pops an entry only when it matches, so one for a return without an entry point would stay for good. Other calls
+  without one can reach x86 code, whose `ret` pops an entry on a miss when inlining is off, so they still push it.
 - An engine move needs the hashes checked again. A function that changed falls back to the ordinary call until its body
   is compared with the new code.
 - I haven't measured a game. `FEX_BLOCKMAP_DIR` lists each body, so a sampler can tell them apart.
