@@ -426,6 +426,15 @@ DEF_OP(Thunk) {
   EmitHelperReturnSuspendCheck();
 }
 
+DEF_OP(NativeLeafCall) {
+  const auto Op = IROp->C<IR::IROp_NativeLeafCall>();
+  // Not a bl: nothing keeps the code buffers within its reach of the body, and this code is written to a temporary buffer.
+  // A suspend relocates the blr like that of any helper which returns.
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Op->Address, CPU::Arm64Emitter::PadType::NOPAD);
+  blr(TMP1);
+  EmitHelperReturnSuspendCheck();
+}
+
 DEF_OP(ValidateCode) {
   auto Op = IROp->C<IR::IROp_ValidateCode>();
   auto Base = GetReg(Op->Address).X();

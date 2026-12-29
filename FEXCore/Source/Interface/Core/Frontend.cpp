@@ -1396,6 +1396,11 @@ bool Decoder::InstCanContinue() const {
     return true;
   }
 
+  // It comes straight back
+  if (BlockInfo.NativeLeafCalls.contains(DecodeInst->PC)) {
+    return true;
+  }
+
   uint64_t TargetRIP = 0;
   const auto GPRSize = GetGPROpSize();
 
@@ -2576,8 +2581,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
         break;
       }
 
+      const bool IsNativeLeafCall = TrackNativeLeafCall();
       if (!InstCanContinue()) {
-        if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP) {
+        if (!IsNativeLeafCall && (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_SETS_RIP)) {
           // If we have multiblock enabled
           // If the branch target is within our multiblock range then we can keep going on
           // We don't want to short circuit this since we want to calculate our ranges still
@@ -2709,12 +2715,78 @@ bool Decoder::UsesCodeCache() const {
          EnableCodeCaching() || EnableCodeCacheValidation();
 }
 
-std::optional<Decoder::CFGDispatchThunk> Decoder::TrackCFGDispatchThunk(uint64_t SlotAddress) {
+bool Decoder::CanFollowTargets() const {
   const auto& State = Thread->CurrentFrame->State;
-  // A step or a breakpoint has to stop on the thunk, full checks validate only the unit's own instructions, and a
-  // cache's key doesn't cover the thunk
-  if (!BlockInfo.Is64BitMode || MaxInst == 1 || State.flags[X86State::RFLAG_TF_RAW_LOC] || State.Dr7 ||
-      CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || UsesCodeCache()) {
+  // A step or a breakpoint has to stop on the target, full checks validate only the unit's own instructions, and a
+  // cache's key doesn't cover the target
+  return BlockInfo.Is64BitMode && MaxInst != 1 && !State.flags[X86State::RFLAG_TF_RAW_LOC] && !State.Dr7 &&
+         CTX->Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL && !UsesCodeCache();
+}
+
+bool Decoder::TrackNativeLeafCall() {
+  // With FEAT_AFP the JIT's FPCR isn't the one native code runs with. The checks of an inlined callee take a call for the
+  // end of a block. The lock bodies need LSE.
+  if (!CTX->Config.NativeLeafCalls() || !CTX->Config.TrustReadOnlyData() || CurrentOrigin ||
+      !(DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) || CTX->HostFeatures.SupportsAFP ||
+      !CTX->HostFeatures.SupportsAtomics || !CTX->ABIFlagsDead(DecodeInst->PC, FEXCore::Config::CONFIG_ABIFLAGS_CALL) ||
+      !CanFollowTargets()) {
+    return false;
+  }
+
+  // What the unit relies on, which it only watches if the call gets a leaf
+  fextl::set<uint64_t> Pages;
+  const auto ReadSlot = [&](uint64_t Slot, uint64_t* Value) {
+    // Before the read, as a value from before the page is tracked could be out of date
+    if (Slot % sizeof(*Value) != 0 || !CTX->SyscallHandler->TrackReadOnlyData(Thread, Slot) ||
+        FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Value, reinterpret_cast<const void*>(Slot), sizeof(*Value)) != sizeof(*Value)) {
+      return false;
+    }
+    Pages.insert(Slot & FEXCore::Utils::FEX_PAGE_MASK);
+    return true;
+  };
+
+  const uint64_t NextRIP = DecodeInst->PC + DecodeInst->InstSize;
+  uint64_t Target;
+  // Without prefixes, and not the far call of FF /3
+  if (Instruction[0] == 0xE8 && DecodeInst->InstSize == 5) {
+    Target = NextRIP + DecodeInst->Src[0].Literal();
+  } else if (Instruction[0] != 0xFF || Instruction[1] != 0x15 || DecodeInst->InstSize != 6 ||
+             !ReadSlot(NextRIP + static_cast<int32_t>(DecodeInst->Src[0].Data.RIPLiteral.Value), &Target)) {
+    return false;
+  }
+
+  // The caller's import stub, and that of a DLL which passes the call on to another one
+  constexpr size_t MaxStubs = 2;
+  for (size_t i = 0;; ++i) {
+    if (const auto Leaf = CTX->SyscallHandler->FindNativeLeaf(Thread, Target, Pages)) {
+      BlockInfo.CodePages.insert(Pages.begin(), Pages.end());
+      BlockInfo.NativeLeafCalls.insert_or_assign(DecodeInst->PC, *Leaf);
+      return true;
+    }
+
+    // jmp [rip + disp32], with or without a REX.W. As for the CFG thunk, the query comes before the read.
+    std::array<uint8_t, 7> Stub;
+    const auto Range = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Target);
+    if (i == MaxStubs || Target < Range.Base || Target + Stub.size() > Range.Base + Range.Size || Range.Writable || Range.ValidateCode ||
+        FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Stub.data(), reinterpret_cast<const void*>(Target), Stub.size()) != Stub.size()) {
+      return false;
+    }
+    const size_t Prefix = Stub[0] == 0x48;
+    if (Stub[Prefix] != 0xFF || Stub[Prefix + 1] != 0x25) {
+      return false;
+    }
+    Pages.insert(Target & FEXCore::Utils::FEX_PAGE_MASK);
+    Pages.insert((Target + Prefix + 5) & FEXCore::Utils::FEX_PAGE_MASK);
+    int32_t Offset;
+    memcpy(&Offset, &Stub[Prefix + 2], sizeof(Offset));
+    if (!ReadSlot(Target + Prefix + 6 + Offset, &Target)) {
+      return false;
+    }
+  }
+}
+
+std::optional<Decoder::CFGDispatchThunk> Decoder::TrackCFGDispatchThunk(uint64_t SlotAddress) {
+  if (!CanFollowTargets()) {
     return std::nullopt;
   }
 
@@ -2807,6 +2879,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.EntryPoints = {PC};
   BlockInfo.InlinedCalls.clear();
   BlockInfo.InlinedCallSites.clear();
+  BlockInfo.NativeLeafCalls.clear();
   BlockOrigin.clear();
   InvalidBlocks.clear();
   CurrentOrigin = 0;

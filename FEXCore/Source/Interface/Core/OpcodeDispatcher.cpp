@@ -1191,7 +1191,58 @@ void OpDispatchBuilder::LEAVEOp(OpcodeArgs) {
   StoreGPRRegister(X86State::REG_RBP, NewGPR, OperandSize);
 }
 
+// FEX_NATIVELEAFCALLS (docs/gw2/adr/0033): the leaf reads its arguments from the static registers and leaves its result
+// there. It has an IR block of its own, so nothing is live in a register it changes. Where it refuses, the ordinary call
+// leaves the unit, which has no entry point for it to come back to.
+bool OpDispatchBuilder::NativeLeafCall(const X86Tables::DecodedOp& Op) {
+  const auto& Calls = Thread->FrontendDecoder->GetDecodedBlockInfo()->NativeLeafCalls;
+  const auto Leaf = Calls.find(Op->PC);
+  if (Leaf == Calls.end()) {
+    return false;
+  }
+
+  CalculateDeferredFlags();
+  ABIFlagsDeadAtExit = true;
+  FlushRegisterCache();
+  InvalidateABIFlags();
+  auto CallBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
+  auto Next = CreateNewCodeBlockAfter(CallBlock);
+  Jump(CallBlock);
+  SetCurrentCodeBlock(CallBlock);
+  StartNewBlock();
+  _NativeLeafCall(Leaf->second.Address);
+
+  if (Leaf->second.CanRefuse) {
+    auto Refused = CreateNewCodeBlockAtEnd();
+    const auto Test = CondJumpNZCV(CondClass::NEQ);
+    SetTrueJumpTarget(Test, Refused);
+    SetFalseJumpTarget(Test, Next);
+    SetCurrentCodeBlock(Refused);
+    StartNewBlock();
+    _GuestOpcode(static_cast<int32_t>(Op->PC - Entry));
+    const auto ReturnPC = GetRelocatedPC(Op);
+    Ref Target = Op->OP == 0xE8 ? nullptr : LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+    Push(OpSize::i64Bit, ReturnPC);
+    ABIFlagsDeadAtExit = true;
+    if (Target) {
+      ExitFunction(Target, BranchHint::Call, ReturnPC, InvalidNode);
+    } else {
+      ExitRelocatedPC(Op, Op->Src[0].Literal(), BranchHint::Call, ReturnPC, InvalidNode);
+    }
+  } else {
+    Jump(Next);
+  }
+
+  SetCurrentCodeBlock(Next);
+  StartNewBlock();
+  return true;
+}
+
 void OpDispatchBuilder::CALLOp(OpcodeArgs) {
+  if (NativeLeafCall(Op)) {
+    return;
+  }
+
   const auto GPRSize = GetGPROpSize();
 
   BlockSetRIP = true;
@@ -1249,6 +1300,10 @@ Ref OpDispatchBuilder::LoadExitTarget(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
+  if (NativeLeafCall(Op)) {
+    return;
+  }
+
   BlockSetRIP = true;
 
   const auto Size = OpSizeFromSrc(Op);
