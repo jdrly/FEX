@@ -754,7 +754,7 @@ enum class Via { Slot, Stub, StubRex, Forward };
 
 class Guest final : public FEXCore::HLE::SyscallHandler {
 public:
-  explicit Guest(const Options& Set, bool AFP = false) {
+  explicit Guest(const Options& Set, bool AFP = false, bool Atomics = true) {
     Image = Map(MAPPED_SIZE);
     BuildImage();
 
@@ -769,7 +769,7 @@ public:
 
     FEXCore::HostFeatures Features {};
     Features.DCacheLineLog2 = 4;
-    Features.SupportsAtomics = true;
+    Features.SupportsAtomics = Atomics;
     Features.SupportsAFP = AFP;
     Features.ProcessFeatures.Is64BitMode = true;
     CTX = FEXCore::Context::Context::CreateNewContext(Features);
@@ -1240,6 +1240,15 @@ TEST_CASE("NativeLeafCalls - every other call is the ordinary one") {
     {"function changed", [](Guest& G) { G.Put<uint8_t>(DLL_FUNCTIONS + 20, 0xFF); }},
     {"function changed before its range is known",
      [](Guest& G) { G.ChangeInQuery = {DLL_FUNCTIONS, [&G] { G.Put<uint8_t>(DLL_FUNCTIONS + 20, 0xFF); }}; }},
+    // By way of another jump to the same function
+    {"entry changed before its range is known",
+     [](Guest& G) {
+       G.ChangeInQuery = {DLL_ENTRIES, [&G] {
+                            constexpr uint64_t Jump = DLL_FUNCTIONS + PAGE;
+                            G.Put<uint32_t>(Jump, 0x14000000U | ((-PAGE / 4) & 0x03FFFFFFU));
+                            G.Put(DLL_ENTRIES + 10, static_cast<int32_t>(Jump - (DLL_ENTRIES + 14)));
+                          }};
+     }},
     {"entry writable", [](Guest& G) { G.WritablePage = DLL_ENTRIES; }},
     {"function writable", [](Guest& G) { G.WritablePage = DLL_FUNCTIONS; }},
     {"function validated", [](Guest& G) { G.ValidatedPage = DLL_FUNCTIONS; }},
@@ -1304,6 +1313,11 @@ TEST_CASE("NativeLeafCalls - every other call is the ordinary one") {
     CHECK_FALSE(G.HasLeaf(TEXT));
   }
   {
+    Guest G {On, false, false};
+    G.PutCaller(TEXT, "floorf", Via::Slot);
+    CHECK_FALSE(G.HasLeaf(TEXT));
+  }
+  {
     Guest G {On};
     G.PutCaller(TEXT, "patched", Via::Slot);
     CHECK_FALSE(G.HasLeaf(TEXT));
@@ -1360,6 +1374,22 @@ TEST_CASE("NativeLeafCalls - a fault in a leaf is the call's") {
   const uint64_t Site = NativeLeaves::CallSite(G.LastLR);
   CHECK(G.Context().IsAddressInCodeBuffer(G.ThreadState(), Site));
   CHECK(G.Context().RestoreRIPFromHostPC(G.ThreadState(), Site) == G.Address(TEXT + Guest::CALL_AT));
+}
+
+TEST_CASE("NativeLeafCalls - a fault in the ordinary call after a refusal is the call's") {
+  const auto How = GENERATE(Via::Slot, Via::Stub);
+  Guest G {On};
+  G.PutCaller(TEXT, "sqrtf", How);
+  REQUIRE(G.HasLeaf(TEXT));
+  CHECK(G.Run(TEXT, {}, {V128 {std::bit_cast<uint32_t>(-1.0f)}}).Ordinary == 1);
+
+  // The branch after the call goes to the block that pushes the return address
+  const auto* const Branch = reinterpret_cast<const vixl::aarch64::Instruction*>(G.LastLR);
+  REQUIRE(Branch->IsCondBranchImm());
+  const auto Refused = reinterpret_cast<uint64_t>(Branch->GetImmPCOffsetTarget());
+  for (uint64_t PC = Refused; PC < Refused + 16; PC += 4) {
+    CHECK(G.Context().RestoreRIPFromHostPC(G.ThreadState(), PC) == G.Address(TEXT + Guest::CALL_AT));
+  }
 }
 
 TEST_CASE("NativeLeafCalls - a suspend's copy of the call comes back to the copy, and a fault there is the call's") {

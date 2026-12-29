@@ -2725,10 +2725,11 @@ bool Decoder::CanFollowTargets() const {
 
 bool Decoder::TrackNativeLeafCall() {
   // With FEAT_AFP the JIT's FPCR isn't the one native code runs with. The checks of an inlined callee take a call for the
-  // end of a block.
+  // end of a block. The lock bodies need LSE.
   if (!CTX->Config.NativeLeafCalls() || !CTX->Config.TrustReadOnlyData() || CurrentOrigin ||
       !(DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) || CTX->HostFeatures.SupportsAFP ||
-      !CTX->ABIFlagsDead(DecodeInst->PC, FEXCore::Config::CONFIG_ABIFLAGS_CALL) || !CanFollowTargets()) {
+      !CTX->HostFeatures.SupportsAtomics || !CTX->ABIFlagsDead(DecodeInst->PC, FEXCore::Config::CONFIG_ABIFLAGS_CALL) ||
+      !CanFollowTargets()) {
     return false;
   }
 

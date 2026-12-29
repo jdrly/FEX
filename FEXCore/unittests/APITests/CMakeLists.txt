@@ -21,7 +21,7 @@ foreach(TEST ${TESTS})
     set(LEAVES "${CMAKE_SOURCE_DIR}/Source/Windows/ARM64EC/NativeLeaves.S")
     set(LEAVES_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/NativeLeaves.o")
     add_custom_command(OUTPUT "${LEAVES_OBJECT}"
-      COMMAND "${CMAKE_C_COMPILER}" --target=aarch64-linux-gnu -march=armv8.2-a -c "${LEAVES}" -o "${LEAVES_OBJECT}"
+      COMMAND "${CMAKE_C_COMPILER}" --target=aarch64-linux-gnu -march=armv8-a+crc -c "${LEAVES}" -o "${LEAVES_OBJECT}"
       DEPENDS "${LEAVES}")
     target_sources(FEXCore_Tests_${TEST_NAME} PRIVATE "${LEAVES_OBJECT}")
     set_source_files_properties("${LEAVES_OBJECT}" PROPERTIES EXTERNAL_OBJECT OFF HEADER_FILE_ONLY ON)

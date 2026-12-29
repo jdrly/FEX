@@ -1026,7 +1026,7 @@
           "With TrustReadOnlyData and ABIFlags on Windows ARM64EC: a 64-bit call to one of a few short functions of the",
           "engine's DLLs, such as memcpy or EnterCriticalSection, runs FEX's own body of it without leaving the block, while",
           "the function's code is the one the body was written against. Off for a block compiled for single-stepping, with",
-          "SMCChecks=full, on a host with FEAT_AFP, and with the disk cache or code caching."
+          "SMCChecks=full, on a host with FEAT_AFP or without LSE, and with the disk cache or code caching."
         ]
       },
       "ScalarUpper": {

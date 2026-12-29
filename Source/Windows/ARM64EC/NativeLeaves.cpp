@@ -24,6 +24,7 @@ bool Read(uint64_t Address, T* Value) {
 
 struct CodeRange {
   uint64_t Address, Size;
+  bool operator==(const CodeRange&) const = default;
 };
 
 struct ExportCode {
@@ -198,7 +199,7 @@ NativeLeaves::Find(FEXCore::HLE::SyscallHandler& Handler, FEXCore::Core::Interna
     }
   }
   const auto After = ReadExport(Function, Export->Size);
-  if (!HasKnownCode(*Export, After) || After->Ranges[2].Address != Before->Ranges[2].Address) {
+  if (!HasKnownCode(*Export, After) || After->Ranges != Before->Ranges) {
     return std::nullopt;
   }
 

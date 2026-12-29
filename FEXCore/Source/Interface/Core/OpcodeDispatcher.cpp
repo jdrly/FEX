@@ -1219,6 +1219,7 @@ bool OpDispatchBuilder::NativeLeafCall(const X86Tables::DecodedOp& Op) {
     SetFalseJumpTarget(Test, Next);
     SetCurrentCodeBlock(Refused);
     StartNewBlock();
+    _GuestOpcode(static_cast<int32_t>(Op->PC - Entry));
     const auto ReturnPC = GetRelocatedPC(Op);
     Ref Target = Op->OP == 0xE8 ? nullptr : LoadSourceGPR(Op, Op->Src[0], Op->Flags);
     Push(OpSize::i64Bit, ReturnPC);

@@ -17,7 +17,7 @@ With `FEX_NATIVELEAFCALLS=1`, a call to one of 17 functions compiles to a consta
 
 It takes `FEX_TRUSTREADONLYDATA=1` (ADR 0031) and `FEX_ABIFLAGS=call` or `both` (ADR 0017) as well, as the bodies
 change the flags. A block compiled for single-stepping, `SMCChecks=full`, a disk or code cache, an inlined
-callee and a host with FEAT_AFP rule it out.
+callee and a host with FEAT_AFP or without LSE rule it out.
 
 - **The call** is `call [rip + slot]`, or `call` to a `jmp [rip + slot]`, with up to two such jumps on the way. Each
   slot is on a read-only page of an image, and each jump on a page that isn't writable.

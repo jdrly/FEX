@@ -10,6 +10,7 @@
   //
   // A body that can refuse returns with Z set when it is done. With Z clear the ordinary call follows, and the body changed
   // no memory and nothing but x10-x12, v16-v31 and NZCV.
+.arch_extension lse
 .text
 .balign 64
 
