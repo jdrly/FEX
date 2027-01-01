@@ -4,6 +4,8 @@
  *
  *   - results: memcpy, sqrt, GetCurrentThreadId and the critical section functions do what they should,
  *     and sqrt of -1, which a body refuses, too.
+ *   - against the engine: _wcsicmp, _stricmp, sinf and cosf give what the engine's own functions do, which
+ *     a call through a register always reaches, for the arguments a body refuses too.
  *   - fault: memcpy to a page that isn't there. The handler maps it and the copy goes on. Rip is the
  *     call with GW2_NATIVELEAF_EXPECT=on, which says that a body ran, and in the function without.
  *   - lock: four threads add to a counter under one critical section, so that they wait and wake.
@@ -18,7 +20,7 @@
 #include <string.h>
 #include <windows.h>
 
-enum { MEMCPY, SQRT, THREAD_ID, ENTER, LEAVE, SLOTS };
+enum { MEMCPY, SQRT, THREAD_ID, ENTER, LEAVE, WCSICMP, STRICMP, SINF, COSF, SLOTS };
 extern void *leaf_slots[SLOTS];
 
 void *leaf_memcpy(void *to, const void *from, size_t size);
@@ -26,12 +28,26 @@ double leaf_sqrt(double x);
 DWORD leaf_thread_id(void);
 void leaf_enter(CRITICAL_SECTION *section), leaf_leave(CRITICAL_SECTION *section);
 void leaf_memcpy_call(void);
+int leaf_wcsicmp(const wchar_t *a, const wchar_t *b), leaf_stricmp(const char *a, const char *b);
+float leaf_sinf(float x), leaf_cosf(float x);
+/* What the last of these four calls left where a call pushes its return address: a body pushes none */
+uint64_t leaf_pushed;
 
 #define CALLER(name, slot)                          \
     ".globl " name "\n" name ":\n"                  \
     "    subq $40, %rsp\n"                          \
     ".globl " name "_call\n" name "_call:\n"        \
     "    callq *leaf_slots+8*" slot "(%rip)\n"      \
+    "    addq $40, %rsp\n"                          \
+    "    ret\n"
+
+#define WATCHED_CALLER(name, slot)                  \
+    ".globl " name "\n" name ":\n"                  \
+    "    subq $40, %rsp\n"                          \
+    "    movq $0, -8(%rsp)\n"                       \
+    "    callq *leaf_slots+8*" slot "(%rip)\n"      \
+    "    movq -8(%rsp), %rcx\n"                     \
+    "    movq %rcx, leaf_pushed(%rip)\n"            \
     "    addq $40, %rsp\n"                          \
     "    ret\n"
 
@@ -42,7 +58,9 @@ __asm__(".section .rdata,\"dr\"\n"
         "    .fill 4096, 1, 0\n"
         ".text\n"
         CALLER("leaf_memcpy", "0") CALLER("leaf_sqrt", "1") CALLER("leaf_thread_id", "2")
-        CALLER("leaf_enter", "3") CALLER("leaf_leave", "4"));
+        CALLER("leaf_enter", "3") CALLER("leaf_leave", "4")
+        WATCHED_CALLER("leaf_wcsicmp", "5") WATCHED_CALLER("leaf_stricmp", "6")
+        WATCHED_CALLER("leaf_sinf", "7") WATCHED_CALLER("leaf_cosf", "8"));
 
 static int failed;
 
@@ -110,6 +128,50 @@ static DWORD WINAPI copy(void *arg)
     return 0;
 }
 
+static uint32_t bits(float x)
+{
+    uint32_t value;
+    memcpy(&value, &x, sizeof(value));
+    return value;
+}
+
+/* The engine's own functions, and whether a body runs for the arguments it takes */
+static void against_the_engine(void *const *functions, int expect_body)
+{
+    int (*volatile engine_wcsicmp)(const wchar_t *, const wchar_t *) = functions[WCSICMP];
+    int (*volatile engine_stricmp)(const char *, const char *) = functions[STRICMP];
+    float (*volatile engine_sinf)(float) = functions[SINF], (*volatile engine_cosf)(float) = functions[COSF];
+    int same = 1, bodies = 1;
+
+    for (unsigned a = 1; a < 0x180; a++)
+        for (unsigned b = 0; b < 0x180; b++)
+        {
+            const wchar_t wide[2][12] = {{'s', 'w', 'T', 'o', 'r', a, 'x'}, {'S', 'W', 't', 'o', 'R', b, 'X'}};
+            const char narrow[2][20] = {{'s', 'w', 'T', 'o', 'r', (char)a, 'x'}, {'S', 'W', 't', 'o', 'R', (char)b, 'X'}};
+            same &= leaf_wcsicmp(wide[0], wide[1]) == engine_wcsicmp(wide[0], wide[1]);
+            bodies &= !leaf_pushed == (expect_body && a < 0x80 && b < 0x80);
+            same &= leaf_stricmp(narrow[0], narrow[1]) == engine_stricmp(narrow[0], narrow[1]);
+            bodies &= !leaf_pushed == (expect_body && (a & 0xff) < 0x80 && (b & 0xff) < 0x80);
+        }
+    check(same, "_wcsicmp and _stricmp against the engine's");
+    check(bodies, "which compares ran a body");
+
+    same = bodies = 1;
+    for (uint64_t i = 0; i <= 0xffffffff; i += 4099)
+    {
+        const uint32_t value = (uint32_t)i;
+        const int taken = (value & 0x7fffffff) <= 0x4dc90fda;
+        float x;
+        memcpy(&x, &value, sizeof(x));
+        same &= bits(leaf_sinf(x)) == bits(engine_sinf(x));
+        bodies &= !leaf_pushed == (expect_body && taken);
+        same &= bits(leaf_cosf(x)) == bits(engine_cosf(x));
+        bodies &= !leaf_pushed == (expect_body && taken);
+    }
+    check(same, "sinf and cosf against the engine's");
+    check(bodies, "which angles ran a body");
+}
+
 static void *no_copy(void *a, const void *b, size_t size) { return NULL; }
 
 int main(void)
@@ -119,7 +181,8 @@ int main(void)
     void *const functions[SLOTS] = {
         (void *)GetProcAddress(crt, "memcpy"), (void *)GetProcAddress(crt, "sqrt"),
         (void *)GetProcAddress(kernel, "GetCurrentThreadId"), (void *)GetProcAddress(kernel, "EnterCriticalSection"),
-        (void *)GetProcAddress(kernel, "LeaveCriticalSection")};
+        (void *)GetProcAddress(kernel, "LeaveCriticalSection"), (void *)GetProcAddress(crt, "_wcsicmp"),
+        (void *)GetProcAddress(crt, "_stricmp"), (void *)GetProcAddress(crt, "sinf"), (void *)GetProcAddress(crt, "cosf")};
     for (int i = 0; i < SLOTS; i++)
         check(functions[i] && set_slot(i, functions[i]), "a slot");
     if (failed)
@@ -142,6 +205,8 @@ int main(void)
         leaf_leave(&section);
         check(section.LockCount == -1 && !section.RecursionCount && !section.OwningThread, "a free lock");
     }
+
+    against_the_engine(functions, expect != NULL);
 
     uint8_t *const pages = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     for (size_t size = 41; size <= 2000; size = size * 3 / 2)

@@ -1,16 +1,17 @@
 # A call to a short engine function runs my own body of it, behind a switch
 
-Decided 2026-12-29. Status: accepted, off by default until it wins in play (ADR 0002, 0008).
+Decided 2026-12-29, four functions added 2027-01-01. Status: accepted, off by default until it wins in play (ADR 0002, 0008).
 
 A guest call to a function of Wine's DLLs, such as `memcpy`, leaves the JIT: the exit thunk, the switch to the
 native stack, the function, and the way back through the dispatcher. That is about 95 instructions around a
 function that may need five.
 
-With `FEX_NATIVELEAFCALLS=1`, a call to one of 17 functions compiles to a constant and a `blr` to a body in
+With `FEX_NATIVELEAFCALLS=1`, a call to one of 21 functions compiles to a constant and a `blr` to a body in
 `Source/Windows/ARM64EC/NativeLeaves.S`, and the block goes on after it:
 
 - `floorf`, `floor`, `ceilf`, `ceil`, `sqrtf`, `sqrt`, `GetCurrentThreadId`, `GetLastError`
 - `memmove`, `memcpy`, `memset`, `memcmp`, `strcmp`, `D3DXMatrixMultiply`, `D3DXVec3TransformCoord`
+- `_wcsicmp` and `_stricmp` while the characters are ASCII, `sinf` and `cosf` under 2^28 * pi/2
 - `EnterCriticalSection` when the section is free or this thread's, `LeaveCriticalSection` when nobody waits
 
 ## When a call gets a body
@@ -23,7 +24,8 @@ callee and a host with FEAT_AFP or without LSE rule it out.
   slot is on a read-only page of an image, and each jump on a page that isn't writable.
 - **The function** is one whose code I know. When a DLL is mapped, `NativeLeaves.cpp` looks up its exports and hashes
   the ARM64EC code behind each one's x86 entry. A hooked entry, or a DLL of another build, isn't in the table, and
-  its calls stay ordinary. The hash is checked again at each compile.
+  its calls stay ordinary. The hash is checked again at each compile. Where the result comes from code that the
+  function jumps to or calls, as for the four added last, the hash covers that too.
 - **A change** of any of those pages drops the block, as they are all in its `CodePages`.
 
 The log has a line for each function whose code I don't know, with its hash, and a count for each DLL. The table has
@@ -47,12 +49,23 @@ A body changes only `x0`-`x5`, `x8`, `x10`-`x12`, `v0`-`v5`, `v16`-`v31` and NZC
 first for NaNs, so their results are the ordinary call's bit for bit. Separate multiplies and adds would round
 differently. The hash is what makes this safe: a `d3dx9_43.dll` compiled another way isn't in the table.
 
+**`sinf` and `cosf` do the same.** Wine's are musl's: double arithmetic, two short polynomials and no table up to
+2^28 * pi/2, fused by the compiler too. The bodies have the engine's operations in its order, so they agree in every
+rounding mode. They refuse what is larger, an infinity and a NaN.
+
+**`_wcsicmp` and `_stricmp` fold A-Z alone,** which is what Wine does with ASCII in every locale: it asks for lower case
+without `LCMAP_LINGUISTIC_CASING`, so a Turkish I folds as any other. From 0x80 on the locale counts, and a body that
+gets to such a character before the strings differ or end refuses, as it does a null pointer.
+
 ## Alternatives I rejected
 
 - **`bl` in place of the constant and `blr`.** The code buffers can be further than 128 MB from FEX's DLL, and the JIT
   moves its code after it emits it.
 - **Calling the engine's own function from the block.** It is compiled for the native ABI, which may change `x9`,
   `x13`-`x17` and `v6`-`v7`, and needs the native stack.
+- **A body of `QueryPerformanceCounter`.** Wine's makes the system call `NtQueryPerformanceCounter`, which reads
+  `mach_continuous_time`. That counts the time the Mac slept, and code in the guest's address space has neither the
+  offset nor the timebase, so the counter register alone would give another time.
 - **Emitting the bodies inline.** Each site would grow by the size of the body, and a fault inside would need the state
   at each instruction.
 
@@ -61,6 +74,7 @@ differently. The hash is what makes this safe: a `d3dx9_43.dll` compiled another
 - Off, no call is looked at and the code is the one before this change.
 - What differs from the ordinary call when it's on: the return address and `rbx` aren't written to the guest's stack
   below and above `rsp`, a fault's address is the `call`, and Wine's `TRACE` in the D3DX functions prints nothing.
+  `_stricmp` stops after 2^31 - 1 characters that are the same, and its body goes on.
 - After a refusal the return address isn't an entry point of the block, so the first return compiles a block there.
 - The ordinary call after a refusal leaves the unit as a jump and pushes nothing on the call-return stack, whatever the
   inlining options are. The function is native, and its return comes in through `ec_enter` (`Dispatcher.cpp`), which
