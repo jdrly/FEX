@@ -679,6 +679,8 @@ b7c6c67f34df7b8ab0f07835a3f0fc60ef255d69 tests
 tests/gw2/* tests
 FEXCore/unittests/APITests/TestContext.h tests
 FEXCore/unittests/APITests/APFLG.cpp apple-apflg
+FEXCore/unittests/APITests/NativeLeaf.cpp native-leaves
+Source/Windows/ARM64EC/NativeLeaves.* native-leaves
 docs/gw2/* docs
 AGENTS.md docs
 CLAUDE.md docs
@@ -770,7 +772,7 @@ cfg-fold Indirect calls: A call through the CFG dispatch slot goes straight to r
 back-edge-resume Suspend: A back-edge that polls keeps what its resume needs
 block-map Diagnostics: An offline map says which guest code a host address held, behind a switch
 slot-and-scalars JIT: Skip the CFG slot's reload and the scalar inserts that change nothing, behind two switches
-native-leaves JIT: Run my own bodies of 17 short engine functions, behind a switch
+native-leaves JIT: Run my own bodies of 21 short engine functions, behind a switch
 engine-pins Engine pins: Keep the Mach9 v0.9.0 listings and my probes at my disk cache version
 ```
 

@@ -306,6 +306,9 @@ TEST_CASE("NativeLeaf - no instruction names a register outside the contract") {
   const std::regex Register(R"(\b([xwbhsdqv])(\d+)\b|\b(sp|wsp|lr)\b)");
   const std::regex Allowed(R"(ldr w(8|11), \[x18, #(72|104)\]|cmp sp, #0x0 \(0\))");
   for (const auto& Word : Code().Text) {
+    if (Arg(&Word) == Code().Symbols.at("NativeLeavesConstants")) {
+      break;
+    }
     Decoder.Decode(reinterpret_cast<const Instruction*>(&Word));
     const std::string Text = Disassembler.GetOutput();
     if (std::regex_match(Text, Allowed)) {
@@ -329,7 +332,8 @@ TEST_CASE("NativeLeaf - the bodies' list is in the order of their code") {
     CHECK((Body > Last || Name == "floorf"));
     Last = Body;
   }
-  CHECK(Code().Symbols.size() == NativeLeaves::Bodies().size() + 2);
+  CHECK(Code().Symbols.at("NativeLeavesConstants") > Last);
+  CHECK(Code().Symbols.size() == NativeLeaves::Bodies().size() + 3);
   CHECK(Code().Symbols.at("NativeLeavesEnd") == Arg(Code().Text.data() + Code().Text.size()));
 }
 
@@ -506,6 +510,210 @@ TEST_CASE("NativeLeaf - memcmp and strcmp") {
   }
   munmap(A, 3 * PAGE);
   munmap(B, 3 * PAGE);
+}
+
+namespace {
+// What Wine's functions return, in any locale, or nothing where a character that isn't ASCII comes up
+template<typename Char>
+std::optional<uint32_t> CompareNoCase(const uint8_t* A, const uint8_t* B) {
+  const auto Load = [](const uint8_t* From) {
+    Char Value;
+    memcpy(&Value, From, sizeof(Value));
+    return static_cast<uint32_t>(Value);
+  };
+  const auto Lower = [](uint32_t C) { return C >= 'A' && C <= 'Z' ? C + 0x20 : C; };
+  for (;; A += sizeof(Char), B += sizeof(Char)) {
+    const uint32_t C = Load(A), D = Load(B);
+    if (C >= 0x80 || D >= 0x80) {
+      return std::nullopt;
+    }
+    if (!C || Lower(C) != Lower(D)) {
+      return Lower(C) - Lower(D);
+    }
+  }
+}
+
+template<typename Char>
+void TestCompareNoCase(std::string_view Name) {
+  CAPTURE(Name);
+  Caller C;
+  uint8_t* const A = Map(3 * PAGE);
+  uint8_t* const B = Map(3 * PAGE);
+  REQUIRE(mprotect(A + 2 * PAGE, PAGE, PROT_NONE) == 0);
+  REQUIRE(mprotect(B + 2 * PAGE, PAGE, PROT_NONE) == 0);
+  const auto Put = [](uint8_t* String, size_t At, uint32_t Value) {
+    const auto Narrowed = static_cast<Char>(Value);
+    memcpy(String + At * sizeof(Char), &Narrowed, sizeof(Narrowed));
+  };
+  const auto Check = [&](const uint8_t* Left, const uint8_t* Right) {
+    const auto Expected = CompareNoCase<Char>(Left, Right);
+    const auto R = C.Call(Name, {Arg(Left), Arg(Right)});
+    CHECK(!R.Fault);
+    CHECK(R.Z == Expected.has_value());
+    if (Expected && R.Z) {
+      CHECK(R.X8 == *Expected);
+    }
+    return Expected;
+  };
+  std::mt19937_64 Random(6);
+
+  // Every character of the first 384 against those that could pass for it, by 16 bytes and by one character. 0x141 and
+  // 0x161 have the low bytes of A and a, and 0x130, 0x131 and 0x212A are an i or a k to some case tables.
+  memset(A, 0xFF, 2 * PAGE);
+  memset(B, 0xFF, 2 * PAGE);
+  for (const size_t At : {PAGE, 2 * PAGE - 3 * sizeof(Char)}) {
+    Put(A + At, 0, 'q');
+    Put(B + At, 0, 'Q');
+    Put(A + At, 2, 0);
+    Put(B + At, 2, 0);
+    for (uint32_t First = 0; First < 0x180; ++First) {
+      for (const uint32_t Second : {First, First ^ 0x20, First + 1, First - 1, First ^ 0x80, First ^ 0x100, 0u, uint32_t {'i'}, uint32_t {'K'}, 0x130u, 0x131u, 0x212Au}) {
+        CAPTURE(At, First, Second);
+        Put(A + At, 1, First);
+        Put(B + At, 1, Second);
+        Check(A + At, B + At);
+        Check(B + At, A + At);
+      }
+    }
+  }
+
+  size_t Equal = 0, Different = 0, Refused = 0;
+  for (int i = 0; i < 6000; ++i) {
+    const size_t Length = Random() % (i % 3 ? 24 : 200);
+    const size_t Size = (Length + 1) * sizeof(Char);
+    // Up against the page that isn't there, over a page boundary, or anywhere, odd addresses included
+    const auto Place = [&](uint8_t* Memory) {
+      const size_t Start = Random() % 3;
+      return Memory + (Start == 0 ? 2 * PAGE - Size : Start == 1 ? PAGE - Random() % (Size + 1) : Random() % 64);
+    };
+    memset(A, 0xFF, 2 * PAGE);
+    memset(B, 0xFF, 2 * PAGE);
+    uint8_t* const Left = Place(A);
+    uint8_t* const Right = Place(B);
+    for (size_t j = 0; j < Length; ++j) {
+      const uint32_t Value = 1 + Random() % 0x7F;
+      const bool Letter = (Value | 0x20) >= 'a' && (Value | 0x20) <= 'z';
+      Put(Left, j, Value);
+      Put(Right, j, Letter && Random() % 2 ? Value ^ 0x20 : Value);
+    }
+    Put(Left, Length, 0);
+    Put(Right, Length, 0);
+    if (Length && i % 4) {
+      // Another character, the end, or one that isn't ASCII, in either string
+      constexpr uint32_t Others[] = {'@', '[', '`', '{', 'a', 'Z', 0, 0x7F, 0x80, 0xC4, 0xFF};
+      Put(Random() % 2 ? Left : Right, Random() % Length, Others[Random() % std::size(Others)]);
+    }
+    CAPTURE(Length, Left, Right);
+    const auto Expected = Check(Left, Right);
+    ++(!Expected ? Refused : *Expected ? Different : Equal);
+  }
+  CHECK(Equal > 500);
+  CHECK(Different > 500);
+  CHECK(Refused > 500);
+
+  // The function reports these as an error, before it reads
+  CHECK_FALSE(C.Call(Name, {0, Arg(A)}).Z);
+  CHECK_FALSE(C.Call(Name, {Arg(A), 0}).Z);
+  munmap(A, 3 * PAGE);
+  munmap(B, 3 * PAGE);
+}
+} // namespace
+
+TEST_CASE("NativeLeaf - wcsicmp and stricmp fold ASCII and leave the rest to the function") {
+  TestCompareNoCase<char16_t>("wcsicmp");
+  TestCompareNoCase<uint8_t>("stricmp");
+}
+
+namespace {
+// musl's sinf and cosf as Wine has them, with the products the engine's compiler fused written as std::fma
+float SineKernel(double X) {
+  const double Z = X * X;
+  if (X > -0x1.002aa4p-7 && X < 0x1.002aa4p-7) {
+    return static_cast<float>(X * std::fma(-0x1.5555555555555p-3, Z, 1.0));
+  }
+  const double W = Z * Z;
+  const double S = Z * X;
+  const double Low = std::fma(S, std::fma(Z, 0x1.1111111111111p-7, -0x1.5555555555555p-3), X);
+  return static_cast<float>(std::fma(S * W, std::fma(Z, 0x1.71de3a556c734p-19, -0x1.a01a01a01a01ap-13), Low));
+}
+
+float CosineKernel(double X) {
+  const double Z = X * X;
+  if (X > -0x1.002p-7 && X < 0x1.002p-7) {
+    return static_cast<float>(std::fma(-0.5, Z, 1.0));
+  }
+  double R = -0x1.27e4fb7789f5cp-22;
+  for (const double Term : {0x1.a01a01a01a01ap-16, -0x1.6c16c16c16c17p-10, 0x1.5555555555555p-5, -0.5, 1.0}) {
+    R = std::fma(Z, R, Term);
+  }
+  return static_cast<float>(R);
+}
+
+// Nothing where musl needs its table of pi's digits, and for an infinity and a NaN
+std::optional<float> Trigonometric(float Value, bool Cosine) {
+  constexpr double HalfPi = 0x1.921fb54442d18p0;
+  const uint32_t Magnitude = std::bit_cast<uint32_t>(Value) & 0x7FFFFFFF;
+  const double X = Value;
+  double Y = X;
+  int Quadrant = 0;
+  if (Magnitude < 0x39800000) {
+    return Cosine ? 1.0f : Value;
+  } else if (Magnitude > 0x4DC90FDA) {
+    return std::nullopt;
+  } else if (Magnitude > 0x40E231D5) {
+    // In the default rounding mode N is never one off, as musl checks for the others
+    const double N = std::fma(X, 0x1.45f306dc9c883p-1, 0x1.8p52) - 0x1.8p52;
+    Y = std::fma(-0x1.110b4611a6263p-26, N, std::fma(-0x1.921fb5p0, N, X));
+    Quadrant = static_cast<int>(N);
+  } else if (Magnitude > 0x3F490FDA) {
+    const int Count = 1 + (Magnitude > 0x4016CBE3) + (Magnitude > 0x407B53D1) + (Magnitude > 0x40AFEDDF);
+    Quadrant = Value < 0 ? -Count : Count;
+    Y = X - Quadrant * HalfPi;
+  }
+  switch ((Quadrant + Cosine) & 3) {
+  case 0: return SineKernel(Y);
+  case 1: return CosineKernel(Y);
+  case 2: return SineKernel(-Y);
+  default: return -CosineKernel(Y);
+  }
+}
+} // namespace
+
+TEST_CASE("NativeLeaf - sinf and cosf have the bits of the engine's fused code") {
+  Caller C;
+  std::vector<uint32_t> Values(std::begin(FloatCases), std::end(FloatCases));
+  // Around each limit: 2^-12, the kernels' short ends, the multiples of pi/4 and the last one without the table
+  for (const uint32_t Limit : {0x39800000u, 0x3C001000u, 0x3C001552u, 0x3F490FDAu, 0x4016CBE3u, 0x407B53D1u, 0x40AFEDDFu, 0x40E231D5u, 0x4DC90FDAu}) {
+    for (uint32_t i = 0; i < 9; ++i) {
+      Values.push_back(Limit - 4 + i);
+    }
+  }
+  for (int i = 1; i < 4000; ++i) {
+    const auto Near = std::bit_cast<uint32_t>(static_cast<float>(i * 0x1.921fb54442d18p-1));
+    Values.insert(Values.end(), {Near - 1, Near, Near + 1});
+  }
+  std::mt19937_64 Random(7);
+  for (int i = 0; i < 30000; ++i) {
+    Values.push_back(0x39000000 + Random() % (0x4E000000 - 0x39000000));
+  }
+
+  for (const uint32_t Magnitude : Values) {
+    for (const uint32_t Bits : {Magnitude, Magnitude ^ 0x80000000}) {
+      const float Value = std::bit_cast<float>(Bits);
+      for (const bool Cosine : {false, true}) {
+        CAPTURE(Bits, Cosine);
+        const auto Expected = Trigonometric(Value, Cosine);
+        const auto R = C.Call(Cosine ? "cosf" : "sinf", {}, {V128 {Bits}});
+        REQUIRE(R.Z == Expected.has_value());
+        if (R.Z) {
+          REQUIRE(R.V0 == V128 {std::bit_cast<uint32_t>(*Expected)});
+          // The reference itself is right to a unit in the last place
+          const double True = Cosine ? std::cos(static_cast<double>(Value)) : std::sin(static_cast<double>(Value));
+          REQUIRE(std::abs(*Expected - True) <= std::ldexp(1.0, std::ilogb(std::max(std::abs(*Expected), 0x1p-126f)) - 23));
+        }
+      }
+    }
+  }
 }
 
 TEST_CASE("NativeLeaf - the matrix functions round as the engine's fused code does") {
@@ -713,6 +921,15 @@ TEST_CASE("NativeLeaf - a call that faulted can run again") {
   Memory[60] = 0;
   memcpy(To, Memory, 61);
   CHECK(Twice(3, "strcmp", {Arg(To), Arg(Memory)}).X8 == 0);
+  CHECK(Twice(3, "stricmp", {Arg(To), Arg(Memory)}).X8 == 0);
+  CHECK(Twice(3, "stricmp", {Arg(Memory), Arg(To)}).X8 == 0);
+  for (size_t i = 0; i < 61; ++i) {
+    Memory[2 * i] = i < 60 ? 'A' : 0;
+    To[2 * i] = i < 60 ? 'a' : 0;
+    Memory[2 * i + 1] = To[2 * i + 1] = 0;
+  }
+  CHECK(Twice(3, "wcsicmp", {Arg(To), Arg(Memory)}).X8 == 0);
+  CHECK(Twice(3, "wcsicmp", {Arg(Memory), Arg(To)}).X8 == 0);
   CHECK(Twice(3, "D3DXMatrixMultiply", {Arg(Memory), Arg(To), Arg(Memory + 64)}).Z);
   CHECK(Twice(3, "D3DXMatrixMultiply", {Arg(Memory + 3 * PAGE), Arg(Memory), Arg(Memory + 64)}).Z);
   CHECK(Twice(3, "D3DXVec3TransformCoord", {Arg(Memory), Arg(Memory), Arg(To)}).Z);
@@ -746,6 +963,9 @@ constexpr uint64_t MAPPED_SIZE = IMAGE_SIZE + 4 * PAGE;
 constexpr uint64_t CALLBACK_RETURN = TEXT + 0xF00;
 constexpr uint32_t ORDINARY = 0x0D;
 constexpr uint32_t FUNCTION_SIZE = 32;
+// floorf's has more code on the next page
+constexpr uint64_t DLL_REST = DLL_FUNCTIONS + PAGE + 0x100;
+constexpr uint32_t REST_SIZE = 20;
 
 using Options = std::vector<std::pair<FEXCore::Config::ConfigOption, const char*>>;
 using namespace FEXCore::Config;
@@ -1054,11 +1274,18 @@ private:
     }
 
     const auto Bodies = NativeLeaves::Bodies();
+    memset(Image + DLL_REST, 0x5E, REST_SIZE);
     for (size_t i = 0; i < Count; ++i) {
       const size_t Body = i < Bodies.size() ? i : Index("memmove");
       const uint64_t Function = Names[i] == "memcpy" ? FunctionOf(Body) : FunctionOf(i);
-      const uint64_t Hash = XXH3_64bits(Image + Function, FUNCTION_SIZE) + (Names[i] == "patched");
-      Known.push_back({"leaf.dll", Names[i], Bodies[Body].first, Caller::CanRefuse(Bodies[Body].second), FUNCTION_SIZE, {0x1234, Hash}});
+      std::vector<uint8_t> Bytes(Image + Function, Image + Function + FUNCTION_SIZE);
+      NativeLeaves::Export Export {"leaf.dll", Names[i], Bodies[Body].first, Caller::CanRefuse(Bodies[Body].second), FUNCTION_SIZE, {}};
+      if (Names[i] == "floorf") {
+        Export.Rest = {static_cast<int32_t>(DLL_REST - Function), REST_SIZE};
+        Bytes.insert(Bytes.end(), Image + DLL_REST, Image + DLL_REST + REST_SIZE);
+      }
+      Export.Hashes = {0x1234, XXH3_64bits(Bytes.data(), Bytes.size()) + (Names[i] == "patched")};
+      Known.push_back(Export);
     }
   }
 
@@ -1137,6 +1364,8 @@ TEST_CASE("NativeLeafCalls - every function runs its body from the guest, and th
   const CriticalSection Free;
   G.Put(DATA + 0x300, Free);
   memcpy(reinterpret_cast<void*>(Source), "a source of twenty-four", 24);
+  const uint64_t Strings = G.Address(DATA + 0x400);
+  memcpy(reinterpret_cast<void*>(Strings), "aB\0\0Ac\0\0a\0C\0\0\0\0\0A\0b\0\0", 22);
 
   struct Case {
     std::string_view Name;
@@ -1163,6 +1392,10 @@ TEST_CASE("NativeLeafCalls - every function runs its body from the guest, and th
     {"D3DXVec3TransformCoord", {Buffer, Buffer, Buffer}, {}, Buffer, {}},
     {"EnterCriticalSection", {Section}, {}, 0, {}},
     {"LeaveCriticalSection", {Section}, {}, 0, {}},
+    {"stricmp", {Strings, Strings + 4}, {}, 0xFFFFFFFF, {}},
+    {"wcsicmp", {Strings + 8, Strings + 16}, {}, 1, {}},
+    {"sinf", {}, {Bits(0x1.921fb6p0f)}, {}, Bits(1.0f)[0]},
+    {"cosf", {}, {Bits(0x1.921fb6p1f)}, {}, Bits(-1.0f)[0]},
   };
   CHECK(std::size(Cases) == Guest::Names.size() - 1);
   uint64_t Site = TEXT;
@@ -1198,12 +1431,19 @@ TEST_CASE("NativeLeafCalls - a leaf that refuses leaves the call to the function
   const CriticalSection Waited {.LockCount = 1, .RecursionCount = 1, .OwningThread = THREAD_ID};
   G.Put(DATA + 0x100, Held);
   G.Put(DATA + 0x200, Waited);
+  G.Put<uint64_t>(DATA + 0x300, 0xC400C4);
+  G.Put<uint64_t>(DATA + 0x308, 0xE400E4);
   const std::tuple<std::string_view, std::array<uint64_t, 4>, V128> Cases[] = {
     {"sqrtf", {}, {std::bit_cast<uint32_t>(-1.0f)}},
     {"sqrt", {}, {std::bit_cast<uint64_t>(-1.0)}},
     {"memmove", {G.Address(DATA + 1), G.Address(DATA), 200}, {}},
     {"EnterCriticalSection", {G.Address(DATA + 0x100)}, {}},
     {"LeaveCriticalSection", {G.Address(DATA + 0x200)}, {}},
+    {"stricmp", {G.Address(DATA + 0x300), G.Address(DATA + 0x308)}, {}},
+    {"wcsicmp", {G.Address(DATA + 0x300), G.Address(DATA + 0x308)}, {}},
+    {"wcsicmp", {0, G.Address(DATA + 0x300)}, {}},
+    {"sinf", {}, {std::bit_cast<uint32_t>(0x1p30f)}},
+    {"cosf", {}, {std::bit_cast<uint32_t>(INFINITY)}},
   };
   const std::vector<uint8_t> Before(reinterpret_cast<uint8_t*>(G.Address(DATA)), reinterpret_cast<uint8_t*>(G.Address(DATA + PAGE)));
   uint64_t Site = TEXT;
@@ -1275,6 +1515,8 @@ TEST_CASE("NativeLeafCalls - every other call is the ordinary one") {
      }},
     {"entry hooked", [](Guest& G) { G.Put<uint8_t>(DLL_ENTRIES, 0x49); }},
     {"function changed", [](Guest& G) { G.Put<uint8_t>(DLL_FUNCTIONS + 20, 0xFF); }},
+    {"the rest of the function changed", [](Guest& G) { G.Put<uint8_t>(DLL_REST + REST_SIZE - 1, 0xFF); }},
+    {"the rest of the function writable", [](Guest& G) { G.WritablePage = DLL_FUNCTIONS + PAGE; }},
     {"function changed before its range is known",
      [](Guest& G) { G.ChangeInQuery = {DLL_FUNCTIONS, [&G] { G.Put<uint8_t>(DLL_FUNCTIONS + 20, 0xFF); }}; }},
     // By way of another jump to the same function
@@ -1370,7 +1612,7 @@ TEST_CASE("NativeLeafCalls - every other call is the ordinary one") {
 }
 
 TEST_CASE("NativeLeafCalls - a change of any page a call follows drops the caller") {
-  const auto Page = GENERATE(SLOTS, STUBS, DLL_SLOTS, DLL_ENTRIES, DLL_FUNCTIONS);
+  const auto Page = GENERATE(SLOTS, STUBS, DLL_SLOTS, DLL_ENTRIES, DLL_FUNCTIONS, DLL_FUNCTIONS + PAGE);
   CAPTURE(Page);
   Guest G {On};
   G.PutCaller(TEXT, "floorf", Via::Forward);

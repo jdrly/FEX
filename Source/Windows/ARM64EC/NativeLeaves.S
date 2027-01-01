@@ -513,5 +513,274 @@ LEAF LeaveCriticalSection
 3:
   REFUSE
 
+  // The case-insensitive compares. ASCII folds as A-Z to a-z in every locale, which is all these bodies do. They refuse a
+  // null pointer, and the first character from 0x80 on that is reached before the strings differ or end.
+  // 16 bytes at a time while they lie on one page in both strings, otherwise one character at a time, each loaded in the
+  // order of Wine's loads. x10 and x11 are where the strings go on.
+.macro FOLD_CASE reg, lanes
+  sub v19.\lanes, \reg\().\lanes, v20.\lanes
+  cmhi v19.\lanes, v21.\lanes, v19.\lanes
+  and v19.16b, v19.16b, v22.16b
+  orr \reg\().16b, \reg\().16b, v19.16b
+.endm
+
+.macro COMPARE_NO_CASE lanes, size, load
+  cbz x0, 5f
+  cbz x1, 5f
+  // A refusal puts these back
+  fmov d30, x4
+  fmov d31, x5
+  mov x10, x0
+  mov x11, x1
+  movi v20.\lanes, #'A'
+  movi v21.\lanes, #26
+  movi v22.\lanes, #0x20
+  movi v23.\lanes, #0x80
+1:
+  and x12, x10, #0xfff
+  cmp x12, #0xff0
+  b.hi 2f
+  and x12, x11, #0xfff
+  cmp x12, #0xff0
+  b.hi 2f
+  ldr q16, [x10]
+  ldr q17, [x11]
+  // All ones in each lane that is ASCII in both, the same but for its case and not the end
+  orr v18.16b, v16.16b, v17.16b
+  cmhi v18.\lanes, v23.\lanes, v18.\lanes
+  cmtst v19.\lanes, v16.\lanes, v16.\lanes
+  and v18.16b, v18.16b, v19.16b
+  FOLD_CASE v16, \lanes
+  FOLD_CASE v17, \lanes
+  cmeq v19.\lanes, v16.\lanes, v17.\lanes
+  and v18.16b, v18.16b, v19.16b
+  // Four bits for each byte of the strings
+  shrn v18.8b, v18.8h, #4
+  fmov x12, d18
+  mvn x12, x12
+  cbz x12, 4f
+  rbit x12, x12
+  clz x12, x12
+  add x10, x10, x12, lsr #2
+  add x11, x11, x12, lsr #2
+2:
+  \load w4, [x10], #\size
+  \load w5, [x11], #\size
+  orr w12, w4, w5
+  cmp w12, #0x7f
+  b.hi 3f
+.irp char, w4, w5
+  sub w12, \char, #'A'
+  cmp w12, #26
+  cset w12, lo
+  orr \char, \char, w12, lsl #5
+.endr
+  cmp w4, #0
+  ccmp w4, w5, #0, ne
+  b.eq 1b
+  sub w8, w4, w5
+  DONE
+3:
+  fmov x4, d30
+  fmov x5, d31
+  REFUSE
+4:
+  add x10, x10, #16
+  add x11, x11, #16
+  b 1b
+5:
+  REFUSE
+.endm
+
+LEAF wcsicmp
+  COMPARE_NO_CASE 8h, 2, ldrh
+
+LEAF stricmp
+  COMPARE_NO_CASE 16b, 1, ldrb
+
+  // Wine's are musl's: double arithmetic on an angle reduced to [-pi/4, pi/4], and the sine or the cosine by its quadrant.
+  // The operations, their order and which of them are fused are those of the engine's compiled code, for the same bits.
+  // Both refuse an infinity, a NaN and what musl reduces with a table of pi's digits, from 2^28 * pi/2 on.
+.macro CHECK_ANGLE refuse
+  fmov w12, s0
+  and w10, w12, #0x7fffffff
+  mov w11, #0x0fda
+  movk w11, #0x4dc9, lsl #16
+  cmp w10, w11
+  b.hi \refuse
+  lsr w11, w10, #23
+  cmp w11, #0x72
+.endm
+
+  // Under 2^-12 the sine is the angle and the cosine 1
+LEAF sinf
+  CHECK_ANGLE 9f
+  mov w11, #0
+  b.hi 1f
+  DONE
+
+LEAF cosf
+  CHECK_ANGLE 9f
+  mov w11, #1
+  b.hi 1f
+  fmov s0, #1.0
+  DONE
+
+  // The sine of s0 plus w11 quadrants. w12 has s0's bits and w10 those of its absolute value.
+1:
+  fcvt d16, s0
+  mov w4, #0x0fda // pi/4
+  movk w4, #0x3f49, lsl #16
+  cmp w10, w4
+  b.ls 5f
+  mov w4, #0x31d5 // 9 * pi/4
+  movk w4, #0x40e2, lsl #16
+  cmp w10, w4
+  b.hi 3f
+
+  // One to four quadrants, whose angle is added or subtracted whole
+  mov w5, #1
+.irp high, 0x4016cbe3, 0x407b53d1, 0x40afeddf // 3, 5 and 7 * pi/4
+  mov w4, #(\high & 0xffff)
+  movk w4, #(\high >> 16), lsl #16
+  cmp w10, w4
+  cinc w5, w5, hi
+.endr
+  adr x4, Quadrants - 8
+  ldr d17, [x4, x5, lsl #3]
+  tbnz w12, #31, 2f
+  fsub d16, d16, d17
+  add w11, w11, w5
+  b 5f
+2:
+  fadd d16, d16, d17
+  sub w11, w11, w5
+  b 5f
+
+  // The nearest number of quadrants, whose angle is subtracted in two parts. In another rounding mode it can be one off.
+3:
+  ldr d17, TwoOverPi
+  mov x4, #0x4338000000000000 // 0x1.8p52
+  fmov d18, x4
+  fmadd d17, d16, d17, d18
+  fsub d17, d17, d18
+  ldr d18, HalfPiHigh
+  ldr d19, HalfPiLow
+  fmsub d20, d18, d17, d16
+  fcvtzs w5, d17
+  fmsub d20, d19, d17, d20
+  add w11, w11, w5
+  ldr d21, QuarterPi
+  fneg d22, d21
+  fcmp d20, d22
+  b.mi 31f
+  fcmp d20, d21
+  b.le 4f
+  fmov d21, #1.0
+  add w11, w11, #1
+  b 32f
+31:
+  fmov d21, #-1.0
+  sub w11, w11, #1
+32:
+  fadd d17, d17, d21
+  fmsub d20, d18, d17, d16
+  fmsub d20, d19, d17, d20
+4:
+  fmov d16, d20
+
+  // The sine or the cosine of d16, or its negative
+5:
+  fmul d17, d16, d16
+  tbnz w11, #0, 7f
+  tbz w11, #1, 6f
+  fneg d16, d16
+6:
+  ldr d18, SineShort
+  fabs d19, d16
+  fcmp d19, d18
+  ldr d20, Sine1
+  b.ge 61f
+  fmov d21, #1.0
+  fmadd d17, d20, d17, d21
+  fmul d0, d16, d17
+  fcvt s0, d0
+  DONE
+61:
+  ldr d21, Sine2
+  ldr d22, Sine3
+  ldr d23, Sine4
+  fmul d18, d17, d17
+  fmul d19, d17, d16
+  fmadd d20, d17, d21, d20
+  fmul d18, d19, d18
+  fmadd d17, d17, d23, d22
+  fmadd d16, d19, d20, d16
+  fmadd d0, d18, d17, d16
+  fcvt s0, d0
+  DONE
+7:
+  ldr d18, CosineShort
+  fabs d19, d16
+  fcmp d19, d18
+  fmov d18, #1.0
+  fmov d19, #-0.5
+  b.ge 71f
+  fmadd d0, d19, d17, d18
+  b 8f
+71:
+  ldr d20, Cosine4
+  ldr d21, Cosine3
+  ldr d22, Cosine2
+  ldr d23, Cosine1
+  fmadd d20, d17, d20, d21
+  fmadd d20, d17, d20, d22
+  fmadd d20, d17, d20, d23
+  fmadd d20, d17, d20, d19
+  fmadd d0, d17, d20, d18
+8:
+  fcvt s0, d0
+  tbz w11, #1, 81f
+  fneg s0, s0
+81:
+  DONE
+9:
+  REFUSE
+
+  // No code from here on
+.balign 8
+.global NativeLeavesConstants
+NativeLeavesConstants:
+Quadrants: // 1 to 4 times pi/2
+  .quad 0x3ff921fb54442d18, 0x400921fb54442d18, 0x4012d97c7f3321d2, 0x401921fb54442d18
+TwoOverPi:
+  .quad 0x3fe45f306dc9c883
+HalfPiHigh: // pi/2's first 25 bits, and the rest
+  .quad 0x3ff921fb50000000
+HalfPiLow:
+  .quad 0x3e5110b4611a6263
+QuarterPi:
+  .quad 0x3fe921fb60000000
+SineShort: // Below it, and CosineShort, one term is enough
+  .quad 0x3f8002aa40000000
+Sine1:
+  .quad 0xbfc5555555555555
+Sine2:
+  .quad 0x3f81111111111111
+Sine3:
+  .quad 0xbf2a01a01a01a01a
+Sine4:
+  .quad 0x3ec71de3a556c734
+CosineShort:
+  .quad 0x3f80020000000000
+Cosine1:
+  .quad 0x3fa5555555555555
+Cosine2:
+  .quad 0xbf56c16c16c16c17
+Cosine3:
+  .quad 0x3efa01a01a01a01a
+Cosine4:
+  .quad 0xbe927e4fb7789f5c
+
 .global NativeLeavesEnd
 NativeLeavesEnd:

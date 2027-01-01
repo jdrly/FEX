@@ -32,7 +32,11 @@
   X(D3DXMatrixMultiply)      \
   X(D3DXVec3TransformCoord)  \
   X(EnterCriticalSection)    \
-  X(LeaveCriticalSection)
+  X(LeaveCriticalSection)    \
+  X(wcsicmp)                 \
+  X(stricmp)                 \
+  X(sinf)                    \
+  X(cosf)
 
 extern "C" {
 #define X(Name) extern const uint8_t NativeLeaf_##Name[];
@@ -54,6 +58,11 @@ public:
     // The function's code: its size in bytes and the XXH3 in the builds the body was written against
     uint32_t Size;
     std::array<uint64_t, 2> Hashes;
+    // Code it jumps to or calls that decides the result, hashed after its own: bytes from the function, and the size
+    struct {
+      int32_t Offset;
+      uint32_t Size;
+    } Rest {};
   };
 
   explicit NativeLeaves(std::span<const Export> KnownExports = EngineExports())
