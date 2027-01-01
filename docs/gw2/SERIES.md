@@ -670,6 +670,7 @@ c5a5a0c66dc792995d25d1773bb57b686d010ee7 block-map
 88eef84a4edc9ab180d3e47c4c6862940d83a008 native-leaves
 6c1c9c8f39fa70e2028409cfee00692d762a4868 native-leaves
 9a47a647c21d5287c9fa9d570beba21f23f970a5 native-leaves
+b7c6c67f34df7b8ab0f07835a3f0fc60ef255d69 tests
 ```
 
 ```series-rules
