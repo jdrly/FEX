@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <xmmintrin.h>
 
 enum { MEMCPY, SQRT, THREAD_ID, ENTER, LEAVE, WCSICMP, STRICMP, SINF, COSF, SLOTS };
 extern void *leaf_slots[SLOTS];
@@ -157,17 +158,24 @@ static void against_the_engine(void *const *functions, int expect_body)
     check(bodies, "which compares ran a body");
 
     same = bodies = 1;
-    for (uint64_t i = 0; i <= 0xffffffff; i += 4099)
+    /* In each of MXCSR's rounding modes: FEXCore's simulator has only the default one */
+    const unsigned mxcsr = _mm_getcsr();
+    for (unsigned mode = 0; mode < 4; mode++)
     {
-        const uint32_t value = (uint32_t)i;
-        const int taken = (value & 0x7fffffff) <= 0x4dc90fda;
-        float x;
-        memcpy(&x, &value, sizeof(x));
-        same &= bits(leaf_sinf(x)) == bits(engine_sinf(x));
-        bodies &= !leaf_pushed == (expect_body && taken);
-        same &= bits(leaf_cosf(x)) == bits(engine_cosf(x));
-        bodies &= !leaf_pushed == (expect_body && taken);
+        _mm_setcsr((mxcsr & ~0x6000u) | mode << 13);
+        for (uint64_t i = mode; i <= 0xffffffff; i += 16381)
+        {
+            const uint32_t value = (uint32_t)i;
+            const int taken = (value & 0x7fffffff) <= 0x4dc90fda;
+            float x;
+            memcpy(&x, &value, sizeof(x));
+            same &= bits(leaf_sinf(x)) == bits(engine_sinf(x));
+            bodies &= !leaf_pushed == (expect_body && taken);
+            same &= bits(leaf_cosf(x)) == bits(engine_cosf(x));
+            bodies &= !leaf_pushed == (expect_body && taken);
+        }
     }
+    _mm_setcsr(mxcsr);
     check(same, "sinf and cosf against the engine's");
     check(bodies, "which angles ran a body");
 }

@@ -85,4 +85,5 @@ gets to such a character before the strings differ or end refuses, as it does a 
 - I haven't measured a game. `FEX_BLOCKMAP_DIR` lists each body, so a sampler can tell them apart.
 - Tests: `FEXCore/unittests/APITests/NativeLeaf.cpp` runs the bodies in the simulator against C++ references, with every
   register checked, and guest calls through the real `InvalidationTracker` and `NativeLeaves`. The simulator has no
-  `FPCR.FZ`, and the Windows side (`Module.cpp`) needs a Mac.
+  `FPCR.FZ` and only the default rounding mode, and the Windows side (`Module.cpp`) needs a Mac. There
+  `tests/gw2/nativeleaf.c` compares `sinf` and `cosf` with the engine's own in all four rounding modes.

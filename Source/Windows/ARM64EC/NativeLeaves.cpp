@@ -57,7 +57,9 @@ std::optional<ExportCode> ReadExport(uint64_t Address, const NativeLeaves::Expor
   }
 
   Code.Ranges[2] = {Function, Export.Size};
-  Code.Ranges[3] = {Function + Export.Rest.Offset, Export.Rest.Size};
+  if (Export.Rest.Size) {
+    Code.Ranges[3] = {Function + Export.Rest.Offset, Export.Rest.Size};
+  }
   std::array<uint8_t, MaxCodeSize> Bytes;
   uint64_t Size = 0;
   for (size_t i = 2; i < Code.Ranges.size(); ++i) {
