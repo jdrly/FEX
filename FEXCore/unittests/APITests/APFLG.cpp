@@ -18,6 +18,7 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #include <aarch64/disasm-aarch64.h>
@@ -28,26 +29,69 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unistd.h>
 #include <string>
 #include <vector>
 
 namespace {
-std::vector<std::string> DisassembleBlock(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadState* Thread, uintptr_t HostEntry) {
+// The offsets the JIT records for each block. A block's own tail has them only with FEX_SUSPENDWITHOUTPOLL.
+class BlockRecords {
+public:
+  BlockRecords() {
+    FEXCore::BlockMap::Enable({.Base = Words.get(),
+                               .Capacity = CAPACITY,
+                               .PID = 1,
+                               .TimebaseNumer = 1,
+                               .TimebaseDenom = 1,
+                               .StartTicks = 1,
+                               .Ticks = [] { return uint64_t {1}; },
+                               .BuildID = "test"});
+  }
+  ~BlockRecords() {
+    FEXCore::BlockMap::Seal();
+  }
+  BlockRecords(const BlockRecords&) = delete;
+  BlockRecords& operator=(const BlockRecords&) = delete;
+
+  // The end of the block's instructions: its jump thunks, which hold addresses, and its literals follow.
+  uintptr_t CodeEnd(uintptr_t BlockBegin) const {
+    const auto* File = reinterpret_cast<const uint8_t*>(Words.get());
+    const auto* Header = reinterpret_cast<const FEXCore::BlockMap::FexBmapFileHeader*>(File);
+    REQUIRE(Header->dropped.load() == 0);
+    uintptr_t End = 0;
+    for (uint64_t Offset = Header->header_size; Offset < Header->cursor;) {
+      const auto* Rec = reinterpret_cast<const FEXCore::BlockMap::FexBmapRecordHeader*>(File + Offset);
+      REQUIRE(Rec->commit == Offset + Rec->rec_len);
+      if (Rec->kind == FEXCore::BlockMap::FEX_BMAP_KIND_JIT_BLOCK && Rec->addr0 == BlockBegin) {
+        End = BlockBegin + Rec->aux1;
+      }
+      Offset += Rec->rec_len;
+    }
+    REQUIRE(End != 0);
+    return End;
+  }
+
+private:
+  static constexpr uint64_t CAPACITY = 1024 * 1024;
+  std::unique_ptr<uint64_t[]> Words {new uint64_t[CAPACITY / sizeof(uint64_t)] {}};
+};
+
+std::vector<std::string> DisassembleBlock(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadState* Thread,
+                                          const BlockRecords& Records, uintptr_t HostEntry) {
   CTX->SyncCurrentBlock(Thread, HostEntry);
   const uintptr_t BlockBegin = Thread->CurrentFrame->State.InlineJITBlockHeader;
   REQUIRE(BlockBegin != 0);
-  const auto* Header = reinterpret_cast<const FEXCore::CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
-  const uintptr_t TailAddr = BlockBegin + Header->OffsetToBlockTail;
-  REQUIRE(TailAddr > HostEntry);
+  const uintptr_t CodeEnd = Records.CodeEnd(BlockBegin);
+  REQUIRE(CodeEnd > HostEntry);
   std::vector<std::string> Lines;
 
   vixl::aarch64::Decoder Decoder;
   vixl::aarch64::Disassembler Disasm;
   Decoder.AppendVisitor(&Disasm);
 
-  for (uintptr_t PC = HostEntry; PC < TailAddr; PC += 4) {
+  for (uintptr_t PC = HostEntry; PC < CodeEnd; PC += 4) {
     const auto* Inst = reinterpret_cast<const vixl::aarch64::Instruction*>(PC);
     Disasm.MapCodeAddress(PC, Inst);
     Decoder.Decode(Inst);
@@ -120,6 +164,8 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
   DummySyscallHandler Syscall;
   DummySignalDelegator Signal;
 
+  // Before the first code buffer, and until the last is gone
+  BlockRecords Records;
   auto CTX = FEXCore::Context::Context::CreateNewContext(Features);
   auto* Impl = static_cast<FEXCore::Context::ContextImpl*>(CTX.get());
   CTX->SetSyscallHandler(&Syscall);
@@ -148,7 +194,7 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
   REQUIRE(HostEntry != 0);
 
   CompiledSnippet Result;
-  Result.Disasm = DisassembleBlock(CTX.get(), Thread, HostEntry);
+  Result.Disasm = DisassembleBlock(CTX.get(), Thread, Records, HostEntry);
   Result.CodeWords = Result.Disasm.size();
   if (EnableSuspendWithoutPoll) {
     FEXCore::Context::Context::SuspendBlockInfo Info;
