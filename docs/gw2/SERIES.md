@@ -25,9 +25,8 @@ For the next replay I start at `3864e67caf0`.
 - `smoke/fex.c` links `ws2_32` now and takes longer, so the smoke cases get 160 seconds.
   `LLVM_MINGW_VERSION`, `MACOSX_DEPLOYMENT_TARGET` and `build-fex.sh` are unchanged. The engine's
   FEX was compiled with Xcode 27.3 on `xcode-27`.
-- `WINE_APFLG_COMMIT` still names an `ntdll.so` of my Wine for v0.8.1, whose server protocol is 997
-  and v0.9.0's 1001. Its cases can't pass until my Wine has a v0.9.0 build to pin, so no `gw2.yml`
-  run before that.
+- `WINE_APFLG_COMMIT` names my Wine's `ntdll.so` for v0.9.0 since 2027-01-01. Until then it named
+  the v0.8.1 one, whose server protocol is 997 and v0.9.0's 1001, so its cases couldn't pass.
 - `FormatVersion` and all 124 listings go to 81, above the engine's 60 and my 80.
 
 ## Mach9 v0.8.1, 2026-12-21
@@ -670,6 +669,7 @@ c5a5a0c66dc792995d25d1773bb57b686d010ee7 block-map
 353a43032ab45c20c3f45f1e7cc6aaaa838f89a8 native-leaves
 88eef84a4edc9ab180d3e47c4c6862940d83a008 native-leaves
 6c1c9c8f39fa70e2028409cfee00692d762a4868 native-leaves
+9a47a647c21d5287c9fa9d570beba21f23f970a5 native-leaves
 ```
 
 ```series-rules
