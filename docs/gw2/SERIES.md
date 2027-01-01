@@ -678,6 +678,7 @@ b7c6c67f34df7b8ab0f07835a3f0fc60ef255d69 tests
 .github/* ci
 tests/gw2/* tests
 FEXCore/unittests/APITests/TestContext.h tests
+FEXCore/unittests/APITests/APFLG.cpp apple-apflg
 docs/gw2/* docs
 AGENTS.md docs
 CLAUDE.md docs
