@@ -3,15 +3,15 @@
  * (FEX_SKIPRETURNSITESUSPENDCHECK=1). A Win64 x86_64 program, built with llvm-mingw.
  *
  * On Windows FEX polls the doorbell at every entry point of a unit and before an unconditional
- * backward jump. Each loop below calls a leaf function in a unit of its own and closes with "je"
- * back, which polls nothing. So the loop polls at two places an iteration: the leaf's entry, and
- * the block after the call, which is an entry point of the loop's unit. With the switch only the
- * leaf's entry is left:
+ * backward jump. Since Mach9 v0.9.0 it also polls on the taken path of a conditional one. Each loop
+ * below calls a leaf function in a unit of its own and closes with "je" back. So the loop polls at
+ * three places an iteration: the leaf's entry, the block after the call, which is an entry point of
+ * the loop's unit, and the je. With the switch the block after the call doesn't:
  *
  *   direct    call cl_leaf
  *   indirect  call *%r8, with r8 holding cl_leaf, which takes the L1 lookup
  *
- * The leaf counts in rax and stores the count, so at either poll rax equals the counter in memory.
+ * The leaf counts in rax and stores the count, so at each poll rax equals the counter in memory.
  * A helper thread calls SuspendThread and GetThreadContext, and the main thread waits for it with a
  * time limit, so a suspend that never comes ends the attempt instead of the run.
  *
@@ -20,9 +20,10 @@
  * each resume the counter has to move on. At the end the thread returns its register, which has to
  * equal the counter.
  *
- * GW2_CALLLOOP_EXPECT=leaf (with FEX_SKIPRETURNSITESUSPENDCHECK): every suspend is at the leaf's entry.
- * GW2_CALLLOOP_EXPECT=both (without it): every suspend is at the leaf's entry or after the call,
- * and each place has some. That shows the test can tell the two apart.
+ * GW2_CALLLOOP_EXPECT=leaf (with FEX_SKIPRETURNSITESUSPENDCHECK): every suspend is at the leaf's entry
+ * or the je, and none after the call.
+ * GW2_CALLLOOP_EXPECT=both (without it): every suspend is at the leaf's entry, after the call or at
+ * the je, and the first two have some each. That shows the test can tell the two apart.
  * GW2_CALLLOOP_EXPECT=any (with FEX_SUSPENDWITHOUTPOLL): every suspend is at the leaf's entry,
  * the loop's top, or after the call, without requiring every place to be hit.
  *
@@ -38,6 +39,7 @@ typedef long long (*loop_fn)(volatile long long *counter, volatile LONG *stop, v
 long long cl_direct(volatile long long *counter, volatile LONG *stop, void *leaf);
 long long cl_indirect(volatile long long *counter, volatile LONG *stop, void *leaf);
 extern const unsigned char cl_leaf[], cl_direct_loop[], cl_direct_ret[], cl_indirect_loop[], cl_indirect_ret[];
+extern const unsigned char cl_direct_je[], cl_indirect_je[];
 
 /* cl_leaf sits after a ret, where no unit decodes into it, so it is a unit of its own */
 __asm__(".text\n"
@@ -50,6 +52,8 @@ __asm__(".text\n"
         ".globl cl_direct_ret\n"
         "cl_direct_ret:\n"
         "  cmpl $0, (%rdx)\n"
+        ".globl cl_direct_je\n"
+        "cl_direct_je:\n"
         "  je cl_direct_loop\n"
         "  ret\n"
 
@@ -62,6 +66,8 @@ __asm__(".text\n"
         ".globl cl_indirect_ret\n"
         "cl_indirect_ret:\n"
         "  cmpl $0, (%rdx)\n"
+        ".globl cl_indirect_je\n"
+        "cl_indirect_je:\n"
         "  je cl_indirect_loop\n"
         "  ret\n"
 
@@ -78,11 +84,12 @@ struct loop
     loop_fn fn;
     const unsigned char *loop_top;
     const unsigned char *ret;
+    const unsigned char *je;
 };
 
 static const struct loop loops[] = {
-    {"direct", cl_direct, cl_direct_loop, cl_direct_ret},
-    {"indirect", cl_indirect, cl_indirect_loop, cl_indirect_ret},
+    {"direct", cl_direct, cl_direct_loop, cl_direct_ret, cl_direct_je},
+    {"indirect", cl_indirect, cl_indirect_loop, cl_indirect_ret, cl_indirect_je},
 };
 
 #define SUSPENDS 1000
@@ -160,7 +167,7 @@ static void suspend_loop(const struct loop *l, enum expect_mode mode)
     if (!t)
         return;
     ULONGLONG longest = 0;
-    int at_leaf = 0, at_ret = 0, at_top = 0;
+    int at_leaf = 0, at_ret = 0, at_top = 0, at_je = 0;
     for (int i = 1; i <= SUSPENDS; i++)
     {
         ULONGLONG start = GetTickCount64();
@@ -182,17 +189,19 @@ static void suspend_loop(const struct loop *l, enum expect_mode mode)
         int leaf = seen.Rip == (DWORD64)cl_leaf;
         int ret = seen.Rip == (DWORD64)l->ret;
         int top = seen.Rip == (DWORD64)l->loop_top;
+        int je = seen.Rip == (DWORD64)l->je;
         at_leaf += leaf;
         at_ret += ret;
         at_top += top;
-        int rip_ok = leaf || (ret && mode != EXPECT_LEAF) || (top && mode == EXPECT_ANY);
+        at_je += je;
+        int rip_ok = leaf || (ret && mode != EXPECT_LEAF) || (top && mode == EXPECT_ANY) || (je && mode != EXPECT_ANY);
         if (!rip_ok || reg != memory || seen.Rcx != (DWORD64)&counter || seen.Rdx != (DWORD64)&stop ||
             seen.R8 != (DWORD64)cl_leaf)
         {
-            printf("gw2 test callloop: %s FAILED at %d: rip %p (leaf %p, top %p, after the call %p), rax %lld, counter %lld, rcx %p, "
-                   "rdx %p, r8 %p\n",
-                   l->name, i, (void *)seen.Rip, (const void *)cl_leaf, (const void *)l->loop_top, (const void *)l->ret, reg, memory,
-                   (void *)seen.Rcx, (void *)seen.Rdx, (void *)seen.R8);
+            printf("gw2 test callloop: %s FAILED at %d: rip %p (leaf %p, top %p, after the call %p, je %p), rax %lld, counter %lld, "
+                   "rcx %p, rdx %p, r8 %p\n",
+                   l->name, i, (void *)seen.Rip, (const void *)cl_leaf, (const void *)l->loop_top, (const void *)l->ret,
+                   (const void *)l->je, reg, memory, (void *)seen.Rcx, (void *)seen.Rdx, (void *)seen.R8);
             failed = 1;
             ResumeThread(t);
             return;
@@ -218,12 +227,12 @@ static void suspend_loop(const struct loop *l, enum expect_mode mode)
     end_loop(l, t);
     if (failed)
         return;
-    printf("gw2 test callloop: %s suspended %d times, %d at the leaf's entry, %d at the loop top and %d after the call, counter %lld, "
-           "longest suspend %llu ms\n",
-           l->name, SUSPENDS, at_leaf, at_top, at_ret, counter, longest);
+    printf("gw2 test callloop: %s suspended %d times, %d at the leaf's entry, %d at the loop top, %d after the call and %d at the je, "
+           "counter %lld, longest suspend %llu ms\n",
+           l->name, SUSPENDS, at_leaf, at_top, at_ret, at_je, counter, longest);
     if (mode == EXPECT_BOTH && (at_leaf == 0 || at_ret == 0))
     {
-        printf("gw2 test callloop: %s FAILED: without the switch both places have to poll\n", l->name);
+        printf("gw2 test callloop: %s FAILED: without the switch the leaf's entry and the block after the call have to poll\n", l->name);
         failed = 1;
     }
 }

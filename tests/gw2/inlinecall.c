@@ -9,13 +9,14 @@
  * doorbell, is gone. So:
  *
  *   suspend   three loops whose only call is to a 3-instruction leaf, closed by "je" back, which
- *             polls nothing. Two leaves write memory (one above the loop's function, one below it,
- *             where the unit's guest offsets are negative, neither elided by FEX_INLINERETELIDE)
- *             and one is a pure register-only leaf (elided with its push kept). Each loop is
- *             suspended 1,000 times, within 10 s each time. Inlined, the header of the loop polls:
- *             every suspend has to be at the loop's top, with rax equal to the counter in memory
- *             and the flags the loop's compare left, though each leaf writes them before it reads
- *             any. Not inlined, at the leaf's entry or after the call, as in tests/gw2/callloop.c.
+ *             polls when it is taken since Mach9 v0.9.0. Two leaves write memory (one above the
+ *             loop's function, one below it, where the unit's guest offsets are negative, neither
+ *             elided by FEX_INLINERETELIDE) and one is a pure register-only leaf (elided with its
+ *             push kept). Each loop is suspended 1,000 times, within 10 s each time. Inlined, the
+ *             header of the loop polls too: every suspend has to be at the loop's top or the je,
+ *             with rax equal to the counter in memory and the flags the loop's compare left, though
+ *             each leaf writes them before it reads any. Not inlined, at the leaf's entry, after the
+ *             call or at the je, as in tests/gw2/callloop.c, with the compare's flags at the je.
  *   catch     a function calls a 2-instruction read-only callee (elided with its push kept) that
  *             loads through its argument, 1,000 times with a valid pointer and 1,000 times with
  *             NULL. A vectored handler takes the access violation, which has to name the callee's
@@ -41,8 +42,9 @@
  * inlines here ("site <name> <address> <offset from the image base>"), for tests/gw2/cases.zsh to
  * find in FEX's log and to write a call-site list from.
  *
- * GW2_INLINECALL_EXPECT=inlined (with FEX_INLINECALLS at 8 or more): every suspend at the loop's top.
- * GW2_INLINECALL_EXPECT=off: every suspend at the leaf's entry or after the call.
+ * GW2_INLINECALL_EXPECT=inlined (with FEX_INLINECALLS at 8 or more): every suspend at the loop's top or
+ * the je.
+ * GW2_INLINECALL_EXPECT=off: every suspend at the leaf's entry, after the call or at the je.
  * GW2_INLINECALL_EXPECT=any (with FEX_SUSPENDWITHOUTPOLL=1): every suspend at the loop's top,
  * the leaf's entry or after the call, checking the compare's flags at the top and leaf.
  * The catch, resume and elide cases check the same in all three.
@@ -64,6 +66,7 @@ long long el_loop_pure(volatile long long *counter, volatile LONG *stop);
 extern const unsigned char il_leaf_above[], il_leaf_below[], el_leaf_pure[];
 extern const unsigned char il_loop_above_top[], il_loop_below_top[], el_loop_pure_top[];
 extern const unsigned char il_loop_above_ret[], il_loop_below_ret[], el_loop_pure_ret[];
+extern const unsigned char il_loop_above_je[], il_loop_below_je[], el_loop_pure_je[];
 
 typedef int (*ex_fn)(const int *p, int value);
 int ex_b_above(const int *p, int value);
@@ -111,6 +114,8 @@ __asm__(".text\n"
         ".globl il_loop_below_ret\n"
         "il_loop_below_ret:\n"
         "  cmpl $0, (%rdx)\n"
+        ".globl il_loop_below_je\n"
+        "il_loop_below_je:\n"
         "  je il_loop_below_top\n"
         "  ret\n"
 
@@ -124,6 +129,8 @@ __asm__(".text\n"
         ".globl il_loop_above_ret\n"
         "il_loop_above_ret:\n"
         "  cmpl $0, (%rdx)\n"
+        ".globl il_loop_above_je\n"
+        "il_loop_above_je:\n"
         "  je il_loop_above_top\n"
         "  ret\n"
 
@@ -219,6 +226,8 @@ __asm__(".text\n"
         "  movq %r8, %rax\n"
         "  movq %rax, (%rcx)\n"
         "  cmpl $0, (%rdx)\n"
+        ".globl el_loop_pure_je\n"
+        "el_loop_pure_je:\n"
         "  je el_loop_pure_top\n"
         "  ret\n"
 
@@ -364,13 +373,13 @@ struct loop
 {
     const char *name;
     loop_fn fn;
-    const unsigned char *leaf, *ret, *top;
+    const unsigned char *leaf, *ret, *top, *je;
 };
 
 static const struct loop loops[] = {
-    {"above", il_loop_above, il_leaf_above, il_loop_above_ret, il_loop_above_top},
-    {"below", il_loop_below, il_leaf_below, il_loop_below_ret, il_loop_below_top},
-    {"pure", el_loop_pure, el_leaf_pure, el_loop_pure_ret, el_loop_pure_top},
+    {"above", il_loop_above, il_leaf_above, il_loop_above_ret, il_loop_above_top, il_loop_above_je},
+    {"below", il_loop_below, il_leaf_below, il_loop_below_ret, il_loop_below_top, il_loop_below_je},
+    {"pure", el_loop_pure, el_leaf_pure, el_loop_pure_ret, el_loop_pure_top, el_loop_pure_je},
 };
 
 #define SUSPENDS 1000
@@ -421,7 +430,7 @@ static void suspend_loop(const struct loop *l, enum expect_mode mode)
     }
     target = t;
     ULONGLONG longest = 0;
-    int at_top = 0, at_leaf = 0, at_ret = 0;
+    int at_top = 0, at_leaf = 0, at_ret = 0, at_je = 0;
     for (int i = 1; i <= SUSPENDS; i++)
     {
         ULONGLONG start = GetTickCount64();
@@ -440,18 +449,20 @@ static void suspend_loop(const struct loop *l, enum expect_mode mode)
         }
         long long memory = counter;
         int top = seen.Rip == (DWORD64)l->top, leaf = seen.Rip == (DWORD64)l->leaf, ret = seen.Rip == (DWORD64)l->ret;
+        int je = seen.Rip == (DWORD64)l->je;
         at_top += top;
         at_leaf += leaf;
         at_ret += ret;
-        int rip_ok = mode == EXPECT_INLINED ? top : mode == EXPECT_ANY ? (top || leaf || ret) : (leaf || ret);
-        int check_flags = mode == EXPECT_INLINED || (mode == EXPECT_ANY && (top || leaf));
+        at_je += je;
+        int rip_ok = mode == EXPECT_INLINED ? (top || je) : mode == EXPECT_ANY ? (top || leaf || ret) : (leaf || ret || je);
+        int check_flags = mode == EXPECT_INLINED || je || (mode == EXPECT_ANY && (top || leaf));
         if (!rip_ok || (long long)seen.Rax != memory || seen.Rcx != (DWORD64)&counter ||
             seen.Rdx != (DWORD64)&stop || (check_flags && (seen.EFlags & ARITH_FLAGS) != CMP_EQUAL_FLAGS))
         {
-            printf("gw2 test inlinecall: suspend %s FAILED at %d: rip %p (top %p, leaf %p, after the call %p), rax %lld, counter %lld, "
-                   "rcx %p, rdx %p, eflags %#lx\n",
+            printf("gw2 test inlinecall: suspend %s FAILED at %d: rip %p (top %p, leaf %p, after the call %p, je %p), rax %lld, "
+                   "counter %lld, rcx %p, rdx %p, eflags %#lx\n",
                    l->name, i, (void *)seen.Rip, (const void *)l->top, (const void *)l->leaf, (const void *)l->ret,
-                   (long long)seen.Rax, memory, (void *)seen.Rcx, (void *)seen.Rdx, (unsigned long)seen.EFlags);
+                   (const void *)l->je, (long long)seen.Rax, memory, (void *)seen.Rcx, (void *)seen.Rdx, (unsigned long)seen.EFlags);
             failed = 1;
             ResumeThread(t);
             return;
@@ -486,8 +497,9 @@ static void suspend_loop(const struct loop *l, enum expect_mode mode)
         failed = 1;
         return;
     }
-    printf("gw2 test inlinecall: suspend %s: %d times, %d at the loop's top, %d at the leaf's entry, %d after the call, longest %llu ms\n",
-           l->name, SUSPENDS, at_top, at_leaf, at_ret, longest);
+    printf("gw2 test inlinecall: suspend %s: %d times, %d at the loop's top, %d at the leaf's entry, %d after the call, "
+           "%d at the je, longest %llu ms\n",
+           l->name, SUSPENDS, at_top, at_leaf, at_ret, at_je, longest);
 }
 
 /* ---- catch and resume ---- */
