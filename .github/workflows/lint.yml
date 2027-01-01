@@ -90,7 +90,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      CCACHE_DIR: /home/runner/fex-arm64-ccache
+      CCACHE_DIR: /home/runner/fex-lint-arm64-ccache
       CCACHE_MAXSIZE: 500M
       FEX_DISABLETELEMETRY: 1
     steps:
@@ -106,8 +106,8 @@ jobs:
       - name: Restore ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: fex-arm64-ccache-${{ github.sha }}
-          restore-keys: fex-arm64-ccache-
+          key: fex-lint-arm64-ccache-${{ github.sha }}
+          restore-keys: fex-lint-arm64-ccache-
           path: ${{ env.CCACHE_DIR }}
       - name: Build
         run: |
@@ -120,7 +120,7 @@ jobs:
         if: github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: fex-arm64-ccache-${{ github.sha }}
+          key: fex-lint-arm64-ccache-${{ github.sha }}
           path: ${{ env.CCACHE_DIR }}
       - name: Run them
         run: |

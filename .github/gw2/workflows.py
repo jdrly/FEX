@@ -29,7 +29,7 @@ def unpaid(path, text):
     if triggers == {"workflow_dispatch"}:
         return None
     runners = {str(job.get("runs-on")) for job in flow["jobs"].values()}
-    if path.startswith(".github/") and runners <= FREE:
+    if path.startswith(".github/") and runners and runners <= FREE:
         return None
     return f"{path} starts on {', '.join(sorted(triggers))} and its jobs run on {', '.join(sorted(runners))}"
 
