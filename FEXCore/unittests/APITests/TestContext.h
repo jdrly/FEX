@@ -2,6 +2,7 @@
 // jdrly/gw2-on-mac#698: what the API tests that compile guest code give a FEXCore context.
 #pragma once
 
+#include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/HLE/SyscallHandler.h>
@@ -21,6 +22,14 @@ public:
 };
 
 class DummySignalDelegator final : public FEXCore::SignalDelegator {};
+
+// Lets the JIT call C++ when VIXL's simulator runs its code. Without the simulator those indirect calls
+// are emitted as nothing, so native arm64 has to keep the option's default.
+inline void EnableSimulatorRuntimeCalls() {
+#ifdef VIXL_SIMULATOR
+  FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "0");
+#endif
+}
 
 // Points the thread's GDT and LDT at Gdt, whose user CS becomes a flat 64-bit code segment.
 inline void Init64BitGDT(FEXCore::Core::CPUState& State, FEXCore::Core::CPUState::gdt_segment (&Gdt)[32]) {

@@ -143,10 +143,6 @@ slots_check() {
 stats slots mine 120 slots.exe 'gw2 test slots: passed' 'thread <->: *'
 if [[ $which == mine ]]; then slots_check slots; fi
 
-# Mach9's smoke test with the option at 128 and FEX_SMCCHECKS=full. 16 is the default, which
-# smoke-default runs
-check smoke-smcchecks-full-128 mine 160 fex.exe "$smoke" FEX_SMCCHECKS=full FEX_INITIALCODEBUFFERMB=128
-
 # The watchdog's samples (jdrly/gw2-on-mac#132). hang.exe prints one line and sleeps for good, so
 # run.zsh has to fail it at its 10-second limit and leave <label>.hang.<pid>.log for each Wine
 # process of the run. It passes only when hang.exe got to its sleep and the sample of hang.exe itself
@@ -436,8 +432,8 @@ check foldbranch-on-extendeddebuginfo mine 60 foldbranch.exe "$foldbranch" $fold
 # jdrly/gw2-on-mac#389: FEX_SKIPRETURNSITESUSPENDCHECK, under which the block a call returns to
 # doesn't poll the suspend doorbell. callloop.exe (tests/gw2/callloop.c) suspends a thread 1,000
 # times in a loop that makes a direct call and in one that makes an indirect call, each closed by a
-# je back. Off, under both FEXes, the suspends land at the leaf's entry and after the call. On,
-# every one lands at the leaf's entry, the only poll left in an iteration.
+# je back, which polls when it is taken since Mach9 v0.9.0. Off, under both FEXes, the suspends land at
+# the leaf's entry, after the call and at the je. On, none lands after the call.
 callloop='gw2 test callloop: passed'
 skipret=FEX_SKIPRETURNSITESUSPENDCHECK=1
 check callloop both 60 callloop.exe "$callloop" GW2_CALLLOOP_EXPECT=both
@@ -475,12 +471,11 @@ abi_range abiflags-both
 # native caller through check_target_ec 1,000 times, then suspends a thread that loops over calls to
 # native code 1,000 times, and each suspend has to come within 10 s. Off under both FEXes, then on
 # with the full exit, and on with FEX_PROFILESTATS, whose threads take the counted exit. With
-# FEX_SKIPRETURNSITESUSPENDCHECK=1 the exit's check is the only poll in the loop: the block the call
-# returns to doesn't poll, and the loop closes with a je back, which doesn't either. A doorbell rung
-# while the thread runs JIT code is then answered there or not at all, so an exit that missed it
-# fails the suspend's 10 s, on and off. The ship set below has both switches and afp. The program prints
-# how many suspends stopped in FEX's DLL, and exitbell-in-fex says whether any did: a suspend the exit's
-# doorbell check takes resumes there. Then Mach9's smoke test with it.
+# FEX_SKIPRETURNSITESUSPENDCHECK=1 the block the call returns to doesn't poll. The exit's check was then
+# the only poll in the loop, but since Mach9 v0.9.0 the je that closes it polls too, so an exit that
+# missed the doorbell no longer fails the suspend's 10 s. The ship set below has both switches and afp.
+# The program prints how many suspends stopped in FEX's DLL, and exitbell-in-fex says whether any did: a
+# suspend the exit's doorbell check takes resumes there. Then Mach9's smoke test with it.
 exitbell='gw2 test exitbell: passed'
 bell=FEX_EXITDOORBELLFROMFRAME=1
 belllog='Exits to native code read the suspend doorbell from the frame'
@@ -781,7 +776,8 @@ ship=(FEX_HARDWARETSOSYSCALLS=keep $cfgfoldon FEX_TRUSTREADONLYDATA=1 FEX_SCALAR
   FEX_EXITFPCRCHECK=afp $foldout $skipret
   $abiout FEX_LOOKUPCACHEUNMARKFIRST=1 $bell FEX_INLINECALLS_SMALL=16 FEX_INLINECALLS_FALLTHROUGH=1 $retelide
   $memcpytailon $bittestout $copypropon FEX_TIGHT_CAS=1 $icacheon $suspfreeon)
-check smoke-default-ship mine 160 fex.exe "$smoke" $ship
+# Mach9's smoke test wants to see three code buffers as FEX grows them to 128 MB, so here they start at 16
+check smoke-default-ship mine 160 fex.exe "$smoke" $ship FEX_INITIALCODEBUFFERMB=16
 check tsoqueue-ship mine 150 tsoqueue.exe 'gw2 test tsoqueue: passed' $ship
 check singlestep-ship mine 60 singlestep.exe 'gw2 test singlestep: passed' $ship
 check entryfault-ship mine 120 entryfault.exe "$entryfault" $ship

@@ -763,7 +763,7 @@ public:
     FEXCore::Config::Set(CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(CONFIG_MULTIBLOCK, "1");
     FEXCore::Config::Set(CONFIG_MAXINST, "500");
-    FEXCore::Config::Set(CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "0");
+    EnableSimulatorRuntimeCalls();
     for (const auto& [Option, Value] : Set) {
       FEXCore::Config::Set(Option, Value);
     }

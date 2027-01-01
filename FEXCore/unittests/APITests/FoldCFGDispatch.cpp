@@ -75,7 +75,7 @@ public:
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "500");
     // The guest code runs, in the simulator on an x86 host
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "0");
+    EnableSimulatorRuntimeCalls();
     for (const auto& [Option, Value] : Set) {
       FEXCore::Config::Set(Option, Value);
     }

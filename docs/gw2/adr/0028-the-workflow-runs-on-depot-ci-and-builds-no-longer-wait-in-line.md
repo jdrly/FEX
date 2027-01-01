@@ -21,7 +21,8 @@ GW2 on Mac and SWTOR on Mac, so more of them come. My workspace's ADR 0020 decid
   `ubuntu-latest` for every pull request and push: actionlint and shellcheck, the scripts' self-tests,
   that only free jobs start by themselves, that the two `gw2.yml` agree, and that every commit has a
   topic in `SERIES.md`. Since 2026-12-29 it also checks the unixlib's macOS imports against the list the
-  patched compare allows, and a second job runs three FEXCore test programs in VIXL's simulator.
+  patched compare allows, and a second job runs FEXCore test programs in VIXL's simulator.
+  Since 2027-01-01 a third runs the five of `gw2.yml`'s core job on GitHub's free arm64 runner.
 - **A pinned archive is never pruned.** `arm64-builds` keeps the 30 newest and every commit in
   `.github/gw2/protected-pins.txt`: what an app ships, and what it may roll back to.
 - **Two games own this branch.** Neither has a commit of its own here, and each app pins its own
