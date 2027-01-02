@@ -93,6 +93,10 @@ std::optional<int32_t> UnalignedAccess::Handle(FEXCore::Context::Context& CTX, F
     return FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerType, ProgramCounter, GPRs, IsJIT);
   }
   Operand = *GuestOperand;
+  if (IsJIT) {
+    // For the fault of a write below: it comes from here, and not from the block it may write to
+    CTX.SyncCurrentBlock(Thread, ProgramCounter);
+  }
 
   const auto Emulate = [](void* Argument) {
     auto& Args = *static_cast<Arguments*>(Argument);
