@@ -776,8 +776,9 @@ ship=(FEX_HARDWARETSOSYSCALLS=keep $cfgfoldon FEX_TRUSTREADONLYDATA=1 FEX_SCALAR
   FEX_EXITFPCRCHECK=afp $foldout $skipret
   $abiout FEX_LOOKUPCACHEUNMARKFIRST=1 $bell FEX_INLINECALLS_SMALL=16 FEX_INLINECALLS_FALLTHROUGH=1 $retelide
   $memcpytailon $bittestout $copypropon FEX_TIGHT_CAS=1 $icacheon $suspfreeon)
-# Mach9's smoke test wants to see three code buffers as FEX grows them to 128 MB, so here they start at 16
-check smoke-default-ship mine 160 fex.exe "$smoke" $ship FEX_INITIALCODEBUFFERMB=16
+# Mach9's smoke test wants to see three code buffers as FEX grows them to 128 MB, so here they start at 16.
+# A suspend without a poll can stop a thread where suspend_entry doesn't expect it, hence fexnopoll.exe.
+check smoke-default-ship mine 160 fexnopoll.exe "$smoke" $ship FEX_INITIALCODEBUFFERMB=16
 check tsoqueue-ship mine 150 tsoqueue.exe 'gw2 test tsoqueue: passed' $ship
 check singlestep-ship mine 60 singlestep.exe 'gw2 test singlestep: passed' $ship
 check entryfault-ship mine 120 entryfault.exe "$entryfault" $ship
