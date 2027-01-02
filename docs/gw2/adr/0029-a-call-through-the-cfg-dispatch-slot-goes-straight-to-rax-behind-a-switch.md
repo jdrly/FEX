@@ -45,6 +45,13 @@ With `FEX_FOLDCFGDISPATCH=1`, `call [rip + slot]` and `jmp [rip + slot]` leave t
 A guard page on the image's headers or on the slot's page would lose its guard to the compile's read.
 I know of no program that sets one there.
 
+## Since Mach9 v0.9.2
+
+Mach9 v0.9.2's FEX (`41ce83e25`) keeps a block that was compiled again after a drop. When it is
+dropped once more and the bytes of its instructions are the same as then, FEX maps it again without a
+compile. Those bytes don't say what the slot and the thunk hold, so a unit with a call through the
+slot is never kept, and one whose call didn't fold isn't either, as the next compile may fold it.
+
 ## Alternatives I rejected
 
 - **Trusting the slot after the compile.** It needs data pages tracked for writes, or a program that

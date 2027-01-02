@@ -29,7 +29,7 @@ callee and a host with FEAT_AFP or without LSE rule it out.
 - **A change** of any of those pages drops the block, as they are all in its `CodePages`.
 
 The log has a line for each function whose code I don't know, with its hash, and a count for each DLL. The table has
-the hashes of Mach9 v0.9.0, and those of v0.8.1's `ntdll` and of my own `d3dx9_43`, where they differ.
+the hashes of Mach9 v0.9.2, and those of v0.9.0's `ntdll` and of my own `d3dx9_43`, where they differ.
 
 ## What a body may do
 
@@ -56,6 +56,17 @@ rounding mode. They refuse what is larger, an infinity and a NaN.
 **`_wcsicmp` and `_stricmp` fold A-Z alone,** which is what Wine does with ASCII in every locale: it asks for lower case
 without `LCMAP_LINGUISTIC_CASING`, so a Turkish I folds as any other. From 0x80 on the locale counts, and a body that
 gets to such a character before the strings differ or end refuses, as it does a null pointer.
+
+## Since Mach9 v0.9.2
+
+- FEX keeps no unit with a body for a later drop (ADR 0029), as the bytes of its instructions don't say what the
+  slots and the function's code hold. A unit whose calls all stayed ordinary can be kept, and they stay so until its
+  next compile.
+- `RtlEnterCriticalSection` and `RtlLeaveCriticalSection` have other hashes. Their instructions are v0.9.0's, and only
+  the distances to the functions and strings outside of them differ.
+- The two D3DX functions hold such distances too, to their trace strings, so every link of `d3dx9_43` that moves
+  them has hashes of its own. The table has the engine's and those of my Wine fork's `973ac7160542`. In the fork's
+  builds since `2ac12aac35cb` both calls stay ordinary.
 
 ## Alternatives I rejected
 

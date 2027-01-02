@@ -1,8 +1,60 @@
 # My FEX fork as a patch series
 
 - Fork: jdrly/FEX, branch `gw2-on-mac`.
-- Base: athei/FEX `3864e67caf03dd9d23d9acb45832fb2d7ff06d3e`, Mach9 v0.9.0
-  (`FEX-2610-413-g3864e67`).
+- Base: athei/FEX `76c130ef8839b2be71f5a303a333b0c7d2dc40c6`, Mach9 v0.9.2
+  (`FEX-2610-431-g76c130e`).
+
+## Mach9 v0.9.2, 2027-01-02
+
+I rebuilt my v0.9.0 series through `a266c2b0429` and replayed it onto `76c130ef883` as 36 commits
+for 33 topics. 26 applied clean and 10 needed a hand: `code-buffer`, `block-lookups`,
+`return-lookup`, `return-site-suspend`, `engine-pins`, `suspend-no-poll`, `block-map`, `cfg-fold`,
+`slot-and-scalars` and `native-leaves`. I left out `entry-compile-lock`, `codegen-cuts`,
+`singlestep-fix` and `suspend-fix`, which the old line carried only to take them out again (ADRs
+0012 and 0013). The old line stays reachable as the second parent of a move merge, so I skip it as
+`kept-0.9.0-history`, and athei's 79 commits up to `3864e67caf0` with it, since athei rewrote those
+on this base. For the next replay I start at `76c130ef883`.
+
+Upstream brought 18 changes and its disk cache version 62. These meet my options:
+
+- `b7caaeb0f` puts a NOP before each entry point on Windows. A drop turns it into a trap, so a
+  return by the call-return stack never runs dropped code, and the guest goes on at the address of
+  the entry point behind it. With `FEX_ENTRYHEADERLOOKUP` and `FEX_SUSPENDWITHOUTPOLL` an entry
+  point has no code of its own, so where a `test` folds into its `jcc` its host address is the
+  `jcc`'s too. `return-targets` takes the guest's address at the NOP instead, which is a safe point
+  for a suspend as well.
+- `41ce83e25` maps a dropped block again without a compile while the bytes of its instructions are
+  the same. A unit with a native leaf or a call through the CFG slot depends on other memory too, so
+  `kept-blocks` never keeps one. A decode that starts over without an inlined callee still keeps
+  its bytes.
+- `b2f886051` restarts a block whose split atomic writes to the block's own code, which it finds by
+  the header the entry stored. With `FEX_ENTRYHEADERLOOKUP` no entry stores one, so `split-atomic`
+  looks it up first.
+- `dcb574170` links a call to the block its target has once both locks are held. The link of
+  `FEX_INDIRECTCALLCACHE` looked there under both locks already, and links nothing when its thread
+  found another block before. `8e8eb44a2` moves the trap of a poll behind the code, and the two
+  options that leave a poll out leave that out too.
+
+The rest of the move:
+
+- On my M5 Max with Xcode 27.3 the engine's commit gives all four files of Mach9 v0.9.2 byte for
+  byte, the DLLs apart from their link times. So the strict gate holds there for the `.so` files too.
+- `NativeLeaves.cpp` has new hashes for two functions of `ntdll`. In their code only the distances to
+  what is outside of it changed (ADR 0033).
+- In VIXL's simulator FEXCore's tests have the block layout of Windows now, for `DroppedBlocks`.
+- `smoke/fex.c` has 26 more cases. Its `suspend_entry` takes a suspend only at the first instruction
+  of a piece of code, and `FEX_SUSPENDWITHOUTPOLL` also stops a thread at a block inside one. So
+  `fex.zsh` builds `fexnopoll.exe` for the case that sets the option: there every address in the piece
+  passes whose values the thread has.
+- The engine's `.so` files no longer import `pthread_jit_write_protect_supported_np`. `compare.py`'s
+  self-test needs an engine, so lint skips it, and `gw2.yml` would have ended there. In a move I run
+  `compare.py selftest` on the new engine's files before anything is dispatched.
+- `LLVM_MINGW_VERSION`, `MACOSX_DEPLOYMENT_TARGET` and `build-fex.sh` are unchanged. The engine's FEX
+  was compiled with Xcode 27.3 on `xcode-27`.
+- `WINE_APFLG_COMMIT` still names my Wine's `ntdll.so` for v0.9.0. Its server protocol is 1001 and
+  v0.9.2's 1003, so its cases can't pass until my Wine fork has a build for v0.9.2.
+- `protected-pins.txt` keeps `a266c2b0429`, which GW2 on Mac 1.0.0 ships.
+- `FormatVersion` and all 126 listings go to 86, above the engine's 62 and my 85.
 
 ## Mach9 v0.9.0, 2026-12-27
 
@@ -536,6 +588,67 @@ b6862599ec977905d4214b8c6966e1931cce815c kept-0.7.0-history
 d8fab21bfaab831b7e66a8440614a4c8f7bbe2a3 kept-0.7.0-history
 c061ff7057fd1d477868935ffd40ab9c67254ff5 kept-0.7.0-history
 432dfaba616554379b05ab34381257d8d22d1e4e kept-0.7.0-history
+48e934b04af56399ae01745dad88ce2dd0e5f965 kept-0.9.0-history
+0a8cd00b9205b6c332a84ff02a8c72c5f9fec6e3 kept-0.9.0-history
+279b32599c204a4f264605d318151bb22f03f7ce kept-0.9.0-history
+d50e4a06d5455cc1ea8364f50c27c0f88b54c8f4 kept-0.9.0-history
+a3d06b6fab599d731c24e772ddc9371aa12fe8ae kept-0.9.0-history
+d6dc3f0917285835b0fbae8bce8d1eaa8e33754b kept-0.9.0-history
+c43d4acc76c01b3c9b1ec5526ced7ed88edc3057 kept-0.9.0-history
+8636422457af06e104565577ac0786be5be4e53e kept-0.9.0-history
+439e2c981b8e716512dd1f49bfe50feecabc7d6e kept-0.9.0-history
+91bd8a9a087fc3924f2436de52847c063e0803d8 kept-0.9.0-history
+3b20ead25d97a716c8d8598ecd241a0111408e6d kept-0.9.0-history
+6f7790187500802519d97b8ee7e5e45d6c7d4602 kept-0.9.0-history
+8e4e3fb639c80c41056fe7ad0a280720d3a63a6d kept-0.9.0-history
+7c9adae47ca17e4a883371ff862013a5962c2759 kept-0.9.0-history
+e0a83342ad1356aaabfa9e612470ffbecbd84a2b kept-0.9.0-history
+01c02ccee1ab5bc819fcaa13f6ad429aadc3730e kept-0.9.0-history
+93c2b26b993b9b8fbaa5e68ce9dd9936b90ad134 kept-0.9.0-history
+eccf539f27dc951bbeab414e17578119471999d4 kept-0.9.0-history
+3b6cc5c4eed6dfa3f5801017a2dd99e096468354 kept-0.9.0-history
+0d75e781220e3c8b91e4c390ca55fb3aa870e641 kept-0.9.0-history
+dbf91a0d1a7ef2bd0b19d92dcab6060d4ca057bd kept-0.9.0-history
+8096c1b5f2e1d175fbd258a68f65a48fd8893432 kept-0.9.0-history
+9cdd76c2ce1d176e9e051584cdbc8fce61bb3157 kept-0.9.0-history
+4a8410408c508c6d470c45a1b3a5f8fa1808519f kept-0.9.0-history
+458890198cc264caa3286d0774994a42d9a9cb6a kept-0.9.0-history
+afc30c49c10584087a66871b026e938e53d6ff82 kept-0.9.0-history
+147d90b0291200bd0802f0078a2fc75a4bc63d65 kept-0.9.0-history
+d05c79789c6f8393c180c3433794c2b623cbdf21 kept-0.9.0-history
+0edbbe063179c2ca31c120dd5511406a7f6ce246 kept-0.9.0-history
+5381f6766ba0e1a46678eaadc66e14837518cee6 kept-0.9.0-history
+1b6f37b993ff912e9b475ce854fa1cb3981504fd kept-0.9.0-history
+d2dbb76738c19521fad08621ae49a1b1c9e9f881 kept-0.9.0-history
+b55e3338cedb31baeed0939c5ca3f319d5bbfbc8 kept-0.9.0-history
+09ebd485d4433e348461bf075e8d153ffc6798ad kept-0.9.0-history
+e534157b46dabce348c3997f4c457667683a7fc4 kept-0.9.0-history
+b0e039f1180118da4408dd34431c989ad25cc39b kept-0.9.0-history
+6f3d50823324b5c5b06ba13e91a9c065cd88bd08 kept-0.9.0-history
+82e05db5e4cde61cc4c52d74f39ee81c811ef121 kept-0.9.0-history
+ee0c324bddec65cd4d7318cc45793c2a790a54e9 kept-0.9.0-history
+f3b7b8fc3c5e8ecb3c92ab159f8ae2e5438dc3eb kept-0.9.0-history
+fbd373b79c12e79508ed82ba63e4bcdcb4b470b3 kept-0.9.0-history
+2ffb524f3292e975a0f82256bafaa7d8bf9ab8f8 kept-0.9.0-history
+883827d240e48276c6eae2b52a718ec8400fc53a kept-0.9.0-history
+4aea94557aa15b83b64b6735519d12d72789601d kept-0.9.0-history
+5402179b4c629368ec897d92e1dc736e5770446e kept-0.9.0-history
+0d212a57ccfc1319e6aa9b888c1079c1318e57d3 kept-0.9.0-history
+ff5cee9aec2485ad90adc2361a9f68c8da1e4d8e kept-0.9.0-history
+7e4e2718aaca6f6d0ba7a11673d5bce9ccbd6038 kept-0.9.0-history
+d24090e2f806977de288a876a054847272eacc9e kept-0.9.0-history
+c9783d507656df4ae8f5607f13ecb72cabc99d1f kept-0.9.0-history
+8d1207f1aea5872912a42ff32821b12d226dd8d4 kept-0.9.0-history
+fa4edad8e6446f6c5f31f5c00dc18eddd37d9e7c kept-0.9.0-history
+ec833f53404fb5b0d28a265e328a4f9d675d41d0 kept-0.9.0-history
+3273401e789b4657f2cc76cab1cfcc22cf4b848c kept-0.9.0-history
+9101c38f10edb59c97a43204833df4f88ff1332f kept-0.9.0-history
+d2ef5227362e7c6f3a88e756aa0db07f03f4052d kept-0.9.0-history
+4f5a5c6dfaaa39b4350b882b9e85f885b7e0052d kept-0.9.0-history
+84db88edad19e6f1cd3b8e468986fe088a23b3f1 kept-0.9.0-history
+be77a4c1006f227ead22f5d10946ec30003413a5 kept-0.9.0-history
+0b557e06108f10f95a0fbc28c3c9a3d3756e9bcf kept-0.9.0-history
+16f869090779c2cf32b0e9249a0d8ee023596323 kept-0.9.0-history
 a51beb137fe357bd724a40a4fb5077601fed89fa kept-0.8.1-history
 adf45136d4da95e3a474ea0c05a910733f6773a7 kept-0.7.0-history
 46a21859b5424dc1a64057a5a0f898287f091d41 kept-0.7.0-history
@@ -581,7 +694,10 @@ a461b6a96a4f66cf3ede57ef096ae5e98557cf98 kept-0.7.0-history
 e4ec2a2ba716b6ce1ccaa92be6270dfd6ddce273 kept-0.7.0-history
 300c47fce4d44f09893d2122c8c20c1912fc95e0 kept-0.7.0-history
 1386b7a4ce52d0c09d8d41fd715ec83947be5393 kept-0.7.0-history
+9d3a4697f5a3befa4416e6a002a51ee9ec005783 kept-0.9.0-history
 0f0de2816fe245fe0d708316819b2d10cbf91a1f kept-0.7.0-history
+fec9740c12777a999786b45030c1d80cf61efd52 kept-0.9.0-history
+b36115475e0583e2ae1b2f4ff35530ff2e95a8f6 kept-0.9.0-history
 1c16d7f3b3b6241324412b8fba416bfe44512947 kept-0.8.1-history
 c0805d72afde53cb71c69a6ea60481d48f1fa0d8 kept-0.8.1-history
 f8f7ef9e0d2b0b0099bd5bff0184b04631b6e231 kept-0.8.1-history
@@ -620,57 +736,120 @@ db853ef8e8317f3cbbb247266509855f8b971da2 kept-0.8.1-history
 47e3f705da60d91d575bf597748f48d6b67d4ab1 kept-0.8.1-history
 e3c28277941963fda4482bb713baead5b5035685 kept-0.8.1-history
 d42750aa09231a4b3597712899a0ab76da92c693 kept-0.8.1-history
+bf481c73767c4496266772277d25e230518198f8 kept-0.9.0-history
 b1c21f77622680cd23ac59c215b63117f89c350c kept-0.8.1-history
 361851d84d3dbb2c2cd31388f220672332353168 kept-0.8.1-history
+feb35863465ef43a040a180a8efe3a4f34d9fc2b kept-0.9.0-history
+b9ec7e24edf0144ebed8fe6b7ac8a645e1ee4ee5 kept-0.9.0-history
+684d8daf920620d1d3276329d8c1bb04dcf68203 kept-0.9.0-history
+9c727f4f0cd1c189d414e9a2740a5d3ab25511fd kept-0.9.0-history
+6d6ed65ba6a40aeea33ac3c7fa6d63d961db22f7 kept-0.9.0-history
+93f90852b431e21f89dd8961f37eeb7eb5383be9 kept-0.9.0-history
+d44c2a5659b529026e3acfb1ae99712698890b61 kept-0.9.0-history
+6c632d00c300aab5b217340d6a237de5db6b1472 kept-0.9.0-history
+4cb668eae15354c294457214b4a03d70ab4c8b1b kept-0.9.0-history
+f68e000a173fbbdc20d438e775074655750d5062 kept-0.9.0-history
 ea432e9c3324d4c7539c1b91126f57ae43cb0807 kept-0.8.1-history
+43a6ddac69361e82808ca9992d3dd2cfec88baa9 kept-0.9.0-history
+2bae63ddf7fd3d389b11a8c60c8213bb82f0556f kept-0.9.0-history
+0be82c1e4726217739adfc0118a555f68413ffd7 kept-0.9.0-history
+3864e67caf03dd9d23d9acb45832fb2d7ff06d3e kept-0.9.0-history
 c40cb171908511ac0f2668fe861f32b21adbf711 kept-0.8.1-history
 ecb135ecfb9685a87a10323702e82fce83858ed7 kept-0.8.1-history
 01dffed6b8acc620cc2a0550cccf3ba7254f36f1 kept-0.8.1-history
-54735af4a7aebdaea6edf72f1b2b5b48e18772f4 ci
-a58bbaa060958689f9a0eccab10f381c2ffe2869 options
-a4d4983d0589275b95c9fed11eb5ab26c87b8e08 counters
-d49f72941b26f12321158bddff2d30c5dffc6563 docs
-64a5656261aa4ae1a2374b01bca73a740a1b91fe tests
-dff7fe118ec0a526ad0b7876b682ac16ec98bcf8 code-buffer
-51e01b11688c2d4ed9b37e1beba45c6d180986fa tso-syscalls
-ea0d4eb29691998b702bd2f72a2f785fa3e02688 block-lookups
-7bedb996506a0231023dfcb8217dded808e033c7 entry-compile-lock
-0082a7cef3f5de146ae3a1fe8af9d4755ccf2e0b codegen-cuts
-a012509c58f36c989e154ca96a99605d7a02c976 avx-hide
-b50add9e175e41aa74128e20cd80ef4d9651df47 singlestep-fix
-16ba2bd12792ef43f0e0fdc244832bc63f3c3579 suspend-fix
-c11bd778ebdebe3e38264ed3cd982bab7a144b20 return-lookup
-ac6b4a2d9097927ece7c29cfcbf7fb37f9dafa3e guest-address-literal
-d7a88631e82e7a1bffab40deb7f3e196440bf9e3 exit-fpcr
-978feed230a5cc36fb616f81abf8cf05a433cd33 branch-fold
-a3293a492ace8287f1182b92fa88d94e1959c88f return-site-suspend
-8f290846443e574bd0aeda99eb130bde0964411c abi-flags
-e328f3f0a45da4d06459d54e0ee956ccade3b5b7 lookup-cache-unmark
-79d387422090e1ec3c786b147872347d2ec2301c exit-doorbell
-aa8e737e614ad461557f834e95ac2cbef1348cb9 inline-calls
-61768b561e5112f6d5607c7a197ecdb25810e9bd memcpy-tail
-f1fc3b6402c789a1ceb571b76541101514d8ce7b bittest-fold
-442504cf32b6373c2d64c99decf3cce646b18aaa copy-prop
-0467776c721eaddf3af481fd54024367ca4e629c inline-ret-elide
-c114b9cf811cca31b1ff70ead42c76a9f7d5eb43 disk-cache-memory
-a3eecceb98e7d1eb862d0c25676122b8666eb8fd engine-pins
-17edda33a29ec14d7f750bf2d24986993cc4ba60 singlestep-fix
-418ca1a3cdf0242eb63e3a0191001308e514cc38 indirect-call-cache
-a91909a3769ed733ef0410f4561a3e646275b40e suspend-no-poll
-8e127fdfdc4bea38c665fbb99cd0ec7e9ded2417 apple-apflg
-a31b3fc8a4b4718d36007516020df0f98c6dfc04 inline-calls
-329f7720834483ebe519f6485c7c7335b405723e tight-cas
-6fe9f4d56bf4c7b7b78c7434c4140805756a81f2 inline-calls
-ee817f00a86a6ede9237c32d507a3ea98f39e5b0 suspend-no-poll
-62909f7fc35d68bcadd511f41f3f6850f448d9de cfg-fold
-7deba23ae3735e2b8ddaf6116c682a55153fcdd6 back-edge-resume
-c5a5a0c66dc792995d25d1773bb57b686d010ee7 block-map
-32f1888d5a6f50159c425d2123f4ee2cbc753434 slot-and-scalars
-353a43032ab45c20c3f45f1e7cc6aaaa838f89a8 native-leaves
-88eef84a4edc9ab180d3e47c4c6862940d83a008 native-leaves
-6c1c9c8f39fa70e2028409cfee00692d762a4868 native-leaves
-9a47a647c21d5287c9fa9d570beba21f23f970a5 native-leaves
-b7c6c67f34df7b8ab0f07835a3f0fc60ef255d69 tests
+54735af4a7aebdaea6edf72f1b2b5b48e18772f4 kept-0.9.0-history
+a58bbaa060958689f9a0eccab10f381c2ffe2869 kept-0.9.0-history
+a4d4983d0589275b95c9fed11eb5ab26c87b8e08 kept-0.9.0-history
+d49f72941b26f12321158bddff2d30c5dffc6563 kept-0.9.0-history
+64a5656261aa4ae1a2374b01bca73a740a1b91fe kept-0.9.0-history
+dff7fe118ec0a526ad0b7876b682ac16ec98bcf8 kept-0.9.0-history
+51e01b11688c2d4ed9b37e1beba45c6d180986fa kept-0.9.0-history
+ea0d4eb29691998b702bd2f72a2f785fa3e02688 kept-0.9.0-history
+7bedb996506a0231023dfcb8217dded808e033c7 kept-0.9.0-history
+0082a7cef3f5de146ae3a1fe8af9d4755ccf2e0b kept-0.9.0-history
+a012509c58f36c989e154ca96a99605d7a02c976 kept-0.9.0-history
+b50add9e175e41aa74128e20cd80ef4d9651df47 kept-0.9.0-history
+16ba2bd12792ef43f0e0fdc244832bc63f3c3579 kept-0.9.0-history
+c11bd778ebdebe3e38264ed3cd982bab7a144b20 kept-0.9.0-history
+ac6b4a2d9097927ece7c29cfcbf7fb37f9dafa3e kept-0.9.0-history
+d7a88631e82e7a1bffab40deb7f3e196440bf9e3 kept-0.9.0-history
+978feed230a5cc36fb616f81abf8cf05a433cd33 kept-0.9.0-history
+a3293a492ace8287f1182b92fa88d94e1959c88f kept-0.9.0-history
+8f290846443e574bd0aeda99eb130bde0964411c kept-0.9.0-history
+e328f3f0a45da4d06459d54e0ee956ccade3b5b7 kept-0.9.0-history
+79d387422090e1ec3c786b147872347d2ec2301c kept-0.9.0-history
+aa8e737e614ad461557f834e95ac2cbef1348cb9 kept-0.9.0-history
+61768b561e5112f6d5607c7a197ecdb25810e9bd kept-0.9.0-history
+f1fc3b6402c789a1ceb571b76541101514d8ce7b kept-0.9.0-history
+442504cf32b6373c2d64c99decf3cce646b18aaa kept-0.9.0-history
+0467776c721eaddf3af481fd54024367ca4e629c kept-0.9.0-history
+c114b9cf811cca31b1ff70ead42c76a9f7d5eb43 kept-0.9.0-history
+a3eecceb98e7d1eb862d0c25676122b8666eb8fd kept-0.9.0-history
+17edda33a29ec14d7f750bf2d24986993cc4ba60 kept-0.9.0-history
+418ca1a3cdf0242eb63e3a0191001308e514cc38 kept-0.9.0-history
+a91909a3769ed733ef0410f4561a3e646275b40e kept-0.9.0-history
+8e127fdfdc4bea38c665fbb99cd0ec7e9ded2417 kept-0.9.0-history
+a31b3fc8a4b4718d36007516020df0f98c6dfc04 kept-0.9.0-history
+329f7720834483ebe519f6485c7c7335b405723e kept-0.9.0-history
+6fe9f4d56bf4c7b7b78c7434c4140805756a81f2 kept-0.9.0-history
+ee817f00a86a6ede9237c32d507a3ea98f39e5b0 kept-0.9.0-history
+62909f7fc35d68bcadd511f41f3f6850f448d9de kept-0.9.0-history
+7deba23ae3735e2b8ddaf6116c682a55153fcdd6 kept-0.9.0-history
+a7d51b382a4ef8854f55612adc75f3aa56ae29bf kept-0.9.0-history
+c3df72ca705bf992285d3a3eca93e5301e762774 kept-0.9.0-history
+a354498df9bcd2aaf0da3259da4dd32c2a44b445 kept-0.9.0-history
+c5a5a0c66dc792995d25d1773bb57b686d010ee7 kept-0.9.0-history
+32f1888d5a6f50159c425d2123f4ee2cbc753434 kept-0.9.0-history
+353a43032ab45c20c3f45f1e7cc6aaaa838f89a8 kept-0.9.0-history
+88eef84a4edc9ab180d3e47c4c6862940d83a008 kept-0.9.0-history
+8dfff218cfd4366683eca941e7043e941f6d5e7d kept-0.9.0-history
+6c1c9c8f39fa70e2028409cfee00692d762a4868 kept-0.9.0-history
+192c2f888db1a1a993f68c4febf71882898b1b25 kept-0.9.0-history
+9a47a647c21d5287c9fa9d570beba21f23f970a5 kept-0.9.0-history
+e9d93cd6a895aaf5ea6b05da569331280b507511 kept-0.9.0-history
+b7c6c67f34df7b8ab0f07835a3f0fc60ef255d69 kept-0.9.0-history
+61347486927656ed667978280cce9f452f326ee3 kept-0.9.0-history
+a266c2b042936c62dfbc515ac42dd5bc4998b95f kept-0.9.0-history
+babd3d5653402da7e2a5864f764917e534e900a7 ci
+f37baae033f56684a54aa965d8f56d1e50ee1c93 options
+a6da9009fca3ac9932bc9f5b9c1f5d6bb3acd86d counters
+c684828ac0b94e8981f853a46e4865dac05d8d7e docs
+fde7bbd1f1cc806d21d366045c20ac03c1f559c0 tests
+baeb796e37cbbffed7182e7c62432e308ce7318f code-buffer
+e1bc7cdd94310a9ea4400826e05f64198d7b6c03 tso-syscalls
+8199e3a92d615137185dff3ee3f5b9649a168681 block-lookups
+d53a18f60a7605fc7c74d8726cce07ab1b406b71 avx-hide
+67d825cab7fc9c6f876f5357e464efa67f9331aa return-lookup
+04d877b3cb0bccfee907ef7f5b0b08451f9f0621 guest-address-literal
+de4aaae328cf9d22bb368b59513b671d8d28cf47 exit-fpcr
+bc1e40722a1d72100cc2321218524438d608a40d branch-fold
+4cc4e3aff2354a73245413ad97ddd69f8f68d90a return-site-suspend
+f7c1c60b9367825e4c8b2ba822997c75cdbbfae4 abi-flags
+c5e6c7e3aa8e6633f61a6d48cee5ac5ae19bbce8 lookup-cache-unmark
+fe7a6fe48a814fc77441bc1142505c60eae91e0c exit-doorbell
+3b180d45af2e7ca491f20a562ca267247ae124aa inline-calls
+86bc2ce2b147c10271e11db43012961b3e059f4e memcpy-tail
+3e6603966f87276f8fe1887f5a665f5f0f8ea724 bittest-fold
+b6854fd18612df092821684e1428cf24a63c3839 copy-prop
+30967f440597d07d44b6ac68196cbf5d226aa901 inline-ret-elide
+18a4eb34c4972391e0d8779f4c0ea9c72221e514 tight-cas
+e160350178c8a3cd07555ffc12455715983440c9 disk-cache-memory
+74ccf639f5e01e748fd5dc07694ae0b02cbf4772 engine-pins
+bfe4e203ea51f55e28ac3f80f2f6a2140ced1209 inline-calls
+868dca9e5f13e6e9a82b697d53917bb0e53e5cdf indirect-call-cache
+713562f1b3c43decc7f7631dab86a6adc6f56384 suspend-no-poll
+5bed8c67560e87a01c7a6898a8536aca8eb07216 apple-apflg
+c324f3629001dc1f94a40ab5d30de8fc729984b9 block-map
+ab0006536d56dec5b8b2ed31d78d2c831004af8a inline-calls
+233783134025c45b15c29f90ff03c761877b682d cfg-fold
+613a1c43badb9688eb3152240cd8bb8e4f58b564 back-edge-resume
+1fb42aa978fdde4ab675adc5b8dc0debdea297c8 slot-and-scalars
+34358984dc2eb5b668466ad5ad6c0836f917aae2 native-leaves
+003eebd746a31788ea0c213629c1dc97c6215fed tests
+31fbc31971f4e264bd25fa51bcb44be70b3d1fb5 cfg-fold
+9c8c41a7164e394edba68cf7f06f80c7698288c1 kept-blocks
+d0a033d2652545e1500fa4465722db891512446a split-atomic
+c64065a7cb67359d18bc862da40fd86c24ebd7e8 return-targets
 ```
 
 ```series-rules
@@ -700,11 +879,7 @@ tests
 code-buffer
 tso-syscalls
 block-lookups
-entry-compile-lock
-codegen-cuts
 avx-hide
-singlestep-fix
-suspend-fix
 return-lookup
 guest-address-literal
 exit-fpcr
@@ -728,12 +903,16 @@ back-edge-resume
 block-map
 slot-and-scalars
 native-leaves
+kept-blocks
+split-atomic
+return-targets
 engine-pins
 ```
 
 ```series-skip
 kept-0.7.0-history
 kept-0.8.1-history
+kept-0.9.0-history
 ```
 
 ```series-titles
@@ -745,11 +924,7 @@ tests Tests: The programs and the cases under tests/gw2
 code-buffer Code buffer: The first code buffer can start at 128 MB, behind a switch
 tso-syscalls TSO: A thread stays on hardware TSO across guest system calls, behind a switch
 block-lookups Block lookups: The dispatcher looks in L1 first and a block entry stores no header, both on by default
-entry-compile-lock Compiles: One compile per guest entry when threads miss on it together, behind a switch
-codegen-cuts Code generation: Shorter code for a 32-bit lea and for sign-extending loads, behind switches
 avx-hide AVX: A rule can hide it from the game with FEX_HOSTFEATURES=disableavx
-singlestep-fix Single-step: Indirect branches go through the dispatcher while TF is set, behind a switch
-suspend-fix Suspend: A thread spinning in a loop closed by a conditional backward branch can be suspended, behind a switch
 return-lookup Returns: A predicted return falls through to its ret, and the L1 lookup moves after the unit, behind a switch
 guest-address-literal Guest addresses: An address above 4 GB is one ldr of a literal after the unit's code, behind a switch
 exit-fpcr Exits: An exit into native code skips its FPCR read while AFP is off, behind a switch
@@ -773,7 +948,10 @@ back-edge-resume Suspend: A back-edge that polls keeps what its resume needs
 block-map Diagnostics: An offline map says which guest code a host address held, behind a switch
 slot-and-scalars JIT: Skip the CFG slot's reload and the scalar inserts that change nothing, behind two switches
 native-leaves JIT: Run my own bodies of 21 short engine functions, behind a switch
-engine-pins Engine pins: Keep the Mach9 v0.9.0 listings and my probes at my disk cache version
+kept-blocks Kept blocks: Never map a unit again that depends on more than its code
+split-atomic Split atomics: Find the running block before an emulated write
+return-targets Returns: Go on right after the call when the block was dropped
+engine-pins Engine pins: Keep the Mach9 v0.9.2 listings and my probes at my disk cache version
 ```
 
 ## Rules

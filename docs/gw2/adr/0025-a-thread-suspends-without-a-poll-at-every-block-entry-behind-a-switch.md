@@ -32,6 +32,11 @@ With `FEX_SUSPENDWITHOUTPOLL=1` (`SuspendWithoutPoll`, default `false` in `Confi
   - Local `fex-hot-build` verification with `ENABLE_ASSERTIONS=True` (`IRValidation` on) compiled all 3,109 hot GW2 units across four configurations (`off-dev`, `on-dev`, `on-dev-inline256`, `on-lookup-off`) with 0 IRValidation throws or errors, 100% `LookupSuspendBlockInfo` and `RestoreRIPFromHostPC` verification, and 55,962 / 55,962 real GW2 ARM64 JIT windows relocated cleanly in both `Suspend` and `ContinueCheck` modes.
   - `tests/gw2/suspfree.c` runs 1,000 suspends each on call-free `je`, `jmp`, `lock xaddq`, `rep movsb`, and `cpuid` tight loops, 200 live `GetThreadContext` calls without `SuspendThread`, and `SetThreadContext` RIP redirection under Wine on macOS, including a `FEX_HOSTFEATURES=disableatomics` run to exercise LL/SC retry pairs on Apple Silicon. `tests/gw2/callloop.c` adds `GW2_CALLLOOP_EXPECT=any` so direct and indirect call loops also run under `FEX_SUSPENDWITHOUTPOLL=1` in `tests/gw2/cases.zsh`.
 
+## Since Mach9 v0.9.2
+
+- Returns lead to an instruction before each entry point now (`b7caaeb0f`): a `nop`, or a `brk #0xCAFF` once the block is dropped. It is a safe point with the entry point's guest address, so a thread that stops there suspends at once, and one that returns into a dropped block goes on at that address.
+- The engine's check at an entry point has its `brk` behind the unit's code (`8e8eb44a2`). The option leaves out both.
+
 ## Alternatives I rejected
 
 - **Reconstructing guest state directly at an arbitrary interrupted host PC.** Fails inside partial guest instructions (`call`/`ret`/`push`, `rep movsb`, atomic sequences), folded branches (`FEX_FOLDBRANCHPASTMARKERS`), and live non-SRA temporaries or spill slots.
