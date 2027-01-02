@@ -674,7 +674,7 @@ TEST_CASE("LookupSuspendBlockInfo - a safe point resumes at its block's start wh
     Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
     Config::Set(Config::CONFIG_MULTIBLOCK, "1");
     Config::Set(Config::CONFIG_MAXINST, "500");
-    Config::Set(Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "0");
+    EnableSimulatorRuntimeCalls();
     Config::Set(Config::CONFIG_SUSPENDWITHOUTPOLL, "1");
     Config::Set(Config::CONFIG_FOLDBRANCHPASTMARKERS, "1");
     Config::Set(Config::CONFIG_INLINECALLS, "64");
