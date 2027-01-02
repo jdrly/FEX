@@ -56,7 +56,8 @@ void GDBJITRegister(const FEXCore::ExecutableFileInfo& Entry, uintptr_t VAFileSt
     fextl::vector<gdb_line_mapping> Lines;
     for (const auto& GuestOpcode : DebugData.GuestOpcodes) {
       auto Line = map->FindLineMapping(GuestRIP + GuestOpcode.GuestEntryOffset - VAFileStart);
-      if (Line) {
+      // With FEX_HOTCOLDSLAB, the offsets from HostCodeSize on are of cold code, which is elsewhere
+      if (Line && static_cast<uint64_t>(GuestOpcode.HostEntryOffset) < DebugData.HostCodeSize) {
         Lines.push_back({Line->LineNumber, HostEntry + GuestOpcode.HostEntryOffset});
       }
     }

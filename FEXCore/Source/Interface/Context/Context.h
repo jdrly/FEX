@@ -453,6 +453,7 @@ public:
     FEX_CONFIG_OPT(SuspendWithoutPoll, SUSPENDWITHOUTPOLL);
     FEX_CONFIG_OPT(CodegenCuts, CODEGENCUTS);
     FEX_CONFIG_OPT(InlineCallsCloneLeaf, INLINECALLS_CLONELEAF);
+    FEX_CONFIG_OPT(HotColdSlab, HOTCOLDSLAB);
   } Config;
 
   bool SuspendWithoutPollActive {};

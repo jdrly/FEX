@@ -103,13 +103,14 @@ struct Emulator {
   Core::InternalThreadState* Thread {};
   Core::CPUState::gdt_segment Gdt[32] {};
 
-  explicit Emulator(bool EntryHeaderLookup) {
+  explicit Emulator(bool EntryHeaderLookup, bool HotColdSlab = false, bool ReturnLookupOutOfLine = true) {
     Config::Initialize();
     Config::Load();
     Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
     Config::Set(Config::CONFIG_MULTIBLOCK, "1");
-    Config::Set(Config::CONFIG_RETURNLOOKUPOUTOFLINE, "1");
+    Config::Set(Config::CONFIG_RETURNLOOKUPOUTOFLINE, ReturnLookupOutOfLine ? "1" : "0");
     Config::Set(Config::CONFIG_ENTRYHEADERLOOKUP, EntryHeaderLookup ? "1" : "0");
+    Config::Set(Config::CONFIG_HOTCOLDSLAB, HotColdSlab ? "1" : "0");
     Features.DCacheLineLog2 = 6;
     CTX = Context::Context::CreateNewContext(Features);
     CTX->SetSyscallHandler(&Syscall);
@@ -126,6 +127,19 @@ struct Emulator {
 
   uint64_t Compile(const uint8_t* Code) {
     return static_cast<Context::ContextImpl*>(CTX.get())->CompileBlock(Thread->CurrentFrame, reinterpret_cast<uint64_t>(Code), 0);
+  }
+
+  // Checks that Block resolves each host PC from Begin on as FEX does. Returns how often the guest address changes.
+  size_t CheckResolves(const Entry& Block, uint64_t Begin) {
+    size_t Changes = 0;
+    uint64_t Last = 0;
+    for (uint64_t PC = Begin; PC < Block.Addr0 + Block.Aux[2]; PC += 4) {
+      const uint64_t Guest = Resolve(Block, PC);
+      REQUIRE(Guest == CTX->RestoreRIPFromHostPC(Thread, PC));
+      Changes += Guest != Last;
+      Last = Guest;
+    }
+    return Changes;
   }
 };
 
@@ -166,15 +180,37 @@ TEST_CASE("BlockMap - blocks resolve as FEX resolves them") {
     // Running code would have stored it
     Emu.Thread->CurrentFrame->State.InlineJITBlockHeader = Block.Addr0;
   }
-  size_t Distinct = 0;
-  uint64_t Last = 0;
-  for (uint64_t PC = HostEntry; PC < Block.Addr0 + Block.Aux[2]; PC += 4) {
-    const uint64_t Guest = Resolve(Block, PC);
-    REQUIRE(Guest == Emu.CTX->RestoreRIPFromHostPC(Emu.Thread, PC));
-    Distinct += Guest != Last;
-    Last = Guest;
-  }
-  CHECK(Distinct > 5);
+  CHECK(Emu.CheckResolves(Block, HostEntry) > 5);
+}
+
+TEST_CASE("BlockMap - with FEX_HOTCOLDSLAB a unit has a record for its hot and one for its cold code") {
+  // Without the return's lookup the cold code starts with the call's jump thunk. That has no RIP entry of its own, so it
+  // maps to the instruction that the hot code ends with.
+  const bool ReturnLookup = GENERATE(true, false);
+  Map Map;
+  Emulator Emu {true, true, ReturnLookup};
+  const uint64_t HostEntry = Emu.Compile(GuestCode);
+  REQUIRE(HostEntry);
+
+  const auto Blocks = Map.Read(BlockMap::FEX_BMAP_KIND_JIT_BLOCK);
+  REQUIRE(Blocks.size() == 2);
+  const auto& Hot = Blocks[0];
+  const auto& Cold = Blocks[1];
+  CHECK(Hot.Addr0 == HostEntry - EntryOffset(true));
+  CHECK(Hot.Addr1 == reinterpret_cast<uint64_t>(GuestCode));
+  CHECK(Cold.Addr1 == Hot.Addr1);
+  CHECK(Cold.Lifetime == Hot.Lifetime);
+  // The hot code is blocks alone, and the cold code has none
+  CHECK(HostEntry < Hot.Addr0 + Hot.Aux[0]);
+  CHECK(Hot.Aux[1] == Hot.Aux[0]);
+  CHECK(Hot.Aux[2] == Hot.Aux[0]);
+  CHECK(Cold.Addr0 > Hot.Addr0 + Hot.Aux[2]);
+  CHECK(Cold.Aux[0] == 0);
+  CHECK((Cold.Aux[1] > 0) == ReturnLookup);
+  CHECK(Cold.Aux[1] < Cold.Aux[2]); // The call's jump thunk
+
+  CHECK(Emu.CheckResolves(Hot, HostEntry) > 5);
+  CHECK(Emu.CheckResolves(Cold, Cold.Addr0) > 0);
 }
 
 TEST_CASE("BlockMap - code buffers and the dispatcher") {

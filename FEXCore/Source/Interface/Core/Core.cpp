@@ -130,34 +130,22 @@ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   DiskCache.Init(this);
 }
 
-struct GetFrameBlockInfoResult {
-  const CPU::CPUBackend::JITCodeHeader* InlineHeader;
-  const CPU::CPUBackend::JITCodeTail* InlineTail;
-};
-static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* Frame) {
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
-
-  if (InlineHeader) {
-    auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
-    return {InlineHeader, InlineTail};
-  }
-
-  return {InlineHeader, nullptr};
+static CPU::CPUBackend::BlockLayout GetFrameBlockLayout(FEXCore::Core::InternalThreadState* Thread) {
+  return Thread->CPUBackend->GetBlockLayout(Thread->CurrentFrame->State.InlineJITBlockHeader);
 }
 
 bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  const auto InlineTail = GetFrameBlockLayout(Thread).Tail;
   return InlineTail && (Address + Size > InlineTail->RIP && Address < InlineTail->RIP + InlineTail->GuestSize);
 }
 
 bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  const auto InlineTail = GetFrameBlockLayout(Thread).Tail;
   return InlineTail && InlineTail->SingleInst;
 }
 
 uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  const auto InlineTail = GetFrameBlockLayout(Thread).Tail;
   return InlineTail ? InlineTail->RIP : 0;
 }
 
@@ -173,28 +161,26 @@ void ContextImpl::SyncCurrentBlock(FEXCore::Core::InternalThreadState* Thread, u
 uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
   SyncCurrentBlock(Thread, HostPC);
   const auto Frame = Thread->CurrentFrame;
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+  const auto Block = GetFrameBlockLayout(Thread);
 
-  if (InlineHeader) {
+  if (const auto InlineTail = Block.Tail) {
     // Check if the host PC is currently within a code block.
     // If it is then RIP can be reconstructed from the beginning of the code block.
     // This is currently as close as FEX can get RIP reconstructions.
-    if (HostPC >= reinterpret_cast<uint64_t>(BlockBegin) && HostPC < reinterpret_cast<uint64_t>(BlockBegin + InlineTail->Size)) {
+    if (const auto HostOffset = Block.OffsetOf(HostPC)) {
 
-      auto RIPEntry =
-        reinterpret_cast<const uint8_t*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+      auto RIPEntry = Block.RIPEntries();
 
       // Reconstruct RIP from JIT entries for this block.
-      uint64_t StartingHostPC = BlockBegin;
+      uint64_t StartingHostOffset = 0;
       uint64_t StartingGuestRIP = InlineTail->RIP;
 
       for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
         auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
         RIPEntry += Offset.Size;
-        if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
+        if (*HostOffset >= (StartingHostOffset + Offset.IntegerARMPC)) {
           // We are beyond this entry, keep going forward.
-          StartingHostPC += Offset.IntegerARMPC;
+          StartingHostOffset += Offset.IntegerARMPC;
           StartingGuestRIP += Offset.IntegerX86RIP;
         } else {
           // Passed where the Host PC is at. Break now.
@@ -301,15 +287,15 @@ void ContextImpl::ReconstructPendingVectors(FEXCore::Core::InternalThreadState* 
   using CPU::CPUBackend;
   using IR::PendingVectorState;
   const auto Frame = Thread->CurrentFrame;
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Frame);
-  if (!InlineHeader || !InlineTail->HasPendingVectors || HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+  const auto Block = GetFrameBlockLayout(Thread);
+  const auto InlineTail = Block.Tail;
+  const auto HostOffset = Block.OffsetOf(HostPC);
+  if (!InlineTail || !InlineTail->HasPendingVectors || !HostOffset) {
     return;
   }
 
   const uint64_t BlockSize = InlineTail->Size;
-  TailReader Tail {reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries),
-                   reinterpret_cast<const uint8_t*>(BlockBegin + BlockSize)};
+  TailReader Tail {Block.RIPEntries(), Block.TailEnd};
   Tail.SkipRIPEntries(InlineTail->NumberOfRIPEntries);
   const int64_t SpillSlotCount = Tail.ReadVL64(BlockSize / CPUBackend::MaxSpillSlotSize);
   auto Entries = Tail.ReadPart();
@@ -324,7 +310,7 @@ void ContextImpl::ReconstructPendingVectors(FEXCore::Core::InternalThreadState* 
   uint64_t Offset {};
   while (Entries.IsValid() && Entries.Remaining()) {
     Offset += Entries.ReadVL64((BlockSize - Offset) / 4) * 4;
-    if (HostPC < BlockBegin + Offset) {
+    if (*HostOffset < Offset) {
       break;
     }
 
@@ -379,9 +365,10 @@ void ContextImpl::ReconstructPendingVectors(FEXCore::Core::InternalThreadState* 
 
 void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs, uint64_t HostSP) {
   const auto Frame = Thread->CurrentFrame;
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Frame);
-  if (!InlineHeader || !InlineTail->HasX87StackMap || HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+  const auto Block = GetFrameBlockLayout(Thread);
+  const auto InlineTail = Block.Tail;
+  const auto HostOffset = Block.OffsetOf(HostPC);
+  if (!InlineTail || !InlineTail->HasX87StackMap || !HostOffset) {
     return;
   }
 
@@ -389,8 +376,7 @@ void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread
   // entries, see JITCodeTail. A tail that ends early or holds values out of
   // range leaves the thread state as it is.
   const uint64_t BlockSize = InlineTail->Size;
-  TailReader Tail {reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries),
-                   reinterpret_cast<const uint8_t*>(BlockBegin + BlockSize)};
+  TailReader Tail {Block.RIPEntries(), Block.TailEnd};
   Tail.SkipRIPEntries(InlineTail->NumberOfRIPEntries);
   if (InlineTail->HasPendingVectors) {
     Tail.ReadVL64(BlockSize / CPU::CPUBackend::MaxSpillSlotSize);
@@ -415,7 +401,7 @@ void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread
   uint64_t Offset {};
   for (int64_t i = 0; Tail.IsValid() && i < Count; ++i) {
     Offset += Tail.ReadVL64((BlockSize - Offset) / 4) * 4;
-    if (!Tail.IsValid() || HostPC < BlockBegin + Offset) {
+    if (!Tail.IsValid() || *HostOffset < Offset) {
       break;
     }
     Found = true;
@@ -545,16 +531,15 @@ void ContextImpl::SetCodeBufferRangeCallback(void (*OnAlloc)(uint64_t Begin, uin
 bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, SuspendBlockInfo& Out) {
   Out = {};
   SyncCurrentBlock(Thread, HostPC);
-  const auto Frame = Thread->CurrentFrame;
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Frame);
-  if (!InlineHeader || !InlineTail->HasSuspendSafePoints || HostPC < BlockBegin || HostPC >= BlockBegin + InlineTail->Size) {
+  const auto Block = GetFrameBlockLayout(Thread);
+  const auto InlineTail = Block.Tail;
+  if (!InlineTail || !InlineTail->HasSuspendSafePoints || !Block.OffsetOf(HostPC)) {
     return false;
   }
 
   const uint64_t BlockSize = InlineTail->Size;
-  const auto End = reinterpret_cast<const uint8_t*>(BlockBegin + BlockSize);
-  auto Data = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+  const auto End = Block.TailEnd;
+  auto Data = Block.RIPEntries();
   bool Valid = Data < End;
 
   const auto Read = [&](auto Decode, size_t MaxSize) {
@@ -626,7 +611,7 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
     return false;
   }
 
-  const int64_t MaxInsts = static_cast<int64_t>(InlineHeader->OffsetToBlockTail / 4);
+  const int64_t MaxInsts = static_cast<int64_t>(Block.CodeSize / 4);
   const int64_t CodeOnlyEndInsts = ReadVL64(MaxInsts);
   const int64_t SubblocksEndInsts = ReadVL64(CodeOnlyEndInsts);
   const int64_t JumpThunksBeginInsts = ReadVL64(CodeOnlyEndInsts);
@@ -636,14 +621,15 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
     return false;
   }
 
-  Out.BlockBegin = BlockBegin;
+  Out.BlockBegin = Block.Begin;
   // Behind the words that never run, see EmitJITCode
   constexpr size_t Padding = CPU::CPUBackend::NumPaddingWords;
-  Out.CodeBegin = BlockBegin + sizeof(CPU::CPUBackend::JITCodeHeader) +
+  Out.CodeBegin = Block.Begin + sizeof(CPU::CPUBackend::JITCodeHeader) +
                   sizeof(uint32_t) * (Padding ? Padding : Thread->CPUBackend->EntryHeaderLookup);
-  Out.CodeOnlyEnd = BlockBegin + static_cast<uint64_t>(CodeOnlyEndInsts) * 4;
-  Out.SubblocksEnd = BlockBegin + static_cast<uint64_t>(SubblocksEndInsts) * 4;
-  Out.JumpThunksBegin = BlockBegin + static_cast<uint64_t>(JumpThunksBeginInsts) * 4;
+  Out.CodeOnlyEnd = Block.AddressOf(static_cast<uint64_t>(CodeOnlyEndInsts) * 4);
+  Out.SubblocksEnd = Block.Begin + static_cast<uint64_t>(SubblocksEndInsts) * 4;
+  Out.OutOfLineBegin = Block.ColdSize ? Block.ColdBegin : Out.SubblocksEnd;
+  Out.JumpThunksBegin = Block.AddressOf(static_cast<uint64_t>(JumpThunksBeginInsts) * 4);
   Out.SafePoints.reserve(static_cast<size_t>(SafePointCount));
 
   int64_t InstOffset = 0;
@@ -652,7 +638,7 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
     if (!Valid) {
       return false;
     }
-    const uint64_t Addr = BlockBegin + static_cast<uint64_t>(InstOffset) * 4;
+    const uint64_t Addr = Block.AddressOf(static_cast<uint64_t>(InstOffset) * 4);
     Out.SafePoints.push_back(Addr);
     if (Addr == HostPC) {
       Out.IsAtSafePoint = true;
@@ -853,6 +839,11 @@ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState
 }
 
 bool ContextImpl::InitCore() {
+  // GW2 on Mac (jdrly/gw2-on-mac#745): the disk cache and a code cache store a unit as one piece with its tail, and a
+  // profiler that reads the header FEX_ENTRYHEADERLOOKUP=0 stores finds the tail behind it
+  SplitHotCold = Config.HotColdSlab() && FEXCore::Config::Get_ENTRYHEADERLOOKUP() && !FEXCore::Config::Get_ENABLECODECACHINGWIP() &&
+                 !CodeCache.IsGeneratingCache && !DiskCache.IsReadingDiskCache() && !DiskCache.IsWritingDiskCache();
+
   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
     // Start with a larger code buffer to avoid resizes that would discard code
     StartMaximalCodeBuffer();

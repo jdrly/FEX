@@ -18,6 +18,7 @@ $end_info$
 #include <FEXCore/fextl/map.h>
 
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace FEXCore::CPU {
@@ -88,7 +89,7 @@ namespace CPU {
     // Header that can live at the start of a JIT block.
     // We want the header to be quite small, with most data living in the tail object.
     struct JITCodeHeader {
-      // Offset from the start of this header to where the tail lives.
+      // Offset from the start of this header to where the tail lives. In a HotColdSlab it is from the start of its metadata.
       // Only 32-bit since the tail block won't ever be more than 4GB away.
       uint32_t OffsetToBlockTail;
     };
@@ -110,7 +111,7 @@ namespace CPU {
     // Any data that is explicitly tied to the JIT code and needs to be cached with it
     // should end up in this data structure.
     struct JITCodeTail {
-      // The total size of the codeblock from [BlockBegin, BlockBegin+Size).
+      // The total size of the codeblock from [BlockBegin, BlockBegin+Size). In a HotColdSlab, of all its parts.
       size_t Size;
 
       // RIP that the block's entry comes from.
@@ -239,6 +240,45 @@ namespace CPU {
 
     bool IsAddressInCodeBuffer(uintptr_t Address) const;
 
+    // Where a block's code and tail are. The offsets in the tail count from its JITCodeHeader. In a HotColdSlab they
+    // go on from the end of its hot code to the start of its cold code, which is in another place.
+    struct BlockLayout {
+      uint64_t Begin {};
+      // Without a slab the whole block, with its tail
+      uint64_t HotSize {};
+      uint64_t ColdBegin {};
+      uint64_t ColdSize {};
+      // The offset at which the code ends
+      uint64_t CodeSize {};
+      // Null without a block
+      JITCodeTail* Tail {};
+      // The end of the entries that follow the tail
+      const uint8_t* TailEnd {};
+
+      const uint8_t* RIPEntries() const {
+        return reinterpret_cast<const uint8_t*>(Tail) + Tail->OffsetToRIPEntries;
+      }
+
+      // Nothing outside of the block
+      std::optional<uint64_t> OffsetOf(uint64_t HostPC) const {
+        if (HostPC - Begin < HotSize) {
+          return HostPC - Begin;
+        }
+        if (HostPC - ColdBegin < ColdSize) {
+          return HotSize + (HostPC - ColdBegin);
+        }
+        return std::nullopt;
+      }
+
+      uint64_t AddressOf(uint64_t Offset) const {
+        return ColdSize && Offset >= HotSize ? ColdBegin + (Offset - HotSize) : Begin + Offset;
+      }
+    };
+
+    // The layout of the block whose JITCodeHeader is at BlockBegin, which can be 0. With a slab, there is none either if
+    // BlockBegin is in no code buffer of this thread.
+    BlockLayout GetBlockLayout(uint64_t BlockBegin) const;
+
     // FEX_ENTRYHEADERLOOKUP, off while EnableCodeCachingWIP is on: the blocks of a mapped code cache file are in no
     // CodeBuffer's index, so their entry points keep storing the header.
     const bool EntryHeaderLookup;
@@ -277,6 +317,10 @@ namespace CPU {
 
   private:
     void RegisterForSignalHandler(fextl::shared_ptr<CodeBuffer>);
+
+    // The code buffer of this thread that has Address, or null
+    CodeBuffer* FindCodeBuffer(uintptr_t Address) const;
+    static BlockLayout MakeBlockLayout(const CodeBuffer& Buffer, uint64_t BlockBegin);
   };
 
 } // namespace CPU

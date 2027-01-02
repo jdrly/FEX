@@ -117,6 +117,7 @@ public:
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEPATH, (Path.string() + "/").c_str());
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISKCACHEMEMORYSIZE, MemorySize);
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_HOTCOLDSLAB, "1");
 
     FEXCore::HostFeatures Features {};
     Features.DCacheLineLog2 = 4;
@@ -128,6 +129,8 @@ public:
     REQUIRE(CTX->InitCore());
     Thread = CTX->CreateThread(nullptr);
     REQUIRE(Thread != nullptr);
+    // A blob has the unit in one piece
+    CHECK(!static_cast<FEXCore::Context::ContextImpl*>(CTX.get())->GetLatest()->Slab);
     Thread->ThreadStats = &Stats;
 
     auto& State = Thread->CurrentFrame->State;

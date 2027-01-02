@@ -31,6 +31,7 @@ $end_info$
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -258,6 +259,14 @@ private:
   // GW2 on Mac (jdrly/gw2-on-mac#391): with GuestAddressLiterals, the guest addresses that InsertGuestRIPMove loads
   // with ldr, one literal per address, placed after the unit's code (JIT.cpp).
   fextl::map<uint64_t, ARMEmitter::ForwardLabel> PendingGuestRIPLiterals;
+
+  // GW2 on Mac (jdrly/gw2-on-mac#745): with FEX_HOTCOLDSLAB, the start of the unit's cold code in the temporary buffer
+  // once the blocks are emitted, else null. It goes to another place in the code buffer than the hot code before it.
+  uint8_t* ColdCode {};
+  // What holds the distance between the two, by its offset in the temporary buffer: PC-relative instructions, and the
+  // CallerOffsets of thunks
+  fextl::vector<uint32_t> CrossReferences;
+  fextl::vector<uint32_t> CrossCallerOffsets;
 
 #ifdef _WIN32
   // The suspend checks of the entry points. Their brks follow the code of the blocks, see EmitSuspendInterrupts.
@@ -528,6 +537,30 @@ private:
     }
   }
 
+  void AddCrossReference(const uint8_t* Location, const uint8_t* Target) {
+    if (ColdCode && Location && Target && (Location < ColdCode) != (Target < ColdCode)) {
+      CrossReferences.push_back(Location - CodeData.BlockBegin);
+    }
+  }
+
+  // For the instruction about to be emitted
+  template<ARMEmitter::IsLabel T>
+  void AddCrossReferenceTo(const T* Label) {
+    if constexpr (std::is_same_v<T, ARMEmitter::BackwardLabel>) {
+      AddCrossReference(GetCursorAddress<uint8_t*>(), Label->Location);
+    } else if constexpr (std::is_same_v<T, ARMEmitter::BiDirectionalLabel>) {
+      AddCrossReference(GetCursorAddress<uint8_t*>(), Label->Backward.Location);
+    }
+  }
+
+  // The last field of an ExitFunctionLinkData: from its thunk to the branch to that
+  void EmitCallerOffset(uint64_t CallerAddress, uint64_t ThunkAddress) {
+    if (ColdCode) {
+      CrossCallerOffsets.push_back(GetCursorOffset());
+    }
+    dc64(CallerAddress - ThunkAddress);
+  }
+
   // Restart helpers
   template<ARMEmitter::IsLabel T>
   void bl_OrRestart(T* Label) {
@@ -542,6 +575,7 @@ private:
 
   template<ARMEmitter::IsLabel T>
   void b_OrRestart(T* Label) {
+    AddCrossReferenceTo(Label);
     if (b(Label) == ARMEmitter::BranchEncodeSucceeded::Success) {
       return;
     }
@@ -659,11 +693,13 @@ private:
   template<ARMEmitter::IsLabel T>
   void adr_OrRestart(ARMEmitter::Register rd, T* Label) {
     if (RequiresFarARM64Jumps) {
+      LOGMAN_THROW_A_FMT(!ColdCode, "A long address in cold code isn't tracked");
       if (LongAddressGen(rd, Label) == ARMEmitter::BranchEncodeSucceeded::Failure) {
         ERROR_AND_DIE_FMT("Unable to encode long ADR.");
       }
       return;
     }
+    AddCrossReferenceTo(Label);
     if (adr(rd, Label) == ARMEmitter::BranchEncodeSucceeded::Success) {
       return;
     }
@@ -689,6 +725,15 @@ private:
   template<ARMEmitter::IsLabel T>
   void BindOrRestart(T* Label) {
     if (Bind(Label)) {
+      if constexpr (std::is_same_v<T, ARMEmitter::ForwardLabel>) {
+        const auto Target = GetCursorAddress<uint8_t*>();
+        AddCrossReference(Label->FirstInst.Location, Target);
+        for (const auto& Inst : Label->Insts) {
+          AddCrossReference(Inst.Location, Target);
+        }
+      } else {
+        LOGMAN_THROW_A_FMT(!ColdCode, "References to a label in cold code aren't tracked");
+      }
       return;
     }
 
@@ -821,7 +866,10 @@ private:
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool PollDoorbell);
 
+  void UpdateCodeBuffer();
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+  [[nodiscard]] HotColdSlab::Allocation AllocateInSlab(uint32_t HotSize, uint32_t ColdSize, uint32_t MetadataSize);
+  void MoveCrossReferences(int64_t Distance);
 
 #define DEF_OP(x) void Op_##x(IR::IROp_Header const* IROp, IR::Ref Node)
 

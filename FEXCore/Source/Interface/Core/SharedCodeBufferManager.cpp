@@ -19,7 +19,7 @@ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 // We don't want to move above 128MB atm because that means we will have to encode longer jumps
 static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
 
-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, bool SplitHotCold)
   : AllocatedSize(Size) {
   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocJIT(Size));
   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
@@ -42,6 +42,10 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
 
   CodeBufferEnd = Ptr + UsableSize();
   CodeBufferOffset = Ptr;
+
+  if (SplitHotCold) {
+    Slab = fextl::make_unique<HotColdSlab>(Ptr, UsableSize());
+  }
 
   if (BlockMap::Enabled()) {
     BlockMapLifetime = BlockMap::NextLifetime();
@@ -86,8 +90,11 @@ const uint8_t* CodeBuffer::FindBlock(uintptr_t Address) {
   const uint8_t* Result = nullptr;
   while (BlockStartsLock.test_and_set(std::memory_order_acquire)) {
   }
-  auto It = std::upper_bound(BlockStarts.begin(), BlockStarts.end(), Offset);
-  if (It != BlockStarts.begin()) {
+  if (Slab) {
+    if (const auto Start = Slab->FindUnit(BlockStarts, static_cast<uint32_t>(Offset))) {
+      Result = Ptr + *Start;
+    }
+  } else if (auto It = std::upper_bound(BlockStarts.begin(), BlockStarts.end(), Offset); It != BlockStarts.begin()) {
     Result = Ptr + *(It - 1);
   }
   BlockStartsLock.clear(std::memory_order_release);
@@ -128,7 +135,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) 
   }
 #endif
 
-  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, SplitHotCold);
 
   {
     // Outlives the lock: this can be the last reference to the previous buffer, which is then unmapped

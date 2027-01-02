@@ -71,8 +71,8 @@ nothing, so the rule doesn't stop work here. What it does mean:
 `.github/workflows/lint.yml` runs on every pull request and push. It is free and runs
 `.github/gw2/lint.sh`, which runs on my Linux server too. Its second job builds `FEXCore_Tests_NativeLeaf`,
 `FEXCore_Tests_SuspendWithoutPoll`, `FEXCore_Tests_APFLG`, `FEXCore_Tests_FoldCFGDispatch`,
-`FEXCore_Tests_DroppedBlocks` and `FEXCore_Tests_CodegenSwitches` for x86 Linux and runs them in VIXL's
-simulator. Its third runs the FEXCore tests of `gw2.yml` on an arm64 runner.
+`FEXCore_Tests_DroppedBlocks`, `FEXCore_Tests_CodegenSwitches` and `FEXCore_Tests_HotColdSlab` for x86
+Linux and runs them in VIXL's simulator. Its third runs the FEXCore tests of `gw2.yml` on an arm64 runner.
 
 `.depot/workflows/gw2.yml` builds and tests on Depot CI, which costs money. Only a dispatch starts it,
 for a public release or an archive an app pins (`docs/gw2/adr/0028`), and

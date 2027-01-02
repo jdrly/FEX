@@ -709,6 +709,20 @@ check suspfree-on mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $sus
 check suspfree-on-noatomics mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon FEX_HOSTFEATURES=disableatomics
 check suspfree-on-lookups-off mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon $lookupsoff
 
+# jdrly/gw2-on-mac#745: FEX_HOTCOLDSLAB, under which the blocks of a unit go up from the start of 1 MB of the
+# code buffer, its stubs and literals go down from the end, and what isn't code goes elsewhere. Mach9's
+# smoke test, also without hardware TSO, where the first unaligned access of a load or store patches it
+# under a lock that is in that other memory. Then the programs that find a unit by a host address, stop
+# in one without a poll, patch one from several threads, and fill code buffers.
+slabon=FEX_HOTCOLDSLAB=1
+check smoke-slab mine 160 fex.exe "$smoke" $slabon
+check smoke-slab-software-tso mine 160 fex.exe "$smoke" $slabon FEX_HARDWARE_TSO=0
+check entryfault-slab mine 120 entryfault.exe "$entryfault" $slabon
+check suspfree-on-slab mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $suspfreeon $slabon
+check indirectcache-on-slab mine 120 indirectcache.exe "$indirectcache" $icacheon $slabon
+codebuf codebuf-slab discard mine $slabon
+codebuf codebuf-128-slab keep mine FEX_INITIALCODEBUFFERMB=128 $slabon
+
 # Apple hardware PF/AF (jdrly/gw2-on-mac#397): apflg.exe tests negative-immediate AF, narrow 8/16-bit
 # flags, shifts, adcx/adox loop passthrough, ucomiss, repe/repne cmps, popfq, VEH fault recovery,
 # a 50ms no-suspend pure spin, and thread suspend/resume (with the infinite pure LOOP self-loop gated
@@ -827,8 +841,8 @@ check suspfree-ship mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $s
 check apflg-ship mine 90 apflg.exe "$apflg" GW2_APFLG_LOOP_INFINITE=1 $ship
 apflg_active_check apflg-active-ship $ship
 
-# jdrly/gw2-on-mac#739: the ship set with the four switches that no app starts a game with yet
-next=($ship $rdtscpon $cutson $cloneon FEX_IFCONVERSION=1)
+# jdrly/gw2-on-mac#739, #745: the ship set with the five switches that no app starts a game with yet
+next=($ship $rdtscpon $cutson $cloneon FEX_IFCONVERSION=1 $slabon)
 check smoke-next mine 160 fexnopoll.exe "$smoke" $next FEX_INITIALCODEBUFFERMB=16
 if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
   check inlinecall-next mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $next \

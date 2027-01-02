@@ -66,6 +66,10 @@ The rest of the move:
   (ADR 0034), `FEX_CODEGENCUTS` (ADR 0035), `FEX_INLINECALLS_CLONELEAF` (ADR 0036) and `FEX_IFCONVERSION`
   (ADR 0037). With all four off the 126 listings keep their code. `FormatVersion` and the listings, 130
   with the new ones, go to 87.
+- `hot-cold-slab` (jdrly/gw2-on-mac#745) adds `FEX_HOTCOLDSLAB`, off by default (ADR 0038). With it off the 130
+  listings keep their code. `FormatVersion` and the listings go to 88. It also names upstream's
+  `FEX_VOLATILEMETADATA` in `VERSION`'s `switches:` line, and `FEX_IFCONVERSION` tests 64 bits where a jump
+  says no size.
 
 ## Mach9 v0.9.0, 2026-12-27
 
@@ -862,6 +866,7 @@ ab0006536d56dec5b8b2ed31d78d2c831004af8a inline-calls
 d0a033d2652545e1500fa4465722db891512446a split-atomic
 c64065a7cb67359d18bc862da40fd86c24ebd7e8 return-targets
 f99acfb72f1efacaab03f6073bca6aaa151b7e24 l1-2way-stability
+f8d5210deb0cd487593609296c4ffbff5e57183b clock-cuts-clones-selects
 ```
 
 ```series-rules
@@ -921,6 +926,7 @@ split-atomic
 return-targets
 l1-2way-stability
 clock-cuts-clones-selects
+hot-cold-slab
 engine-pins
 ```
 
@@ -968,6 +974,7 @@ split-atomic Split atomics: Find the running block before an emulated write
 return-targets Returns: Go on right after the call when the block was dropped
 l1-2way-stability LookupCache: 2-way L1 cache, zero-address rejection, and post-v0.9.2 stability fixes
 clock-cuts-clones-selects JIT: The CPU index on macOS, shorter code, copied leaves and float selects, behind four switches
+hot-cold-slab JIT: A unit's blocks apart from its stubs and literals, and its tail outside of the code buffer, behind a switch
 engine-pins Engine pins: Keep the Mach9 v0.9.2 listings and my probes at my disk cache version
 ```
 
