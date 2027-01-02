@@ -55,6 +55,13 @@ The rest of the move:
   v0.9.2's 1003, so its cases can't pass until my Wine fork has a build for v0.9.2.
 - `protected-pins.txt` keeps `a266c2b0429`, which GW2 on Mac 1.0.0 ships.
 - `FormatVersion` and all 126 listings go to 86, above the engine's 62 and my 85.
+- `l1-2way-stability` backports five post-v0.9.2 upstream `athei/FEX` fixes without changing code
+  generation or `FormatVersion` (stays 86): `41ddd059d5` (reject jumps to address 0 in L1),
+  `edc38d9096` (2-way set-associative L1 cache in the same memory with `LoadL1SetAddress`, keeping
+  `DispatcherL1Lookup` and `FEX_SUSPENDWITHOUTPOLL` intact), `f65f13a311` (drop the lockless
+  L2-to-L1 store in the dispatcher), `75a4bb3c3d` (early exit on 0-use nodes in
+  `IREmitter::ReplaceAllUsesWithRange`), and `2931ca68c5` (split blocks before IR fills the buffer,
+  with per-half guard pages and an `EmittedEntry` guard for `FEX_INLINECALLS`).
 
 ## Mach9 v0.9.0, 2026-12-27
 
@@ -906,6 +913,7 @@ native-leaves
 kept-blocks
 split-atomic
 return-targets
+l1-2way-stability
 engine-pins
 ```
 
@@ -951,6 +959,7 @@ native-leaves JIT: Run my own bodies of 21 short engine functions, behind a swit
 kept-blocks Kept blocks: Never map a unit again that depends on more than its code
 split-atomic Split atomics: Find the running block before an emulated write
 return-targets Returns: Go on right after the call when the block was dropped
+l1-2way-stability LookupCache: 2-way L1 cache, zero-address rejection, and post-v0.9.2 stability fixes
 engine-pins Engine pins: Keep the Mach9 v0.9.2 listings and my probes at my disk cache version
 ```
 

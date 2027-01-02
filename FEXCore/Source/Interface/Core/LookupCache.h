@@ -287,6 +287,28 @@ public:
     uintptr_t GuestCode;
   };
 
+  // The L1 cache is an array of sets of two entries. L1Set and Arm64Emitter::LoadL1SetAddress pick the set of an address, and
+  // nothing else may.
+  //
+  // The set comes from bit 1 of the address on, and each doubling of the cache takes in another bit. A set has 32 bytes, so its
+  // offset is the address shifted by 4 and masked, as for single entries of 16 bytes that come from bit 0 on: the emitted code of
+  // a branch is the same as for those. Two targets one byte apart share a set and have an entry each.
+  //
+  // Two hot functions that share a set have an entry each. The JIT only looks at the first one, and the dispatcher at both before
+  // it calls CompileBlock, which takes several times as long.
+  //
+  // Both read without a lock:
+  // - Only the thread that owns the cache fills entries, moves them (AddL1Entry) and resizes the cache, in C++ and with the code
+  //   invalidation mutex held shared. So a read never sees half of that. The dispatcher must not move entries, as it doesn't hold
+  //   the mutex: it could bring back one that another thread is invalidating.
+  // - Another thread only invalidates, with that mutex held exclusively, and all it stores is a GuestCode that never matches. So
+  //   a read gets the entry as it was, also if its two halves were loaded at different times, or no match. With the old entry the
+  //   thread enters the block as if it had got there before the write. The host code stays in place, see KeptBlock.
+  struct LookupCacheSet {
+    LookupCacheEntry Entries[2];
+  };
+  constexpr static uint32_t L1_INDEX_SHIFT = 1;
+
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
 
@@ -299,10 +321,11 @@ public:
 
   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try L1, no lock needed
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
-    if (L1Entry.GuestCode == Address) {
-      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedL1LookupHitCount, 1);
-      return L1Entry.HostCode;
+    for (const auto& L1Entry : L1Set(Address).Entries) {
+      if (L1Entry.GuestCode == Address) {
+        FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedL1LookupHitCount, 1);
+        return L1Entry.HostCode;
+      }
     }
 
     // L2 and L3 need to be locked
@@ -327,9 +350,8 @@ public:
           auto BlockPointers = reinterpret_cast<LookupCacheEntry*>(LocalPagePointer);
 
           if (BlockPointers[PageOffset].GuestCode == Address) {
-            L1Entry.GuestCode = Address;
-            L1Entry.HostCode = BlockPointers[PageOffset].HostCode;
-            HostPtr = L1Entry.HostCode;
+            HostPtr = BlockPointers[PageOffset].HostCode;
+            AddL1Entry(Address, HostPtr);
           }
         }
       }
@@ -371,7 +393,8 @@ public:
           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
 
           CurrentL1Entries <<= 1;
-          L1PointerMask = CurrentL1Entries - 1;
+          L1PointerMask = L1SetMask(CurrentL1Entries);
+          InitL1();
 
           // Update the thread's L1 pointer mask to increase how much cache it uses.
           // Since we're in C-code, this is safe to update here.
@@ -384,7 +407,7 @@ public:
       } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
         if (CurrentL1Entries > MIN_L1_ENTRIES) {
           CurrentL1Entries >>= 1;
-          L1PointerMask = CurrentL1Entries - 1;
+          L1PointerMask = L1SetMask(CurrentL1Entries);
 
           // Madvise the entries that we are dropping. Gives the memory back to the OS.
           LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
@@ -438,12 +461,13 @@ public:
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
     // Do L1
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
-    if (L1Entry.GuestCode == Address) {
-      L1Entry.GuestCode = 0;
-      // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
-      // This is a soft guarantee for cross thread invalidation, as atomics are not used
-      // and it hasn't been thoroughly tested
+    for (auto& L1Entry : L1Set(Address).Entries) {
+      if (L1Entry.GuestCode == Address) {
+        L1Entry.GuestCode = NoMatch(Address);
+        // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+        // This is a soft guarantee for cross thread invalidation, as atomics are not used
+        // and it hasn't been thoroughly tested
+      }
     }
 
     if (!DisableL2Cache()) {
@@ -496,7 +520,7 @@ public:
     return L1Pointer;
   }
   uintptr_t GetScaledL1PointerMask() const {
-    return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
+    return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheSet));
   }
   uintptr_t GetPagePointer() const {
     return PagePointer;
@@ -517,10 +541,37 @@ public:
   }
 
 private:
+  LookupCacheSet& L1Set(uint64_t Address) const {
+    return reinterpret_cast<LookupCacheSet*>(L1Pointer)[(Address >> L1_INDEX_SHIFT) & L1PointerMask];
+  }
+
+  // What an entry without a block has as its GuestCode: an address that belongs to another set than Address, whatever the size of
+  // the cache, so no lookup finds it. With zero, a jump to address 0 would run what the HostCode has, but it has to fault.
+  constexpr static uint64_t NoMatch(uint64_t Address) {
+    return Address ^ (1ULL << L1_INDEX_SHIFT);
+  }
+
+  // To call when the L1 cache was zeroed, which is right for every set but that of address 0. Commits the memory instead of
+  // leaving that to a fault, so that a thread takes none while it is being created.
+  void InitL1() {
+    FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(L1Pointer), FEXCore::Utils::FEX_PAGE_SIZE);
+    for (auto& L1Entry : L1Set(0).Entries) {
+      L1Entry.GuestCode = NoMatch(0);
+    }
+  }
+
+  // The index of the last set
+  constexpr static uintptr_t L1SetMask(size_t Entries) {
+    return Entries / std::size(LookupCacheSet {}.Entries) - 1;
+  }
+
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
-    L1Entry.GuestCode = GuestAddress;
-    L1Entry.HostCode = HostCode;
+    auto& [First, Second] = L1Set(GuestAddress).Entries;
+    if (First.GuestCode != GuestAddress) {
+      Second = First;
+    }
+    First.GuestCode = GuestAddress;
+    First.HostCode = HostCode;
   }
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {

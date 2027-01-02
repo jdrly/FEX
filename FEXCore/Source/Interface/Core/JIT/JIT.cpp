@@ -1576,10 +1576,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       // every return after it would miss too.
       sub(ARMEmitter::Size::i64Bit, REG_CALLRET_SP.R(), REG_CALLRET_SP.R(), 0x10);
     }
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, Lookup.RipReg, ARMEmitter::ShiftType::LSL,
-         FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-    add(TMP1, TMP1, TMP2);
+    LoadL1SetAddress(TMP1, TMP2, Lookup.RipReg.X());
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
     sub(TMP1, TMP1, Lookup.RipReg.X());
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_Found);
@@ -1608,10 +1605,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     // Starts as `b ArmLabel`; ExitFunctionArm patches this single instruction to `nop` (B -> NOP, CMODX-safe).
     b_OrRestart(&Site.ArmLabel);
 
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, Site.RipReg, ARMEmitter::ShiftType::LSL,
-         FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-    add(TMP1, TMP1, TMP2);
+    LoadL1SetAddress(TMP1, TMP2, Site.RipReg.X());
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
     sub(TMP1, TMP1, Site.RipReg.X());
     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_Found);

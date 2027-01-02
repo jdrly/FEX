@@ -70,11 +70,12 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 
   if (DynamicL1Cache()) {
     // Start at minimum size when dynamic.
-    L1PointerMask = MIN_L1_ENTRIES - 1;
+    L1PointerMask = L1SetMask(MIN_L1_ENTRIES);
   } else {
     // Start at maximum instead.
-    L1PointerMask = MAX_L1_ENTRIES - 1;
+    L1PointerMask = L1SetMask(MAX_L1_ENTRIES);
   }
+  InitL1();
 }
 
 LookupCache::~LookupCache() {
@@ -103,6 +104,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
   // TODO: Preserve code cache entries?
   // Clear L1 and L2 by clearing the full cache.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(CacheBase), TotalCacheSize, false);
+  InitL1();
 
   // TODO: Rename this member to avoid confusion with code caching
   CachedCodePages.clear();
