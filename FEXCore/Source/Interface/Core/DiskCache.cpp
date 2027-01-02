@@ -822,7 +822,8 @@ namespace DiskCache {
     uint32_t EntrySizeWithoutGuestCode = Entry.Size - Entry.GuestSize;
     HitData.Blob.resize(GuestPages.size() * sizeof(uint64_t) + EntrySizeWithoutGuestCode);
     memcpy(HitData.Blob.data(), GuestPages.data(), GuestPages.size() * sizeof(uint64_t));
-    uint32_t BlobOffset = GuestPages.size() * sizeof(uint64_t);
+    const uint32_t HeaderStart = GuestPages.size() * sizeof(uint64_t);
+    uint32_t BlobOffset = HeaderStart;
     bool FoundInLRU = false;
     if (BlobRef && BlobRef->size() >= EntrySizeWithoutGuestCode) {
       FoundInLRU = true;
@@ -861,7 +862,7 @@ namespace DiskCache {
 
     if (StoreInMemory) {
       auto NewBlobRef = fextl::make_shared<fextl::vector<uint8_t>>(EntrySizeWithoutGuestCode);
-      memcpy(NewBlobRef->data(), HitData.Blob.data() + BlobOffset, EntrySizeWithoutGuestCode);
+      memcpy(NewBlobRef->data(), HitData.Blob.data() + HeaderStart, EntrySizeWithoutGuestCode);
       std::lock_guard Guard(IndexLock);
       auto CurrentIndexEntry = LookupLocked(LookupKey, Header.GuestHash, LastFootprintHashed);
       if (CurrentIndexEntry && !CurrentIndexEntry->MemoryBlob) {
