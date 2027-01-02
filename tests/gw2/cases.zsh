@@ -181,7 +181,7 @@ if [[ $which == mine ]]; then hang_check; fi
 # so it has to agree with hardware-tso. Mach9's smoke test runs under switch as smoke-default.
 # On Depot's M4 0 to 3 of the child's protects land inside a compile with keep, and with none the
 # program fails, having checked nothing: 8 of 20 runs (jdrly/gw2-on-mac#673)
-GW2_TEST_AGAIN='wine-build smoke test: x86_64 cross_process_protect failed, line 2455: no protect of the child ran inside a call' \
+GW2_TEST_AGAIN='wine-build smoke test: x86_64 cross_process_protect failed, line 3043: no protect of the child ran inside a call' \
   check smoke-tso-keep-smcchecks-full mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep FEX_SMCCHECKS=full
 check smoke-tso-keep-log mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep FEX_SILENTLOG=0 WINEDEBUG=
 if [[ $which == mine ]]; then report tso-keep smoke-tso-keep-log '*FEX: Keeping hardware TSO across syscalls*'; fi
