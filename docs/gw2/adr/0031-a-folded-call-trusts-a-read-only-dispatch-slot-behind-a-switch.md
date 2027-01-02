@@ -42,6 +42,11 @@ image itself shares between processes. macOS protects 16 KB at a time, so a writ
 next to a writable one may not fault as it does on Windows, and then goes unseen. I know of no program
 that does any of this to its dispatch slot.
 
+## Since Mach9 v0.9.2
+
+FEX keeps no unit with a call through the slot for a later drop (ADR 0029). A trusted slot needs that
+more than a compared one: nothing in the unit would see that the slot changed while it was dropped.
+
 ## Alternatives I rejected
 
 - **Dropping the units after the system call,** as for a page that isn't code today. Another thread could

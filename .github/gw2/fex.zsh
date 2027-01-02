@@ -23,9 +23,9 @@
 #                                   object of theirs includes or links, as $RECORD says
 #   fex.zsh programs <dir> <c file>...
 #                                   the test stage's programs into <dir>: Mach9's smoke/fex.c
-#                                   (athei/mach9 at $MACH9_COMMIT, by $FEX_SMOKE_SHA256) and each
-#                                   <c file> for Win64 x86_64, and fexstats natively against $SRC's
-#                                   headers
+#                                   (athei/mach9 at $MACH9_COMMIT, by $FEX_SMOKE_SHA256), the same
+#                                   for FEX_SUSPENDWITHOUTPOLL as fexnopoll.exe, and each <c file>
+#                                   for Win64 x86_64, and fexstats natively against $SRC's headers
 #   fex.zsh engines <tarball> <fex> <own> <mine>
 #                                   Mach9's release (by $MACH9_SHA256) unpacked into <own>, and a
 #                                   copy of it in <mine> with <fex>'s ARM64EC half. The app installs
@@ -128,7 +128,8 @@ build() {
   configure
   for t in $trees; do cmake --build "$BUILD/$t"; done
   rm -rf "$install" "$dist"
-  for t in $trees; do cmake --install "$BUILD/$t" --prefix "$install" >/dev/null; done
+  # DESTDIR, since FEX installs its data to /usr/local too, which on my Mac takes root
+  for t in $trees; do DESTDIR=$install cmake --install "$BUILD/$t" --prefix / >/dev/null; done
   mkdir -p "$dist"/{aarch64-windows,aarch64-unix,unstripped}
   for f in libwow64fex libarm64ecfex; do
     cp "$install/lib/wine/aarch64-windows/$f.dll" "$dist/unstripped/"
@@ -230,6 +231,13 @@ programs() {
   print "$FEX_SMOKE_SHA256  $dir/fex.c" | shasum -a 256 -c
   # as Mach9's check_fex_runs builds it
   "$cc" -O2 -o "$dir/fex.exe" "$dir/fex.c" -lws2_32
+  # Its suspend_entry takes only the first instruction of a piece of code for a place where a thread can stop. With
+  # FEX_SUSPENDWITHOUTPOLL that is every start of a block in it, so here any address in the piece whose values the
+  # thread has will do (jdrly/gw2-on-mac#731).
+  sed 's/(pc != pieces\[n\] && !(pc == round && !n)/((pc < pieces[n] || (n + 1 < RING_PIECES \&\& pc >= pieces[n + 1])) \&\& !(pc >= round \&\& pc < ret \&\& !n)/' \
+    "$dir/fex.c" >"$dir/fexnopoll.c"
+  ! cmp -s "$dir/fex.c" "$dir/fexnopoll.c" || { print -u2 "::error::suspend_entry's check isn't where it was in smoke/fex.c"; exit 1 }
+  "$cc" -O2 -o "$dir/fexnopoll.exe" "$dir/fexnopoll.c" -lws2_32
   for c in "$@"; do "$cc" -O2 -Wall -Werror -o "$dir/${c:t:r}.exe" "$c"; done
   # FEX's arm64 path in SHMStats.h; CMake sets ARCHITECTURE_arm64 for FEX's own builds
   /usr/bin/clang++ -std=c++20 -O2 -Wall -Werror -DARCHITECTURE_arm64 -o "$dir/fexstats" "$SRC/tests/gw2/native/fexstats.cpp" \

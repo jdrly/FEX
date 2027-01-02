@@ -26,6 +26,7 @@ $end_info$
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/Allocator.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/EnumUtils.h>
@@ -544,14 +545,47 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
 }
 
+void SetReturnTargetDropped([[maybe_unused]] uint64_t HostCode, [[maybe_unused]] bool Dropped) {
+#ifdef FEX_RETURN_TARGETS
+  using namespace FEXCore::ArchHelpers::Arm64;
+  auto* Inst = reinterpret_cast<uint32_t*>(HostCode) - 1;
+  LOGMAN_THROW_A_FMT(*Inst == RETURN_TARGET_INST || *Inst == DROPPED_RETURN_TARGET_INST, "Not an entry point: {:x}", HostCode);
+  std::atomic_ref<uint32_t>(*Inst).store(Dropped ? DROPPED_RETURN_TARGET_INST : RETURN_TARGET_INST, std::memory_order::relaxed);
+#endif
+}
+
+void FlushReturnTargets([[maybe_unused]] std::span<const uint64_t> HostCodes) {
+#ifdef _WIN32
+  if (HostCodes.empty()) {
+    return;
+  }
+
+  for (const uint64_t HostCode : HostCodes) {
+    __asm volatile("dc cvau, %0" ::"r"(HostCode - 4) : "memory");
+  }
+  __asm volatile("dsb ish" ::: "memory");
+  for (const uint64_t HostCode : HostCodes) {
+    __asm volatile("ic ivau, %0" ::"r"(HostCode - 4) : "memory");
+  }
+  __asm volatile("dsb ish; isb" ::: "memory");
+#endif
+}
+
 uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record) {
   auto Thread = Frame->Thread;
   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
   uintptr_t HostCode {};
   auto GuestRip = Record->GuestRIP;
 
-  if (TFSet) {
-    // If TF is set, the cache must be skipped as different code needs to be generated.
+  bool IsECTarget = false;
+#ifdef ARCHITECTURE_arm64ec
+  // The target can have become EC code since the block was compiled
+  IsECTarget = GuestRip < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(GuestRip);
+#endif
+
+  if (TFSet || IsECTarget) {
+    // If TF is set, the cache must be skipped as different code needs to be generated. The dispatcher leaves the JIT for
+    // EC code.
     Frame->State.rip = GuestRip;
     return Frame->Pointers.DispatcherLoopTop;
   } else {
@@ -571,6 +605,21 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     }
   }
 
+  // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
+  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+
+  // Lock here is necessary to prevent simultaneous linking and delinking
+  auto lk = Thread->LookupCache->AcquireWriteLock();
+
+  // The mutex was free since the block was looked up or compiled, so a write may have dropped it. That severed the links
+  // it had, and one made now would lead to the old code until the next write. So link to what the address has now, if
+  // anything. This thread can still enter the code it found, as if it had got there before the write.
+  const auto* Entry = Thread->LookupCache->Shared->FindBlock(GuestRip, lk);
+  if (!Entry) {
+    return HostCode;
+  }
+  HostCode = Entry->HostCode;
+
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
@@ -579,12 +628,6 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   uint32_t ExpectedKnownCallMarkerInst = 0;
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
-
-  // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
-  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
-
-  // Lock here is necessary to prevent simultaneous linking and delinking
-  auto lk = Thread->LookupCache->AcquireWriteLock();
 
   // The callsite and link record are in the CodeBuffer
   FEXCore::Allocator::ScopedJITWrite JITWrite;
@@ -992,10 +1035,6 @@ void Arm64JITCore::EmitTFCheck() {
   (void)Bind(&l_TFUnset);
 }
 
-#ifdef _WIN32
-static constexpr uint16_t SuspendMagic {0xCAFE};
-#endif
-
 void Arm64JITCore::EmitPendingInterruptFaultCheck() {
   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
     // Trigger a fault if there are any pending interrupts
@@ -1024,11 +1063,23 @@ void Arm64JITCore::EmitSuspendInterruptCheck(bool PollDoorbell) {
     return;
   }
 
+  // Every entry runs this, so it takes no branch unless there is a suspend.
+  auto& Pending = PendingSuspendInterrupts.emplace_back();
+  (void)Bind(&Pending.Check);
   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
-  ARMEmitter::ForwardLabel l_NoSuspend;
-  (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
-  brk(SuspendMagic);
-  (void)Bind(&l_NoSuspend);
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &Pending.Interrupt);
+#endif
+}
+
+void Arm64JITCore::EmitSuspendInterrupts() {
+#ifdef _WIN32
+  for (auto& Pending : PendingSuspendInterrupts) {
+    BindOrRestart(&Pending.Interrupt);
+    dc32(FEXCore::ArchHelpers::Arm64::ENTRY_SUSPEND_INST);
+    // Never runs. It tells HandleSuspendInterrupt which entry point this is.
+    b_OrRestart(&Pending.Check);
+  }
+  PendingSuspendInterrupts.clear();
 #endif
 }
 
@@ -1049,7 +1100,7 @@ void Arm64JITCore::EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target) {
   // Target itself instead of over the brk to a separate branch.
   ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
   cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, Target);
-  brk(SuspendMagic);
+  dc32(FEXCore::ArchHelpers::Arm64::SUSPEND_INST);
 #else
   b_OrRestart(Target);
 #endif
@@ -1193,6 +1244,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   JumpTargets.clear();
   CallReturnTargets.clear();
   PendingJumpThunks.clear();
+#ifdef _WIN32
+  PendingSuspendInterrupts.clear();
+#endif
   PendingReturnLookups.clear();
   PendingIndirectSites.clear();
   PendingExitLinkLabel = {};
@@ -1204,6 +1258,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
   CodeData.EntryPoints.clear();
+  CodeData.HasECExit = false;
   // A restart can move the host code, so the offsets of a previous attempt are stale.
   DebugData->Subblocks.clear();
   DebugData->GuestOpcodes.clear();
@@ -1246,7 +1301,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   (void)Bind(&JITCodeHeaderLabel);
   JITCodeHeader* CodeHeader = GetCursorAddress<JITCodeHeader*>();
   CursorIncrement(sizeof(JITCodeHeader));
-  if (EntryHeaderLookup) {
+  if (EntryHeaderLookup && NumPaddingWords == 0) {
     // ExitFunctionLink reads the instruction 8 bytes before a branch site to tell a call from a jump. Without the
     // entry's adr and str, a block whose code starts with its exit branch would have that read land before the
     // block, outside the code buffer for its first block. A zero word keeps it inside the block.
@@ -1254,6 +1309,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 
   auto CodeBegin = GetCursorAddress<uint8_t*>();
+  for (size_t i = 0; i < NumPaddingWords; ++i) {
+    brk(0);
+  }
 
   // AAPCS64
   // r30      = LR
@@ -1319,9 +1377,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         PendingCallReturnTargetLabel = nullptr;
 
         BindOrRestart(&IsReturnTarget->second);
-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+        // For the entry point and the instruction before it, see HandleDroppedReturnTarget
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
         RecordSuspendSafePoint(BlockIROp->GuestEntryOffset, false);
+#ifdef FEX_RETURN_TARGETS
+        // Links and lookups skip this one, see SetReturnTargetDropped
+        dc32(FEXCore::ArchHelpers::Arm64::RETURN_TARGET_INST);
+        RecordSuspendSafePoint(BlockIROp->GuestEntryOffset, false);
+#endif
+        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
 
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !ReturnSite);
       }
@@ -1494,6 +1558,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // Out of the way of the blocks, as they are rarely taken.
   EmitX87PCWideBinops();
+  EmitSuspendInterrupts();
 
   // GW2 on Mac (jdrly/gw2-on-mac#343): the L1 lookups of the unit's returns, for when the call-ret stack prediction
   // misses (BranchOps.cpp, ExitFunction): the instructions that otherwise follow the compare, ending in the same ret.

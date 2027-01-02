@@ -2409,7 +2409,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
   // For DiskCache::Store, see CodeMatchesDecoded
-  const bool KeepsAllInsts = CTX->DiskCache.IsWritingDiskCache();
+  const bool KeepsAllInsts = KeepsCode || CTX->DiskCache.IsWritingDiskCache();
 
   while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
     bool Pausing = false;
@@ -2655,7 +2655,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       const uint32_t NextSmallRetries = SmallInlineRetries + (SmallInlineRetry ? 1 : 0);
       const bool KeepInline = InlineEnabled && NextInlineRetries < MaxInlineRetries;
       const bool KeepSmall = SmallInlineEnabled && NextSmallRetries < MaxSmallInlineRetries;
-      SetupDecodeInstructionsAtEntry(Thread, EntryPoint, MaxInst);
+      SetupDecodeInstructionsAtEntry(Thread, EntryPoint, MaxInst, KeepsCode);
       InlineRejected = std::move(Rejected);
       SmallInlineRejected = std::move(SmallRejected);
       InlineRetries = NextInlineRetries;
@@ -2710,6 +2710,34 @@ bool Decoder::InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code
   });
 }
 
+std::optional<Decoder::DecodedCode> Decoder::GetDecodedCode() {
+  if (BlockInfo.InValidatedRange || BlockInfo.FollowsTargets ||
+      std::ranges::any_of(BlockInfo.Blocks, [](const auto& Block) { return Block.BlockStatus != DecodedBlockStatus::SUCCESS; })) {
+    return std::nullopt;
+  }
+
+  if (!FetchedInstsSorted) {
+    std::ranges::sort(FetchedInsts, {}, &FetchedInst::Address);
+    FetchedInstsSorted = true;
+  }
+
+  DecodedCode Code;
+  for (const auto& Inst : FetchedInsts) {
+    if (Code.Ranges.empty() || Inst.Address > Code.Ranges.back().first + Code.Ranges.back().second) {
+      Code.Ranges.emplace_back(Inst.Address, 0);
+    }
+    // Blocks can overlap, as with a jump into an instruction
+    auto& [Start, Size] = Code.Ranges.back();
+    const uint64_t Known = std::min<uint64_t>(Inst.Size, Start + Size - Inst.Address);
+    if (std::memcmp(Code.Bytes.data() + Code.Bytes.size() - (Start + Size - Inst.Address), Inst.Bytes.data(), Known) != 0) {
+      return std::nullopt;
+    }
+    Code.Bytes.insert(Code.Bytes.end(), Inst.Bytes.begin() + Known, Inst.Bytes.begin() + Inst.Size);
+    Size += Inst.Size - Known;
+  }
+  return Code;
+}
+
 bool Decoder::UsesCodeCache() const {
   return CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() || CTX->GetCodeCache().IsGeneratingCache ||
          EnableCodeCaching() || EnableCodeCacheValidation();
@@ -2760,6 +2788,7 @@ bool Decoder::TrackNativeLeafCall() {
   for (size_t i = 0;; ++i) {
     if (const auto Leaf = CTX->SyscallHandler->FindNativeLeaf(Thread, Target, Pages)) {
       BlockInfo.CodePages.insert(Pages.begin(), Pages.end());
+      BlockInfo.FollowsTargets = true;
       BlockInfo.NativeLeafCalls.insert_or_assign(DecodeInst->PC, *Leaf);
       return true;
     }
@@ -2826,6 +2855,8 @@ std::optional<Decoder::CFGDispatchThunk> Decoder::TrackCFGDispatchThunk(uint64_t
   if (LoadConfigSize >= 0xD0 && (!Read(uint64_t {LoadConfig} + 0xC8, &CHPEMetadataPointer) || CHPEMetadataPointer)) {
     return std::nullopt;
   }
+  // Also if the checks below fail, as they can pass at the next compile
+  BlockInfo.FollowsTargets = true;
 
   // Before the read, as a value from before the page is tracked could be out of date. An unaligned slot can be on two pages.
   const bool SlotIsConstant =
@@ -2853,8 +2884,9 @@ std::optional<Decoder::CFGDispatchThunk> Decoder::TrackCFGDispatchThunk(uint64_t
   return CFGDispatchThunk {Thunk, SlotIsConstant};
 }
 
-void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool KeepsCode) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+  this->KeepsCode = KeepsCode;
   BlockInfo.TotalInstructionCount = 0;
   BlockInfo.Blocks.clear();
   VisitedBlocks.clear();
@@ -2918,6 +2950,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.CodePages = {CurrentCodePage};
   BlockInfo.InWritableRange = false;
   BlockInfo.InValidatedRange = false;
+  BlockInfo.FollowsTargets = false;
   FetchedInsts.clear();
   // A compile copies the guest's bytes again
   InstBytesStart = nullptr;

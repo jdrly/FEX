@@ -46,6 +46,7 @@ $end_info$
 #include "Common/OvercommitTracker.h"
 #include "Common/Reservations.h"
 #include "Common/TSOHandlerConfig.h"
+#include "Common/UnalignedAccess.h"
 #include "Common/CPUFeatures.h"
 #include "Common/Logging.h"
 #include "Common/Module.h"
@@ -183,6 +184,9 @@ struct FrontendThreadData {
   bool HoldsCodeLock {};
   FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
   FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
+  FEX::Windows::UnalignedAccess UnalignedAccess {};
+  // For the thread that terminates this one
+  void* Heap {FEX::Windows::GetThreadHeap()};
   FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtReadFile or NtWriteVirtualMemory in progress, see BTCpu64NotifyReadFile and
   // __wine_notify_memory_write
@@ -651,11 +655,12 @@ struct alignas(16) KiUserExceptionDispatcherStackLayout {
   uint64_t Redzone[2];
 };
 
-static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, bool IsJIT) {
+// If the access faults, Exception becomes the exception to raise for it, see UnalignedAccess::Handle
+static bool HandleUnalignedAccess(const ThreadCPUArea CPUArea, ARM64_NT_CONTEXT& Context, EXCEPTION_RECORD& Exception, bool IsJIT) {
   auto Thread = CPUArea.ThreadState();
   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context.Pc, &Context.X0, IsJIT);
+  const auto Result = GetFrontendThreadData(Thread)->UnalignedAccess.Handle(*CTX, Thread, HandlerConfig->GetUnalignedHandlerType(),
+                                                                            Context.Pc, &Context.X0, IsJIT, Exception);
   Context.Pc += Result.value_or(0);
   return Result.has_value();
 }
@@ -1782,6 +1787,15 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
   }
 
+  // Resumes at the instruction the block was interrupted in, in the dispatcher
+  const auto RestartBlock = [&](bool SingleStep) {
+    Exception::ReconstructThreadState(Thread, *NativeContext);
+    NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
+    NativeContext->Sp = CPUArea.EmulatorStackBase();
+    NativeContext->X11 = SingleStep;                               // ENTRY_FILL_SRA_SINGLE_INST_REG
+    NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
+  };
+
   if (FEX::Windows::IsDataAccessViolation(*Exception)) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
 
@@ -1797,25 +1811,29 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     std::scoped_lock Lock(ThreadCreationMutex);
     auto* FrontendData = GetFrontendThreadData(Thread);
     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress,
+                                                                             FEX::Windows::IsWriteAccessViolation(*Exception),
                                                                              FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+      // The write of a split atomic comes from FEX's emulation of it, not from the JIT
+      const bool InAtomic = FrontendData && FrontendData->UnalignedAccess.IsProbing();
       // A leaf goes back into the block that called it, so its write is one of that block's
       const bool InLeaf = FEX::Windows::NativeLeaves::Contains(NativeContext->Pc);
       const uint64_t BlockPC = InLeaf ? NativeLeafCallSite(Thread, *NativeContext) : NativeContext->Pc;
       CTX->SyncCurrentBlock(Thread, BlockPC);
-      if (CTX->IsAddressInCodeBuffer(Thread, BlockPC) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+      const bool InlineSMC = (InAtomic || CTX->IsAddressInCodeBuffer(Thread, BlockPC)) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+                             CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      if (InlineSMC && InAtomic) {
+        LogMan::Msg::DFmt("Handled inline self-modifying code of a split atomic: fault: {:X}", FaultAddress);
+        FrontendData->UnalignedAccess.RestartBlock(NativeContext->Pc, NativeContext->Sp);
+      } else if (InlineSMC) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         if (InLeaf) {
           RewindNativeLeaf(Thread, *NativeContext);
         }
-        Exception::ReconstructThreadState(Thread, *NativeContext);
-        LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
-                          Thread->CurrentFrame->State.rip, FaultAddress);
-        NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
-        NativeContext->Sp = CPUArea.EmulatorStackBase();
-        NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
-        NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
+        const uint64_t HostPc = NativeContext->Pc;
+        RestartBlock(true);
+        LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", HostPc, Thread->CurrentFrame->State.rip,
+                          FaultAddress);
       } else {
         LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", NativeContext->Pc, FaultAddress);
       }
@@ -1824,10 +1842,21 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     }
   }
 
-  bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
-    LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
+  if (GetFrontendThreadData(Thread)->UnalignedAccess.HandleFault(*Exception, NativeContext->Pc, NativeContext->Sp)) {
     return true;
+  }
+
+  bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
+    if (Exception::HandleUnalignedAccess(CPUArea, *NativeContext, *Exception, IsJIT)) {
+      LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
+      return true;
+    }
+    if (GetFrontendThreadData(Thread)->UnalignedAccess.RestartsBlock()) {
+      // Inline self-modifying code, as for a store of the JIT above
+      RestartBlock(true);
+      return true;
+    }
   }
 
   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {
@@ -1842,20 +1871,27 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 
   if (!IsJIT && !IsDispatcherAddress(NativeContext->Pc)) {
     LogMan::Msg::DFmt("Passing through exception");
-    // A fault in the emulation of a split lock comes here too, and the guest doesn't have to come back to it
-    CTX->AbandonSplitLock();
     return false;
   }
 
-  // The JIT (in CompileBlock) emits code to check the suspend doorbell at the start of every block and at every backward branch, and run
-  // the following instruction if it is set. Nothing runs past it: the context is replaced below.
-  static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
-  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && *reinterpret_cast<uint32_t*>(NativeContext->Pc) == SuspendTrapMagic) {
+  // The JIT (in EmitJITCode) emits code to check the suspend doorbell at the start of every block and at every backward branch, and raise
+  // this exception if it is set. Nothing runs past it: the context is replaced below.
+  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && FEXCore::ArchHelpers::Arm64::HandleSuspendInterrupt(NativeContext->Pc)) {
     Exception::ReconstructThreadState(Thread, *NativeContext);
     *NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
     LogMan::Msg::DFmt("Suspending: RIP: {:X} SP: {:X}", NativeContext->Pc, NativeContext->Sp);
     CPUArea.Area->InSimulation = 0;
     *CPUArea.Area->SuspendDoorbell = 0;
+    return true;
+  }
+
+  if (IsJIT && Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION &&
+      FEXCore::ArchHelpers::Arm64::HandleDroppedReturnTarget(Thread, NativeContext->Pc)) {
+    const uint64_t HostPc = NativeContext->Pc;
+    RestartBlock(false);
+    LogMan::Msg::DFmt("Returned to a dropped block: pc: {:X} rip: {:X}", HostPc, Thread->CurrentFrame->State.rip);
+    // The callers of the block were often dropped with it, and each return to one would take an exception
+    FEX::Windows::CallRetStack::Reset(Thread);
     return true;
   }
 
@@ -2139,17 +2175,14 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
   }
 }
 
-void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+// Wine calls this with a null range, once it had no room for the work of another process
+void FlushInstructionCacheHeavy(const void*, SIZE_T) {
   if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
     return;
   }
 
   std::scoped_lock Lock(ThreadCreationMutex);
-  // Wine flushes everything without a range when it dropped queued work, see ProcessCrossProcessWork
-  if (!Address && !Size) {
-    InvalidationTracker->HandleCrossProcessWorkLost();
-  }
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->HandleLostWork();
 }
 
 // Wine calls this for a flush of this process's own, and in the cross-process work for one another process queued.
@@ -2404,16 +2437,19 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
   // Set for a thread that another process has terminated. It can still be ending, or its CPU area can be freed by now and
   // its TEB belong to a new thread.
   bool Ended = false;
+  // Set for another thread that is stopped until it is killed
+  bool Stopped = false;
   if (!Self) {
     CONTEXT TmpContext;
     // Outside of the syscall callback state Wine runs this in, as the wait below goes to the server without msync, and
     // the server holds every wait of a thread it has marked suspended, see ProcessTerm.
     const auto Prev = LeaveSyscallCallback();
     // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
-    Ended = NtSuspendThread(*ThreadDup, NULL) == STATUS_ACCESS_DENIED;
+    const NTSTATUS SuspendStatus = NtSuspendThread(*ThreadDup, NULL);
+    Ended = SuspendStatus == STATUS_ACCESS_DENIED;
     // This will wait for the thread to be suspended
     TmpContext.ContextFlags = CONTEXT_CONTROL;
-    NtGetContextThread(*ThreadDup, &TmpContext);
+    Stopped = NT_SUCCESS(NtGetContextThread(*ThreadDup, &TmpContext)) && NT_SUCCESS(SuspendStatus);
     GetCPUArea().Area->InSyscallCallback = Prev;
 
     // The target may be terminating the process, which it claimed before taking any FEX lock. It kills this thread, so
@@ -2489,6 +2525,7 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
   }
 
   auto* FrontendData = GetFrontendThreadData(ThreadState);
+  void* const Heap = FrontendData->Heap;
   if (FrontendData->SuspendState) {
     FEX::Windows::UnixLib::UnregisterSuspendThread(FrontendData->SuspendState, Self);
     FrontendData->SuspendState = nullptr;
@@ -2506,6 +2543,9 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
   CTX->DestroyThread(ThreadState);
   if (EmulatorStack) {
     ::VirtualFree(EmulatorStack, 0, MEM_RELEASE);
+  }
+  if (Stopped) {
+    FEX::Windows::ReleaseStoppedThreadHeap(Heap);
   }
   if (Self) {
     FEX::Windows::DeinitCRTThread();

@@ -38,26 +38,26 @@ env:
   COMMIT: ${{ github.sha }}
   # The build's scripts, in a checkout of their own: the source tree moves between commits
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
-  # athei/FEX's commit Mach9 v0.9.0 was built from (the tag engine-0.9.0), where gw2-on-mac starts,
+  # athei/FEX's commit Mach9 v0.9.2 was built from (the tag engine-0.9.2), where gw2-on-mac starts,
   # and what git describe says there with athei's tags
-  BASE_COMMIT: 3864e67caf03dd9d23d9acb45832fb2d7ff06d3e
-  BASE_VERSION: FEX-2610-413-g3864e67
+  BASE_COMMIT: 76c130ef8839b2be71f5a303a333b0c7d2dc40c6
+  BASE_VERSION: FEX-2610-431-g76c130e
   # The runner and Xcode my build uses, the build job's runs-on through the anchor. With the
   # engine's two below, the .so files get the strict gate; with any other, the structural one.
   RUNNER: &runner depot-macos-27
   XCODE_VERSION: "27.2"
-  # What compiled the engine's FEX: Mach9's v0.9.0 release run (athei/mach9 run 51960224495) took it
+  # What compiled the engine's FEX: Mach9's v0.9.2 release run (athei/mach9 run 52630611030) took it
   # from its cache, whose key names Xcode 27.3's compiler (clang-2100.5.3.3, SDK 27.3 26C57) and
   # the xcode-27 image, with its pins/redist.env
   ENGINE_RUNNER: xcode-27
   ENGINE_XCODE_VERSION: "27.3"
   LLVM_MINGW_VERSION: "20261117"
   LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
-  MACH9_VERSION: v0.9.0
-  MACH9_SHA256: 043b890206cb43547be4cb31effba7e85bbf3e89f88212583fb3eb6e37724ae9
-  # athei/mach9's v0.9.0, and its smoke/fex.c there, for the test stage
-  MACH9_COMMIT: cfd1cd683348061dc324c9ae34e3b485eeef1432
-  FEX_SMOKE_SHA256: 8f849c9462e0baea696c7399117192639604a1b1bdf77b2f93dfe69ddf2e3b41
+  MACH9_VERSION: v0.9.2
+  MACH9_SHA256: c604c0f31d1e49641e7247b4b58fb889718bf6980ee1343e9bc16c9a5cd6bca8
+  # athei/mach9's v0.9.2, and its smoke/fex.c there, for the test stage
+  MACH9_COMMIT: cab2b6b9a33c9df816a9740b73ab4de854fa9cff
+  FEX_SMOKE_SHA256: b328bfe04ebc40239c3c5c35dd776db44d01dbb6c193b70725c1a7ea1a1cbe3a
   # jdrly/wine's ntdll.so with WINE_HEAT_APFLG=1 (jdrly/gw2-on-mac#463), for positive APFLG activation tests (#397)
   WINE_APFLG_COMMIT: 2ac12aac35cb70587ffec434bc01dcc81d8b0970
   WINE_APFLG_SHA256: 1da98128e0de77b08b391fb9db50dbd0404ce0cc19510693f34154e685d74a07
@@ -601,7 +601,7 @@ jobs:
             -DENABLE_VIXL_DISASSEMBLER=True -DBUILD_TESTING=True -DBUILD_THUNKS=False -DBUILD_FEXCONFIG=False
           cmake --build build --target TestHarnessRunner CodeSizeValidation asm_files instcountci_test_files \
             FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG FEXCore_Tests_FoldCFGDispatch \
-            FEXCore_Tests_BlockMap
+            FEXCore_Tests_BlockMap FEXCore_Tests_DroppedBlocks
           ccache --show-stats
       - name: Save ccache
         if: ${{ !cancelled() }}
@@ -682,9 +682,10 @@ jobs:
             suite asm-lookup-off '/Test_64Bit_.*\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_ENTRYHEADERLOOKUP=0
           fi
           # FEXCore API tests: lookup cache unmark-before-free (jdrly/gw2-on-mac#406),
-          # FEX_SUSPENDWITHOUTPOLL relocator + safe-point metadata (jdrly/gw2-on-mac#410), and
-          # Apple APFLG flag state + codegen (jdrly/gw2-on-mac#397)
-          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch|BlockMap)\.FEXCore_Tests$'
+          # FEX_SUSPENDWITHOUTPOLL relocator + safe-point metadata (jdrly/gw2-on-mac#410),
+          # Apple APFLG flag state + codegen (jdrly/gw2-on-mac#397), and what can still lead to a block after a
+          # write dropped it (jdrly/gw2-on-mac#731)
+          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch|BlockMap|DroppedBlocks)\.FEXCore_Tests$'
           # Verify FEX_HOSTFEATURES=enableapflg gracefully falls back on non-Apple Linux arm64
           suite asm-apflg-fallback 'Flags/(AF_negative_imm|APFLG_loop_passthrough|APFLG_repe_cmps)\.asm$' FEX_HOSTFEATURES=disablesve,disableafp,enableapflg
           LC_ALL=C sort "$out"/*.failed >"$out/failures"

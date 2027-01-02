@@ -145,6 +145,12 @@ static inline bool IsDataAccessViolation(const EXCEPTION_RECORD& Record) {
   return Record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Record.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT;
 }
 
+// Whether an access violation can come from the trap of a page. Trapped pages stay readable, so an atomic that faults on
+// one reports a write as a store does. It reports a read only on a page that can't be read either.
+static inline bool IsWriteAccessViolation(const EXCEPTION_RECORD& Record) {
+  return Record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Record.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT;
+}
+
 template<typename TMutex, typename TReg>
 static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex, FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault,
                                                     const EXCEPTION_RECORD& Src, TReg& Rip, TReg Rax, TReg Cx, BOOL& FirstChance) {
@@ -158,6 +164,15 @@ static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex,
 
   Dst.ExceptionFlags = 0;
   Dst.NumberParameters = 0;
+
+  // What Windows makes of a #GP that is not from a privileged instruction
+  const auto AccessViolationAtUnknownAddress = [&Dst] {
+    Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+    Dst.NumberParameters = 2;
+    Dst.ExceptionInformation[0] = 0;
+    Dst.ExceptionInformation[1] = static_cast<TReg>(~TReg {0});
+    return Dst;
+  };
 
   switch (Fault.Signal) {
   case FEXCore::Core::FAULT_SIGILL: Dst.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; return Dst;
@@ -185,6 +200,15 @@ static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex,
           Dst.NumberParameters = 1;
           Dst.ExceptionInformation[0] = 0;
           return Dst;
+        case 4:
+          if (sizeof(TReg) == 8) {
+            // What Windows does in 64-bit code is not known
+            return AccessViolationAtUnknownAddress();
+          }
+          Rip += 2;
+          Dst.ExceptionAddress = reinterpret_cast<void*>(Rip - 1);
+          Dst.ExceptionCode = EXCEPTION_INT_OVERFLOW;
+          return Dst;
         case 0x29:
           Dst.ExceptionCode = STATUS_STACK_BUFFER_OVERRUN;
           Dst.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
@@ -202,21 +226,14 @@ static inline EXCEPTION_RECORD HandleGuestException(TMutex& ThreadCreationMutex,
           Dst.ExceptionInformation[0] = Rax;
           // Note that ExceptionAddress doesn't equal the reported context RIP here, this discrepancy expected and not having it can trigger anti-debug logic.
           return Dst;
-        default: LogMan::Msg::EFmt("Unknown interrupt: 0x{:X}", Fault.err_code >> 3); break;
+        default: return AccessViolationAtUnknownAddress(); // An interrupt that programs may not raise
         }
       } else if (IsSegmentLoad<TReg>(ThreadCreationMutex, Rip)) {
-        // As on Windows, a #GP that is not from a privileged instruction, here from the segment checks of a segment
-        // register load, is an access violation at an unknown address.
-        Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
-        Dst.NumberParameters = 2;
-        Dst.ExceptionInformation[0] = 0;
-        Dst.ExceptionInformation[1] = static_cast<TReg>(~TReg {0});
-        return Dst;
+        return AccessViolationAtUnknownAddress();
       } else {
         Dst.ExceptionCode = EXCEPTION_PRIV_INSTRUCTION;
         return Dst;
       }
-      break;
     case FEXCore::X86State::X86_TRAPNO_OF: Dst.ExceptionCode = EXCEPTION_INT_OVERFLOW; return Dst;
     case FEXCore::X86State::X86_TRAPNO_PF:
       // A page-fault raised by an explicit break in JIT code is always an execute fault

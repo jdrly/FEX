@@ -10,6 +10,7 @@
 
 using ULONG = uint32_t;
 using DWORD = uint32_t;
+using ACCESS_MASK = uint32_t;
 using NTSTATUS = int32_t;
 using SIZE_T = size_t;
 using HANDLE = void*;
@@ -23,6 +24,8 @@ constexpr ULONG MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_FREE = 0x10000, M
                 MEM_RESET = 0x80000, MEM_IMAGE = 0x1000000, MEM_RESET_UNDO = 0x1000000;
 constexpr ULONG MEM_EXECUTE_OPTION_ENABLE = 0x02;
 constexpr ULONG IMAGE_SCN_MEM_EXECUTE = 0x20000000, IMAGE_SCN_MEM_WRITE = 0x80000000;
+constexpr ACCESS_MASK PROCESS_QUERY_INFORMATION = 0x0400;
+inline const HANDLE INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(-1);
 constexpr NTSTATUS STATUS_INVALID_INFO_CLASS = static_cast<NTSTATUS>(0xC0000003);
 constexpr NTSTATUS STATUS_INVALID_PARAMETER = static_cast<NTSTATUS>(0xC000000D);
 
@@ -89,6 +92,22 @@ inline NTSTATUS NtProtectVirtualMemory(HANDLE, void**, SIZE_T*, ULONG, ULONG*) {
 inline NTSTATUS NtQueryPerformanceCounter(LARGE_INTEGER* Counter, LARGE_INTEGER* Frequency) {
   Counter->QuadPart = 0;
   Frequency->QuadPart = 1;
+  return 0;
+}
+
+// For Handle.h. A query through a duplicate of the process's handle gives the same answer here.
+struct OBJECT_BASIC_INFORMATION {
+  ACCESS_MASK GrantedAccess;
+};
+enum OBJECT_INFORMATION_CLASS { ObjectBasicInformation };
+inline NTSTATUS NtQueryObject(HANDLE, OBJECT_INFORMATION_CLASS, void*, ULONG, ULONG*) {
+  return STATUS_INVALID_PARAMETER;
+}
+inline NTSTATUS NtDuplicateObject(HANDLE, HANDLE Handle, HANDLE, HANDLE* Duplicated, ACCESS_MASK, ULONG, ULONG) {
+  *Duplicated = Handle;
+  return 0;
+}
+inline NTSTATUS NtClose(HANDLE) {
   return 0;
 }
 

@@ -31,6 +31,11 @@ uint64_t Ticks() {
   return 1;
 }
 
+// How far the first entry point is behind the block's header, see EmitJITCode
+uint64_t EntryOffset(bool EntryHeaderLookup) {
+  return CPU::CPUBackend::FirstEntryPointOffset + (EntryHeaderLookup && !CPU::CPUBackend::NumPaddingWords ? 4 : 0);
+}
+
 struct Entry {
   BlockMap::FexBmapKind Kind;
   uint32_t Lifetime;
@@ -148,7 +153,7 @@ TEST_CASE("BlockMap - blocks resolve as FEX resolves them") {
   const auto Blocks = Map.Read(BlockMap::FEX_BMAP_KIND_JIT_BLOCK);
   REQUIRE(Blocks.size() == 1);
   const auto& Block = Blocks[0];
-  CHECK(Block.Addr0 == HostEntry - (EntryHeaderLookup ? 8 : 4));
+  CHECK(Block.Addr0 == HostEntry - EntryOffset(EntryHeaderLookup));
   CHECK(Block.Addr1 == reinterpret_cast<uint64_t>(GuestCode));
   CHECK(HostEntry < Block.Addr0 + Block.Aux[0]);
   CHECK(Block.Aux[0] < Block.Aux[1]); // The return's out-of-line lookup
@@ -284,7 +289,7 @@ TEST_CASE("BlockMap - the JIT emits the same code with and without it") {
     Emulator Emu {EntryHeaderLookup};
     const uint64_t HostEntry = Emu.Compile(GuestCode);
     REQUIRE(HostEntry);
-    const auto* Begin = reinterpret_cast<const uint8_t*>(HostEntry - (EntryHeaderLookup ? 8 : 4));
+    const auto* Begin = reinterpret_cast<const uint8_t*>(HostEntry - EntryOffset(EntryHeaderLookup));
     CPU::CPUBackend::JITCodeHeader Header;
     memcpy(&Header, Begin, sizeof(Header));
     CPU::CPUBackend::JITCodeTail Tail;

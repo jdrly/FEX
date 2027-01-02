@@ -393,10 +393,16 @@ TEST_CASE("FoldCFGDispatch - a slot rewritten between two calls takes effect wit
 TEST_CASE("FoldCFGDispatch - a change of the thunk's page drops the callers that folded it") {
   const char* Cache = GENERATE("0", "1");
   const uint64_t Site = GENERATE(CALL, JUMP);
-  CAPTURE(Cache, Site);
+  // FEX keeps a block it compiles again, to map it once more while the code is the same
+  const bool DroppedBefore = GENERATE(false, true);
+  CAPTURE(Cache, Site, DroppedBefore);
   Guest G {{CONFIG_INDIRECTCALLCACHE, Cache}, {CONFIG_FOLDCFGDISPATCH, "1"}};
 
   CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  if (DroppedBefore) {
+    G.InvalidatePage(THUNK);
+    CHECK(G.Run(Site, G.Address(TARGET_A)) == 0xA);
+  }
   REQUIRE_FALSE(G.HasBlock(THUNK));
 
   SECTION("patched") {
@@ -554,8 +560,7 @@ TEST_CASE("TrustReadOnlyData - another process's protect, lost work and an unmap
   }
   SECTION("lost work") {
     FakeNT::Memory.Protect[Page] = PAGE_READWRITE;
-    G.Tracker->HandleCrossProcessWorkLost();
-    G.Tracker->InvalidateAlignedInterval(0, 0, false);
+    G.Tracker->HandleLostWork();
     CHECK_FALSE(G.TrustsSlot(Site));
     G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
   }

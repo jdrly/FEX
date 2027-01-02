@@ -43,7 +43,29 @@ namespace CodeSerialize {
 
 struct GuestToHostMap;
 
+// Whether an instruction before each entry point catches returns into a dropped block, see SetReturnTargetDropped. In
+// the simulator it is there for FEXCore's tests.
+#if defined(_WIN32) || defined(VIXL_SIMULATOR)
+#define FEX_RETURN_TARGETS
+#endif
+
 namespace CPU {
+  /**
+   * @brief Makes returns to the entry point of a block that was dropped lead to the dispatcher, or into the block again.
+   *
+   * A call-return stack can still lead there. Called with the lookup cache's write lock, inside a ScopedJITWrite, and
+   * followed by FlushReturnTargets before the lock is released.
+   * Does nothing outside of Windows, whose frontends call HandleDroppedReturnTarget.
+   */
+  void SetReturnTargetDropped(uint64_t HostCode, bool Dropped);
+
+  /**
+   * @brief Makes the changes of SetReturnTargetDropped visible to the instruction fetches of all threads.
+   *
+   * On Windows ClearICache is a system call, which is slow for a drop of many blocks, so this takes all of them.
+   */
+  void FlushReturnTargets(std::span<const uint64_t> HostCodes);
+
   class CPUBackend {
   public:
 
@@ -59,6 +81,8 @@ namespace CPU {
       size_t Size;
       // Offset of BlockBegin from the start of the CodeBuffer it lives in
       uint64_t HostCodeOffset;
+      // Whether a direct branch goes to ARM64EC code
+      bool HasECExit {};
     };
 
     // Header that can live at the start of a JIT block.
@@ -68,6 +92,18 @@ namespace CPU {
       // Only 32-bit since the tail block won't ever be more than 4GB away.
       uint32_t OffsetToBlockTail;
     };
+
+    // Words between the header and the code of a JIT block, which never run.
+    // The NOP before each entry point (see SetReturnTargetDropped) moves the first one from 4 to 8 bytes behind a 16-byte
+    // boundary. On an M5 Max, x86_64 code that goes to several indirect call targets in turn then takes up to four times as
+    // long, at 12 bytes as well. These words put the entry point back at 4.
+#ifdef FEX_RETURN_TARGETS
+    static constexpr size_t NumPaddingWords = 3;
+    static constexpr size_t FirstEntryPointOffset = sizeof(JITCodeHeader) + (NumPaddingWords + 1) * sizeof(uint32_t);
+#else
+    static constexpr size_t NumPaddingWords = 0;
+    static constexpr size_t FirstEntryPointOffset = sizeof(JITCodeHeader);
+#endif
 
     // Header that can live at the end of the JIT block.
     // For any state reconstruction or other data, this is where it should live.

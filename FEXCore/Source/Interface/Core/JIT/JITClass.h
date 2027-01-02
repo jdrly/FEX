@@ -259,6 +259,15 @@ private:
   // with ldr, one literal per address, placed after the unit's code (JIT.cpp).
   fextl::map<uint64_t, ARMEmitter::ForwardLabel> PendingGuestRIPLiterals;
 
+#ifdef _WIN32
+  // The suspend checks of the entry points. Their brks follow the code of the blocks, see EmitSuspendInterrupts.
+  struct PendingSuspendInterrupt {
+    ARMEmitter::BackwardLabel Check;
+    ARMEmitter::ForwardLabel Interrupt;
+  };
+  fextl::vector<PendingSuspendInterrupt> PendingSuspendInterrupts;
+#endif
+
   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
 
   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
@@ -800,6 +809,7 @@ private:
 
   void EmitPendingInterruptFaultCheck();
   void EmitSuspendInterruptCheck(bool PollDoorbell = true);
+  void EmitSuspendInterrupts();
   // Whether EmitSuspendInterruptCheck emits any code, and EmitBackEdge more than
   // a branch.
   bool HasSuspendInterruptCheck() const;

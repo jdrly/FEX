@@ -16,7 +16,8 @@ add_library(CommonWindows STATIC
   InvalidationTracker.cpp
   ImageTracker.cpp
   Logging.cpp
-  Threads.cpp)
+  Threads.cpp
+  UnalignedAccess.cpp)
 
 target_link_libraries(CommonWindows FEXCore_Base)
 set_source_files_properties(FEXUnixLib.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/generated") # git_version.h

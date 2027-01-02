@@ -181,7 +181,7 @@ if [[ $which == mine ]]; then hang_check; fi
 # so it has to agree with hardware-tso. Mach9's smoke test runs under switch as smoke-default.
 # On Depot's M4 0 to 3 of the child's protects land inside a compile with keep, and with none the
 # program fails, having checked nothing: 8 of 20 runs (jdrly/gw2-on-mac#673)
-GW2_TEST_AGAIN='wine-build smoke test: x86_64 cross_process_protect failed, line 2455: no protect of the child ran inside a call' \
+GW2_TEST_AGAIN='wine-build smoke test: x86_64 cross_process_protect failed, line 3043: no protect of the child ran inside a call' \
   check smoke-tso-keep-smcchecks-full mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep FEX_SMCCHECKS=full
 check smoke-tso-keep-log mine 160 fex.exe "$smoke" FEX_HARDWARETSOSYSCALLS=keep FEX_SILENTLOG=0 WINEDEBUG=
 if [[ $which == mine ]]; then report tso-keep smoke-tso-keep-log '*FEX: Keeping hardware TSO across syscalls*'; fi
@@ -776,8 +776,9 @@ ship=(FEX_HARDWARETSOSYSCALLS=keep $cfgfoldon FEX_TRUSTREADONLYDATA=1 FEX_SCALAR
   FEX_EXITFPCRCHECK=afp $foldout $skipret
   $abiout FEX_LOOKUPCACHEUNMARKFIRST=1 $bell FEX_INLINECALLS_SMALL=16 FEX_INLINECALLS_FALLTHROUGH=1 $retelide
   $memcpytailon $bittestout $copypropon FEX_TIGHT_CAS=1 $icacheon $suspfreeon)
-# Mach9's smoke test wants to see three code buffers as FEX grows them to 128 MB, so here they start at 16
-check smoke-default-ship mine 160 fex.exe "$smoke" $ship FEX_INITIALCODEBUFFERMB=16
+# Mach9's smoke test wants to see three code buffers as FEX grows them to 128 MB, so here they start at 16.
+# A suspend without a poll can stop a thread where suspend_entry doesn't expect it, hence fexnopoll.exe.
+check smoke-default-ship mine 160 fexnopoll.exe "$smoke" $ship FEX_INITIALCODEBUFFERMB=16
 check tsoqueue-ship mine 150 tsoqueue.exe 'gw2 test tsoqueue: passed' $ship
 check singlestep-ship mine 60 singlestep.exe 'gw2 test singlestep: passed' $ship
 check entryfault-ship mine 120 entryfault.exe "$entryfault" $ship

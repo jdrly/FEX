@@ -29,8 +29,8 @@ void SetupHooks(HMODULE ntdll) {
 }
 
 // Wine extension to MemExtendedParameterAttributeFlags (see Wine's winternl.h): on hosts that refuse
-// RWX mappings, back the allocation with per-thread W^X JIT memory (MAP_JIT on macOS) instead of
-// flipping page protections on faults. Every write must be inside a FEXCore::Allocator::ScopedJITWrite.
+// RWX mappings, back the allocation with JIT memory (MAP_JIT on macOS, per-thread W^X where the host
+// supports that) instead of flipping page protections on faults. Every write must be inside a FEXCore::Allocator::ScopedJITWrite.
 constexpr ULONG MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT = 0x80000000;
 
 static void* AllocateJIT(size_t Size) {
@@ -45,6 +45,6 @@ static void* AllocateJIT(size_t Size) {
 
 void EnableJITWriteProtect() {
   FEXCore::Allocator::SetJITHooks(UnixLib::JITWriteProtect, AllocateJIT);
-  LogMan::Msg::IFmt("FEX: Using per-thread W^X JIT code memory");
+  LogMan::Msg::IFmt("FEX: Using MAP_JIT code memory");
 }
 } // namespace FEX::Windows::Allocator

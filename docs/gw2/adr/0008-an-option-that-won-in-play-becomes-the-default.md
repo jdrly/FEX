@@ -59,6 +59,15 @@ need the block find it from the host PC.
   `l1lookup.exe`'s on case runs with nothing set.
 - The other options stay as ADR 0002 has them.
 
+## Since Mach9 v0.9.2
+
+Mach9 v0.9.2's FEX needs the running block's header in two more places, and with
+`FEX_ENTRYHEADERLOOKUP` both find the block from the host PC. A return into a dropped block
+(`b7caaeb0f`) traps on the instruction before an entry point, and the engine takes the header's
+address from the entry's own code, which the option leaves out. A split atomic that writes to its
+own block's code (`b2f886051`) restarts the block, so the handler stores the header before it does
+the write.
+
 ## Alternatives I rejected
 
 - **A rule for `Gw2-64.exe` in release builds too.** It would keep Steam and the launcher on the

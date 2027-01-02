@@ -106,9 +106,9 @@ same "the engine with my Wine's ntdll.so is in that lane only" <(grep '^mine-apf
 same "it has Mach9's smoke program in both modes and with the log, and the log tsocalls.exe's checks read" \
   <(grep ' fex\.exe' "$tmp/fast" | cut -d' ' -f1) \
   <(print -l mine/smoke-default mine/smoke-log mine/smoke-smcchecks-full mine/smoke-tso-keep-log)
-same "it has a case of every program but hang.exe and tsoqueue.exe" \
+same "it has a case of every program but fexnopoll.exe, hang.exe and tsoqueue.exe" \
   <(LC_ALL=C comm -13 <(cut -d' ' -f2 "$tmp/fast" | LC_ALL=C sort -u) <(cut -d' ' -f2 "$tmp/full" | LC_ALL=C sort -u)) \
-  <(print -l hang.exe tsoqueue.exe)
+  <(print -l fexnopoll.exe hang.exe tsoqueue.exe)
 
 # a touched switch brings every case that sets it, and no other
 for name in $touched; do

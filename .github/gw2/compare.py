@@ -362,7 +362,6 @@ ENGINE_MACHO_IMPORTS = {
     "mmap",
     "munmap",
     "pthread_jit_write_protect_np",
-    "pthread_jit_write_protect_supported_np",
     "shm_open",
     "shm_unlink",
     "thread_set_x86_64_compat",

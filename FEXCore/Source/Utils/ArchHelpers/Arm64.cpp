@@ -181,6 +181,21 @@ void SetSupportsLSE(bool Supported) {
   HostSupportsLSE.store(Supported, std::memory_order_relaxed);
 }
 
+void ProbeWrite(uint64_t Addr) {
+  if (HostSupportsLSE.load(std::memory_order_relaxed)) {
+    // A single instruction, as in StoreCAS: another thread can store to the bytes next to this one all the time. Not a
+    // compare-and-swap, which only writes if the value matches.
+    uint32_t Old;
+    asm volatile(".arch_extension lse\n"
+                 "ldsetalb wzr, %w[Old], [%[Addr]]"
+                 : [Old] "=r"(Old)
+                 : [Addr] "r"(Addr)
+                 : "memory");
+  } else {
+    std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t*>(Addr)).fetch_or(0);
+  }
+}
+
 /**
  * @brief Compare-and-swap with LSE, for hosts that have it.
  *
@@ -1992,6 +2007,41 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
   return NumInstructionsToSkip * 4;
 }
 
+std::optional<UnalignedOperand> GetUnalignedOperand(uint32_t Instr, const uint64_t* GPRs, bool IsJIT) {
+  const uint64_t Address = GPRs[GetRnReg(Instr)];
+  const uint32_t Size = 1U << (Instr >> 30);
+  const uint32_t PairSize = (Instr & (1U << 30)) ? 16 : 8;
+
+  if ((Instr & CASPAL_MASK) == CASPAL_INST) {
+    return UnalignedOperand {Address, PairSize, true};
+  } else if ((Instr & CASAL_MASK) == CASAL_INST) {
+    return UnalignedOperand {Address, Size, true};
+  } else if ((Instr & LDAXR_MASK) == LDAXR_INST) {
+    // The JIT only has these in its read-modify-write loops, which are handled as a whole
+    return UnalignedOperand {Address, Size, IsJIT};
+  } else if (IsJIT && (Instr & LDAXP_MASK) == LDAXP_INST) {
+    // Only those of 32-bit pairs are read-modify-write loops
+    return UnalignedOperand {Address, PairSize, PairSize == 8};
+  } else if ((Instr & LDAXR_MASK) == LDAR_INST || (Instr & LDAXR_MASK) == LDAPR_INST) {
+    // This mask has a partial overlap with ATOMIC_MEM_INST so we need to check this first.
+    return IsJIT ? std::nullopt : std::optional(UnalignedOperand {Address, Size, false});
+  } else if ((Instr & ATOMIC_MEM_MASK) == ATOMIC_MEM_INST) {
+    return UnalignedOperand {Address, Size, true};
+  }
+
+  if (IsJIT) {
+    return std::nullopt;
+  }
+
+  if ((Instr & LDAXR_MASK) == STLR_INST || (Instr & STLXR_MASK) == STLXR_INST) {
+    return UnalignedOperand {Address, Size, true};
+  } else if ((Instr & RCPC2_MASK) == LDAPUR_INST || (Instr & RCPC2_MASK) == STLUR_INST) {
+    const int32_t Offset = static_cast<int32_t>(Instr) << 11 >> 23;
+    return UnalignedOperand {Address + Offset, Size, (Instr & RCPC2_MASK) == STLUR_INST};
+  }
+  return std::nullopt;
+}
+
 [[nodiscard]]
 std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType,
                                              uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT) {
@@ -2320,5 +2370,41 @@ uint64_t FaultSafeCopyResumePC(uint64_t ProgramCounter) {
   return 0;
 }
 
+bool HandleSuspendInterrupt(uint64_t& ProgramCounter) {
+  const auto* Insts = reinterpret_cast<const uint32_t*>(ProgramCounter);
+  if (Insts[0] == ENTRY_SUSPEND_INST) {
+    // The offset is the low 26 bits of the branch, in instructions
+    ProgramCounter += 4 + (static_cast<int32_t>(Insts[1] << 6) >> 4);
+    return true;
+  }
+  return Insts[0] == SUSPEND_INST;
+}
+
+bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t ProgramCounter) {
+  const auto* Insts = reinterpret_cast<const uint32_t*>(ProgramCounter);
+  // The block can have been mapped again since the exception, and a NOP never raises one
+  if (const auto Inst = __atomic_load_n(Insts, __ATOMIC_RELAXED); Inst != DROPPED_RETURN_TARGET_INST && Inst != RETURN_TARGET_INST) {
+    return false;
+  }
+
+  if (Thread->CPUBackend->EntryHeaderLookup) {
+    // The entry point has no address of the header, as the frontend finds the block by ProgramCounter
+    return true;
+  }
+
+  // The entry point begins with the address of the block's header: an ADR, or an ADRP and possibly an ADD, see LongAddressGen
+  ProgramCounter += 4;
+  const uint32_t Address = Insts[1];
+  const int64_t Offset = static_cast<int32_t>(((Address >> 5) & 0x7'FFFF) << 13 | ((Address >> 29) & 0b11) << 11) >> 11;
+  uint64_t Header = ProgramCounter + Offset;
+  if (Address >> 31) {
+    Header = (ProgramCounter & ~0xFFFULL) + Offset * 4096;
+    if ((Insts[2] & 0xFFC0'0000) == 0x9100'0000) {
+      Header += (Insts[2] >> 10) & 0xFFF;
+    }
+  }
+  Thread->CurrentFrame->State.InlineJITBlockHeader = Header;
+  return true;
+}
 
 } // namespace FEXCore::ArchHelpers::Arm64

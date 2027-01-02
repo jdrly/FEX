@@ -125,7 +125,7 @@ uint64_t FindExport(uint64_t Base, std::string_view Name) {
 }
 } // namespace
 
-// The first hash is Mach9 v0.9.0's. A second one is another build of the same C code: Mach9 v0.8.1's ntdll or my d3dx9.
+// The first hash is Mach9 v0.9.2's. A second one is another build of the same C code: Mach9 v0.9.0's ntdll or my d3dx9.
 // kernel32 and vcruntime140 forward or jump to these for the names that aren't here. _wcsicmp and _stricmp only set an
 // argument and jump to the code of their _l and _strnicmp_l, and sinf and cosf call musl's __cosdf, __sindf and __rem_pio2f.
 std::span<const NativeLeaves::Export> NativeLeaves::EngineExports() {
@@ -151,8 +151,8 @@ std::span<const NativeLeaves::Export> NativeLeaves::EngineExports() {
     {"ucrtbase.dll", "cosf", NativeLeaf_cosf, true, 476, {0xE569E675CF0F9ACF}, {0x56CC, 604}},
     {"d3dx9_43.dll", "D3DXMatrixMultiply", NativeLeaf_D3DXMatrixMultiply, true, 752, {0x05E1E169DD4A2A9D, 0x02531697193EAA5D}},
     {"d3dx9_43.dll", "D3DXVec3TransformCoord", NativeLeaf_D3DXVec3TransformCoord, true, 244, {0x62C6EB25BEF947E6, 0x4330CF3FA0E63FBA}},
-    {"ntdll.dll", "RtlEnterCriticalSection", NativeLeaf_EnterCriticalSection, true, 340, {0x93CE84EA87675C5C, 0x69358FF5023C3C22}},
-    {"ntdll.dll", "RtlLeaveCriticalSection", NativeLeaf_LeaveCriticalSection, true, 256, {0x4BDB76F05ED3E3F1, 0x01B20C1BFD2CBDF0}},
+    {"ntdll.dll", "RtlEnterCriticalSection", NativeLeaf_EnterCriticalSection, true, 340, {0x2C6DD16DC5ED8932, 0x93CE84EA87675C5C}},
+    {"ntdll.dll", "RtlLeaveCriticalSection", NativeLeaf_LeaveCriticalSection, true, 256, {0x33F0CCEE0F03029C, 0x4BDB76F05ED3E3F1}},
   };
   return Exports;
 }

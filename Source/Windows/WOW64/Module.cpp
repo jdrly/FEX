@@ -40,6 +40,7 @@ $end_info$
 #include "Common/Config.h"
 #include "Common/Exception.h"
 #include "Common/TSOHandlerConfig.h"
+#include "Common/UnalignedAccess.h"
 #include "Common/ImageTracker.h"
 #include "Common/InvalidationTracker.h"
 #include "Common/Threads.h"
@@ -128,6 +129,9 @@ struct FrontendThreadData {
   bool HoldsCodeLock {};
   FEX::Windows::InvalidationTracker::FaultRetry LastFetchRetry {};
   FEX::Windows::InvalidationTracker::FaultRetry LastWriteRetry {};
+  FEX::Windows::UnalignedAccess UnalignedAccess {};
+  // For the thread that terminates this one
+  void* Heap {FEX::Windows::GetThreadHeap()};
   FEX::Windows::X87Context::Copy X87Registers {};
   // The untracked write of an NtWriteVirtualMemory in progress, see __wine_notify_memory_write
   bool InUntrackedWrite {};
@@ -732,14 +736,15 @@ WOW64_CONTEXT* ReconstructWowContext(CONTEXT* Context) {
 
 static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
 
-bool HandleUnalignedAccess(CONTEXT* Context) {
+// If the access faults, Exception becomes the exception to raise for it, see UnalignedAccess::Handle
+bool HandleUnalignedAccess(CONTEXT* Context, EXCEPTION_RECORD& Exception) {
   auto Thread = GetTLS().ThreadState();
   if (!Thread->CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) {
     return false;
   }
 
-  const auto Result =
-    FEXCore::ArchHelpers::Arm64::HandleUnalignedAccess(Thread, HandlerConfig->GetUnalignedHandlerType(), Context->Pc, &Context->X0);
+  const auto Result = GetFrontendThreadData(Thread)->UnalignedAccess.Handle(*CTX, Thread, HandlerConfig->GetUnalignedHandlerType(),
+                                                                            Context->Pc, &Context->X0, true, Exception);
   Context->Pc += Result.value_or(0);
   return Result.has_value();
 }
@@ -774,8 +779,7 @@ static void ResumeAtLoopTop(CONTEXT* Context, bool SingleInst) {
 }
 
 bool HandleSuspendInterrupt(CONTEXT* Context) {
-  static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
-  if (*reinterpret_cast<uint32_t*>(Context->Pc) != SuspendTrapMagic) {
+  if (!FEXCore::ArchHelpers::Arm64::HandleSuspendInterrupt(Context->Pc)) {
     return false;
   }
 
@@ -893,7 +897,24 @@ class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::A
 public:
   WowSyscallHandler() = default;
 
+  static bool IsAt(const FEXCore::Core::CpuStateFrame* Frame, const void* BridgeInstr) {
+    return Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstr));
+  }
+
   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
+    const bool IsUnixCall = IsAt(Frame, BridgeInstrs::UnixCall);
+    if (!IsUnixCall && !IsAt(Frame, BridgeInstrs::Syscall)) [[unlikely]] {
+      // An INT 2Eh of the program's own, which is no system call in 32-bit code: Windows raises an illegal instruction
+      // exception at it. The JIT can't tell the two apart, as a block from the disk cache can be used at any address
+      // that has the same code.
+      Frame->SynchronousFaultData = {
+        .FaultToTopAndGeneratedException = true,
+        .Signal = FEXCore::Core::FAULT_SIGILL,
+        .TrapNo = FEXCore::X86State::X86_TRAPNO_UD,
+      };
+      Exception::SynchronousExceptionHandler(CTX.get(), Frame);
+    }
+
     const uint32_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
     uint32_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
     uint32_t ReturnRAX = 0;
@@ -901,7 +922,7 @@ public:
     // Native code may change FPCR before the thread enters the JIT again, see RestoreGuestFPCR.
     Context::SaveGuestFPCR(Frame->Thread, Context::ReadFPCR());
 
-    if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::UnixCall))) {
+    if (IsUnixCall) {
       struct StackLayout {
         unixlib_handle_t Handle;
         UINT32 ID;
@@ -918,7 +939,7 @@ public:
       Context::LockJITContext();
       ProcessCrossProcessWork();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
-    } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+    } else {
       const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
 
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
@@ -1285,13 +1306,16 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
   bool Self = ThreadTID == GetCurrentThreadId();
   // Set for a thread that another process has terminated. It can still be ending, or its TEB belong to a new thread by now.
   bool Ended = false;
+  // Set for another thread that is stopped until it is killed
+  bool Stopped = false;
   if (!Self) {
     CONTEXT TmpContext;
     // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
-    Ended = RtlWow64SuspendThread(*ThreadDup, NULL) == STATUS_ACCESS_DENIED;
+    const NTSTATUS SuspendStatus = RtlWow64SuspendThread(*ThreadDup, NULL);
+    Ended = SuspendStatus == STATUS_ACCESS_DENIED;
     // This will wait for the thread to be suspended
     TmpContext.ContextFlags = CONTEXT_CONTROL;
-    NtGetContextThread(*ThreadDup, &TmpContext);
+    Stopped = NT_SUCCESS(NtGetContextThread(*ThreadDup, &TmpContext)) && NT_SUCCESS(SuspendStatus);
 
     // The target may be terminating the process, which it claimed before taking any FEX lock. It kills this thread, so
     // let it go on and wait for that, and try again if the termination fails.
@@ -1374,6 +1398,7 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
     if (const auto* FrontendData = GetFrontendThreadData(ThreadState); FrontendData->InUntrackedWrite) {
       InvalidationTracker->EndUntrackedWrite(FrontendData->UntrackedWriteAddress, FrontendData->UntrackedWriteSize);
     }
+    void* const Heap = GetFrontendThreadData(ThreadState)->Heap;
     delete GetFrontendThreadData(ThreadState);
 
     // GDT and LDT are mirrored, only free one.
@@ -1381,6 +1406,9 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
 
     FEX::Windows::CallRetStack::DestroyThread(ThreadState);
     CTX->DestroyThread(ThreadState);
+    if (Stopped) {
+      FEX::Windows::ReleaseStoppedThreadHeap(Heap);
+    }
   }
   if (Self) {
     FEX::Windows::DeinitCRTThread();
@@ -1482,10 +1510,17 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     std::scoped_lock Lock(ThreadCreationMutex);
     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
     auto* FrontendData = GetFrontendThreadData(Thread);
-    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
+    if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress, FEX::Windows::IsWriteAccessViolation(*Exception),
+                                                      FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
+      // The write of a split atomic comes from FEX's emulation of it, not from the JIT
+      const bool InAtomic = FrontendData && FrontendData->UnalignedAccess.IsProbing();
       CTX->SyncCurrentBlock(Thread, Context->Pc);
-      if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+      const bool InlineSMC = (InAtomic || CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+                             CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      if (InlineSMC && InAtomic) {
+        LogMan::Msg::DFmt("Handled inline self-modifying code of a split atomic: fault: {:X}", FaultAddress);
+        FrontendData->UnalignedAccess.RestartBlock(Context->Pc, Context->Sp);
+      } else if (InlineSMC) {
         Context::ReconstructThreadState(Context);
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                           Thread->CurrentFrame->State.rip, FaultAddress);
@@ -1504,9 +1539,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     NtTerminateProcess(NtCurrentProcess(), 0x42);
   }
 
+  if (auto* FrontendData = GetFrontendThreadData(Thread);
+      FrontendData && FrontendData->UnalignedAccess.HandleFault(*Exception, Context->Pc, Context->Sp)) {
+    return true;
+  }
+
   if (!IsAddressInJit(Context->Pc)) {
-    // A fault in the emulation of a split lock comes here too, and the guest doesn't have to come back to it
-    CTX->AbandonSplitLock();
     return false;
   }
 
@@ -1515,10 +1553,27 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     return true;
   }
 
-  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
-  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Context::HandleUnalignedAccess(Context)) {
-    LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
+  if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && FEXCore::ArchHelpers::Arm64::HandleDroppedReturnTarget(Thread, Context->Pc)) {
+    Context::ReconstructThreadState(Context);
+    LogMan::Msg::DFmt("Returned to a dropped block: pc: {:X} rip: {:X}", Context->Pc, Thread->CurrentFrame->State.rip);
+    // The callers of the block were often dropped with it, and each return to one would take an exception
+    FEX::Windows::CallRetStack::Reset(Thread);
+    Context::ResumeAtLoopTop(Context, false);
     return true;
+  }
+
+  FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
+  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
+    if (Context::HandleUnalignedAccess(Context, *Exception)) {
+      LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", Context->Pc);
+      return true;
+    }
+    if (GetFrontendThreadData(Thread)->UnalignedAccess.RestartsBlock()) {
+      // Inline self-modifying code, as for a store of the JIT above
+      Context::ReconstructThreadState(Context);
+      Context::ResumeAtLoopTop(Context, true);
+      return true;
+    }
   }
 
   LogMan::Msg::DFmt("Reconstructing context");
@@ -1579,14 +1634,11 @@ void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
-void BTCpuFlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+// Wine calls this with a null range, once it had no room for the work of another process
+void BTCpuFlushInstructionCacheHeavy(const void*, SIZE_T) {
   ScopedSyscallCallback Callback;
   std::scoped_lock Lock(ThreadCreationMutex);
-  // Wine flushes everything without a range when it dropped queued work, see ProcessCrossProcessWork
-  if (!Address && !Size) {
-    InvalidationTracker->HandleCrossProcessWorkLost();
-  }
-  InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
+  InvalidationTracker->HandleLostWork();
 }
 
 void __wine_fix_memory_info(MEMORY_BASIC_INFORMATION* Info) {

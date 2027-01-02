@@ -29,6 +29,6 @@ inline constexpr uintptr_t HighestFEXAddress = 0x7fef'ffff'ffff;
 
 void SetupHooks(HMODULE ntdll);
 
-// Backs JIT code buffers with per-thread W^X memory; the host must support it (see UnixLib).
+// Backs JIT code buffers with MAP_JIT memory; the host must support it (see UnixLib).
 void EnableJITWriteProtect();
 }

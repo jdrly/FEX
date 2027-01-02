@@ -7,7 +7,8 @@
 #
 # <engine wine> is the release tarball's wine/; <my wine> a copy with my libarm64ecfex.dll (also
 # as xtajit64.dll) and libarm64ecfex.so. <tests dir> holds the programs: fex.exe (Mach9's
-# smoke/fex.c), <name>.exe for each tests/gw2/<name>.c, and fexstats (tests/gw2/native). The
+# smoke/fex.c), fexnopoll.exe (the same for FEX_SUSPENDWITHOUTPOLL, see fex.zsh), <name>.exe for
+# each tests/gw2/<name>.c, and fexstats (tests/gw2/native). The
 # versions are what the FEX that ran has to say: git describe of the engine's commit and of mine.
 #
 # cases.zsh is a list of calls to the four functions below, one line per case, run in order:

@@ -44,8 +44,6 @@ public:
   void HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot, bool CodeLockHeld = false);
   // The same for a protect or commit that another process made and queued for this one, see ProcessCrossProcessWork
   void HandleCrossProcessProtectNotification(uint64_t Address, uint64_t Size, ULONG Prot);
-  // Called when Wine dropped queued work, which it does when the list was full
-  void HandleCrossProcessWorkLost();
   void HandleProcessExecuteFlagsChange(ULONG Flags);
   void HandleImageMap(std::string_view Name, uint64_t Address);
   struct InvalidateContainingSectionResult {
@@ -57,6 +55,11 @@ public:
   // InvalidateContainingSection before it. Ends the range that call kept out of the intervals, if it found a section.
   void FinishSectionUnmap();
   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, bool CodeLockHeld = false);
+  // Called when work that other processes queued for this one was lost. It can be any change of any page, so this drops all
+  // code and what is known of the pages, which the next compile asks Wine about again. The pages the guest can still
+  // write and execute stay in RWXIntervals, as Wine reports the trap's protection for one that is trapped. Called with
+  // ThreadCreationMutex held, in a state where the hooks are not called for FEX's syscalls.
+  void HandleLostWork();
   // Called after a successful free syscall, with the range it reported
   void HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld);
 
@@ -93,8 +96,10 @@ public:
   // Makes a page FEX trapped writable again after a write fault. A page whose writes keep faulting, see CountWriteFault,
   // isn't trapped again: code compiled from it checks its instructions instead. Returns whether the store runs again. That
   // is also the case where another thread made the page writable, and no longer executable, between the store and here.
-  // LastRetry is per thread, null before the thread has one. Called with ThreadCreationMutex held.
-  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress, FaultRetry* LastRetry);
+  // That takes a query of the page, which only a write needs. LastRetry is per thread, null before the thread has one.
+  // Called with ThreadCreationMutex held.
+  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress, bool IsWrite,
+                                FaultRetry* LastRetry);
 
   // Invalidates code in the input interval and unprotects any RWX intervals in it, which code compiled from it then
   // leaves writable until EndUntrackedWrite. If false is returned there was nothing to unprotect and no write to end.
@@ -191,10 +196,6 @@ private:
   // exclusively, or held shared and TrappedIntervalsLock held.
   FEXCore::IntervalList<uint64_t> TrappedIntervals;
   std::mutex TrappedIntervalsLock;
-  // The pages FEX trapped that another process then gave another protection, which a protect of that process to
-  // read-only may give the trap's protection back, see HandleCrossProcessProtectNotification. Only queued work and the
-  // removals of TrappedIntervals change it, with IntervalsLock held exclusively; it has no lock of its own.
-  FEXCore::IntervalList<uint64_t> OtherProtectedIntervals;
   // Set once FEX trapped a page, so FixMemoryInfo has nothing to do before
   std::atomic<bool> AnyTrapped {false};
   const bool GuestQueriesFixed;

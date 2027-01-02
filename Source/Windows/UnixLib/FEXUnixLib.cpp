@@ -310,8 +310,11 @@ static NTSTATUS FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler(void* _Args) {
 #ifdef __APPLE__
 // Wine backs FEX's code buffers with MAP_JIT memory on macOS (MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT),
 // which is writable or executable per thread. FEX switches the calling thread around code writes.
+// Where pthread_jit_write_protect_supported_np() is false, MAP_JIT memory is writable and executable
+// at once and the switch does nothing. It is still the memory to use: Wine raises a program's write
+// exceptions (ProcessManageWritesToExecutableMemory) for any other.
 static NTSTATUS FEXUnixLib_JITWriteProtectSupportedHandler(void* _Args) {
-  return pthread_jit_write_protect_supported_np() ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS FEXUnixLib_JITWriteProtectHandler(void* _Args) {

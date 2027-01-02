@@ -37,9 +37,70 @@ FEX_DEFAULT_VISIBILITY std::optional<int32_t> HandleUnalignedAccess(
   FEXCore::Core::InternalThreadState* Thread, UnalignedHandlerType HandleType, uintptr_t ProgramCounter, uint64_t* GPRs, bool IsJIT = true);
 
 /**
- * @brief Whether HandleUnalignedAccess can use the atomics of ARMv8.1 LSE. It does not until this is called.
+ * @brief The instructions that the JIT runs on Windows when the thread has to suspend.
+ *
+ * SUSPEND_INST is where the check is. ENTRY_SUSPEND_INST is that of an entry point, at the end of the unit, with a branch
+ * back to the check behind it.
+ */
+constexpr uint32_t SUSPEND_INST = 0xD4395FC0;       // brk #0xCAFE
+constexpr uint32_t ENTRY_SUSPEND_INST = 0xD4395FA0; // brk #0xCAFD
+
+/**
+ * @brief Handles an illegal instruction exception in JIT code or the dispatcher that comes from a suspend check.
+ *
+ * Changes ProgramCounter to the check, as the guest state is reconstructed from the host address. The registers are those
+ * of a thread there. The frontend then suspends the thread and resumes at the top of the dispatcher loop.
+ *
+ * @return false if the exception is another one.
+ */
+FEX_DEFAULT_VISIBILITY bool HandleSuspendInterrupt(uint64_t& ProgramCounter);
+
+/**
+ * @brief The instruction before each entry point of a block, on Windows. Only a return by the call-return stack runs it.
+ *
+ * It is a NOP, and a BRK while the block is dropped. The architecture allows to change one into the other while other
+ * threads run it.
+ */
+constexpr uint32_t RETURN_TARGET_INST = 0xD503201F;         // nop
+constexpr uint32_t DROPPED_RETURN_TARGET_INST = 0xD4395FE0; // brk #0xCAFF
+
+/**
+ * @brief Handles an illegal instruction exception in JIT code that comes from a return into a dropped block.
+ *
+ * Changes the thread's state to that of a thread at the entry point. The frontend then reconstructs the guest state from
+ * ProgramCounter and resumes at the top of the dispatcher loop. It can't do that from the entry point itself: where that
+ * has no code of its own, its address is that of the first guest instruction with code, which can be a later one.
+ *
+ * @return false if the exception is another one.
+ */
+FEX_DEFAULT_VISIBILITY bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t ProgramCounter);
+
+/**
+ * @brief The guest memory that HandleUnalignedAccess accesses itself for an instruction.
+ */
+struct UnalignedOperand {
+  uint64_t Address;
+  uint32_t Size;
+  /// False for a plain load. An atomic that stores depending on what it reads counts as a write, as on x86.
+  bool IsWrite;
+};
+
+/**
+ * @brief Returns the operand of the instruction, or nothing if HandleUnalignedAccess only patches it or doesn't handle it.
+ *
+ * Takes the same GPRs and IsJIT as HandleUnalignedAccess.
+ */
+FEX_DEFAULT_VISIBILITY std::optional<UnalignedOperand> GetUnalignedOperand(uint32_t Instr, const uint64_t* GPRs, bool IsJIT);
+
+/**
+ * @brief Whether HandleUnalignedAccess and ProbeWrite can use the atomics of ARMv8.1 LSE. They do not until this is called.
  */
 void SetSupportsLSE(bool Supported);
+
+/**
+ * @brief Faults as a write if the byte can't be written, and doesn't change it.
+ */
+FEX_DEFAULT_VISIBILITY void ProbeWrite(uint64_t Addr);
 
 /**
  * @brief Copies Size bytes from Src to Dst, for reads of memory that can go away at any moment, such as guest code.

@@ -8,6 +8,9 @@ desc: Glues Frontend, OpDispatcher and IR Opts & Compilation, LookupCache, Dispa
 $end_info$
 */
 
+// For XXH3_state_t
+#define XXH_STATIC_LINKING_ONLY
+
 #include <cstdint>
 #ifdef ZYDIS_DISASSEMBLER
 #include <Zydis/Zydis.h>
@@ -72,6 +75,7 @@ $end_info$
 #include <functional>
 #include <mutex>
 #include <queue>
+#include <ranges>
 #include <shared_mutex>
 #include <signal.h>
 #include <stdio.h>
@@ -633,8 +637,10 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
   }
 
   Out.BlockBegin = BlockBegin;
+  // Behind the words that never run, see EmitJITCode
+  constexpr size_t Padding = CPU::CPUBackend::NumPaddingWords;
   Out.CodeBegin = BlockBegin + sizeof(CPU::CPUBackend::JITCodeHeader) +
-                  ((Thread->CPUBackend && Thread->CPUBackend->EntryHeaderLookup) ? 4 : 0);
+                  sizeof(uint32_t) * (Padding ? Padding : Thread->CPUBackend->EntryHeaderLookup);
   Out.CodeOnlyEnd = BlockBegin + static_cast<uint64_t>(CodeOnlyEndInsts) * 4;
   Out.SubblocksEnd = BlockBegin + static_cast<uint64_t>(SubblocksEndInsts) * 4;
   Out.JumpThunksBegin = BlockBegin + static_cast<uint64_t>(JumpThunksBeginInsts) * 4;
@@ -1438,6 +1444,131 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
   }
 }
 
+bool ContextImpl::CanKeepBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t MaxInst) const {
+  const auto& State = Thread->CurrentFrame->State;
+  return MaxInst == 0 && !State.flags[X86State::RFLAG_TF_RAW_LOC] && !State.Dr7 && !AreMonoHacksActive() &&
+         !HasCustomIRHandlers.load(std::memory_order_relaxed) && !CodeCache.IsGeneratingCache;
+}
+
+uintptr_t ContextImpl::MapKeptBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP) {
+  auto* Shared = Thread->LookupCache->Shared;
+  // Only a compile moves the thread to the latest code buffer, and the old one lives as long as a thread uses it
+  if (GetLatest()->LookupCache.get() != Shared) {
+    return 0;
+  }
+
+  fextl::vector<fextl::shared_ptr<const KeptBlock>> Variants;
+  {
+    auto lk = Shared->AcquireReadLock();
+    if (const auto It = Shared->KeptBlocks.find(GuestRIP); It != Shared->KeptBlocks.end()) {
+      Variants = It->second.Blocks;
+    }
+  }
+
+  // Fault-safe for the reason Decoder::FetchInstBytes is
+  const auto CodeUnchanged = [](const KeptBlock& Block) {
+    XXH3_state_t Hash;
+    XXH3_128bits_reset(&Hash);
+    std::array<uint8_t, 512> Bytes;
+    for (auto [Address, Size] : Block.Code) {
+      while (Size) {
+        const auto Part = std::min<uint64_t>(Size, Bytes.size());
+        if (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Bytes.data(), reinterpret_cast<const void*>(Address), Part) != Part) {
+          return false;
+        }
+        XXH3_128bits_update(&Hash, Bytes.data(), Part);
+        Address += Part;
+        Size -= Part;
+      }
+    }
+    return XXH128_isEqual(XXH3_128bits_digest(&Hash), Block.CodeHash) != 0;
+  };
+
+  // Whether a compile would find the ranges as the block's did. Asked before any read, as a compile does: a read of a
+  // guard page uses up the guard, and the guest would never get its exception.
+  const auto RangesUnchanged = [&](const KeptBlock& Block) {
+    bool Writable = false;
+    for (const auto& [Address, Size] : Block.Code) {
+      for (auto Next = Address; Next < Address + Size;) {
+        const auto Range = SyscallHandler->QueryGuestExecutableRange(Thread, Next);
+        if (!Range.Size || Range.ValidateCode) {
+          return false;
+        }
+        Writable |= Range.Writable;
+        Next = std::min(Range.Base + Range.Size, (Next & FEXCore::Utils::FEX_PAGE_MASK) + FEXCore::Utils::FEX_PAGE_SIZE);
+      }
+    }
+    return Writable == Block.InWritableRange;
+  };
+
+  for (auto& Block : Variants) {
+    if (!RangesUnchanged(*Block) || !CodeUnchanged(*Block)) {
+      continue;
+    }
+
+    const auto Addresses = Block->EntryPoints | std::views::keys;
+    for (auto CodePage : Block->CodePages) {
+      Thread->LookupCache->AddBlockExecutableRange(
+        Thread, Addresses, CodePage, FEXCore::Utils::FEX_PAGE_SIZE,
+        [&] { SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE); }, true);
+    }
+    // Now that writes fault. After a write in between, the compile that follows reads the code from the trapped pages.
+    if (!CodeUnchanged(*Block)) {
+      return 0;
+    }
+
+    {
+      auto lk = Shared->AcquireWriteLock();
+      FEXCore::Allocator::ScopedJITWrite JITWrite;
+      fextl::vector<uint64_t> ReturnTargets;
+      for (const auto& [_, Host] : Block->EntryPoints) {
+        CPU::SetReturnTargetDropped(reinterpret_cast<uintptr_t>(Host), false);
+        ReturnTargets.push_back(reinterpret_cast<uintptr_t>(Host));
+      }
+      CPU::FlushReturnTargets(ReturnTargets);
+    }
+
+    uintptr_t HostCode {};
+    for (const auto& [Address, Host] : Block->EntryPoints) {
+      Thread->LookupCache->AddBlockMapping(Thread, Address, Block->CodePages, Host);
+      if (Address == GuestRIP) {
+        HostCode = reinterpret_cast<uintptr_t>(Host);
+      }
+    }
+    auto lk = Shared->AcquireWriteLock();
+    Shared->KeepBlock(GuestRIP, std::move(Block), true, lk);
+    return HostCode;
+  }
+  return 0;
+}
+
+void ContextImpl::KeepBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP,
+                            const CPU::CPUBackend::CompiledCode& CompiledCode, fextl::vector<uint64_t> CodePages) {
+  auto Code = Thread->FrontendDecoder->GetDecodedCode();
+  if (!Code || CompiledCode.HasECExit) {
+    return;
+  }
+
+  auto Block = fextl::make_shared<KeptBlock>(KeptBlock {
+    .EntryPoints = {CompiledCode.EntryPoints.begin(), CompiledCode.EntryPoints.end()},
+    .CodePages = std::move(CodePages),
+    .Code = std::move(Code->Ranges),
+    .CodeHash = XXH3_128bits(Code->Bytes.data(), Code->Bytes.size()),
+    .InWritableRange = Thread->FrontendDecoder->GetDecodedBlockInfo()->InWritableRange,
+  });
+  auto lk = Thread->LookupCache->AcquireWriteLock();
+  Thread->LookupCache->Shared->KeepBlock(GuestRIP, std::move(Block), false, lk);
+}
+
+void ContextImpl::ClearKeptBlocks() {
+  std::scoped_lock lk {CodeBufferListLock};
+  for (auto& Buffer : CodeBufferList) {
+    if (auto Strong = Buffer.lock()) {
+      Strong->LookupCache->ClearKeptBlocks(Strong->LookupCache->AcquireWriteLock());
+    }
+  }
+}
+
 std::optional<uintptr_t>
 ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst, bool CheckWritableCode) {
   // Is the code in the cache?
@@ -1446,7 +1577,15 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
     return HostCode;
   }
 
-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+  // The last attempt isn't checked, so it can't tell what its block was made from
+  const bool KeepsBlock = CheckWritableCode && CanKeepBlock(Thread, MaxInst) && Thread->LookupCache->Shared->WantsKeptBlock(GuestRIP);
+  if (KeepsBlock) {
+    if (const auto HostCode = MapKeptBlock(Thread, GuestRIP)) {
+      return HostCode;
+    }
+  }
+
+  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, KeepsBlock);
 
   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
   std::optional<DiskCache::CodeHitData> Hit;
@@ -1619,6 +1758,9 @@ ContextImpl::TryCompileBlock(FEXCore::Core::InternalThreadState* Thread, uint64_
   // Insert to lookup cache
   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+  }
+  if (KeepsBlock && NeedsAddGuestCodeRanges && !HasConstantCodeCheck) {
+    KeepBlock(Thread, GuestRIP, CompiledCode, std::move(CodePages));
   }
 
   // Clear any relocations that might have been generated
@@ -1810,11 +1952,15 @@ void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRang
   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
   ForceTSOValidRanges.Insert(ValidRanges);
   ForceTSOInstructions.merge(std::move(Instructions));
+  ClearKeptBlocks();
 }
 
 void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
   LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 
+  if (ForceTSOValidRanges.Intersect({Address, Address + Size})) {
+    ClearKeptBlocks();
+  }
   ForceTSOValidRanges.Remove({Address, Address + Size});
   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
 }

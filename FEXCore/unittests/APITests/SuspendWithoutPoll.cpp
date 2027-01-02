@@ -20,6 +20,7 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/LogManager.h>
 
 #include <aarch64/disasm-aarch64.h>
@@ -429,12 +430,17 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
       FEXCore::Context::Context::SuspendBlockInfo Info;
       REQUIRE(CTX->LookupSuspendBlockInfo(Thread, HostEntry, Info));
       CHECK(Info.IsAtSafePoint);
+#ifdef FEX_RETURN_TARGETS
+      // A thread can also stand at the instruction a return leads to
+      CHECK(Info.CodeBegin == HostEntry - 4);
+#else
       CHECK(Info.CodeBegin == HostEntry);
+#endif
       CHECK(Info.SubblocksEnd > Info.CodeBegin);
       CHECK(Info.JumpThunksBegin >= Info.SubblocksEnd);
       CHECK(Info.CodeOnlyEnd >= Info.JumpThunksBegin);
       REQUIRE(!Info.SafePoints.empty());
-      CHECK(Info.SafePoints.front() == HostEntry);
+      CHECK(Info.SafePoints.front() == Info.CodeBegin);
 
       // Every recorded SafePoint must be sorted, 4-byte aligned, inside [CodeBegin, SubblocksEnd),
       // and RestoreRIPFromHostPC must return a valid RIP inside the guest snippet.
@@ -717,8 +723,10 @@ TEST_CASE("LookupSuspendBlockInfo - a safe point resumes at its block's start wh
       CHECK(std::ranges::find(Snippet.BlockStarts, Info.SafePointRIP - Base) != Snippet.BlockStarts.end());
       if (Info.SafePointRIP == Base + Snippet.Block) {
         Resume = Info.SafePointRIP;
-        // A fault there is still the branch's, as the compare has no code
-        CHECK(CTX->RestoreRIPFromHostPC(Thread, SafePoint) == Base + Snippet.Branch);
+        // A fault there is still the branch's, as the compare has no code. A dropped block faults at the instruction before
+        // the entry point, and its caller's return has to run the compare.
+        const bool IsReturnTarget = *reinterpret_cast<const uint32_t*>(SafePoint) == ArchHelpers::Arm64::RETURN_TARGET_INST;
+        CHECK(CTX->RestoreRIPFromHostPC(Thread, SafePoint) == Base + (IsReturnTarget ? Snippet.Block : Snippet.Branch));
       }
     }
     REQUIRE(Resume != 0);
