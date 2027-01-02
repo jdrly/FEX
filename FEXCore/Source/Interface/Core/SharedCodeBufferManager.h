@@ -7,6 +7,8 @@ $end_info$
 */
 #pragma once
 
+#include "Interface/Core/HotColdSlab.h"
+
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
@@ -25,8 +27,10 @@ struct GuestToHostMap;
 namespace FEXCore::CPU {
 struct CodeBuffer {
   fextl::unique_ptr<GuestToHostMap> LookupCache;
+  // GW2 on Mac (jdrly/gw2-on-mac#745): with FEX_HOTCOLDSLAB, where the units go instead of one after the other
+  fextl::unique_ptr<HotColdSlab> Slab;
 
-  CodeBuffer(size_t Size, bool ShouldBeNamed);
+  CodeBuffer(size_t Size, bool ShouldBeNamed, bool SplitHotCold = false);
   CodeBuffer(const CodeBuffer&) = delete;
   CodeBuffer& operator=(const CodeBuffer&) = delete;
   CodeBuffer(CodeBuffer&& oth) = delete;
@@ -96,7 +100,8 @@ struct CodeBuffer {
   // With FEX_ENTRYHEADERLOOKUP the JIT stores no block header pointer at its entry points
   // (CPUState::InlineJITBlockHeader): the paths that need the block a host PC lies in (fault handling, RIP
   // reconstruction) find it here. Every block compiled into this buffer registers its start; FindBlock returns the
-  // last start at or below Address, or nullptr. The caller checks that Address lies within that block.
+  // last start at or below Address, or nullptr. The caller checks that Address lies within that block. With a Slab it is
+  // the block whose hot or cold code Address lies in.
   void RegisterBlock(const uint8_t* BlockBegin);
   const uint8_t* FindBlock(uintptr_t Address);
 
@@ -156,6 +161,10 @@ public:
   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
 
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+
+protected:
+  // Whether the code buffers have a HotColdSlab. Set before the first one is allocated.
+  bool SplitHotCold {};
 
 private:
   // Guards Latest, which any thread can read while another one replaces it

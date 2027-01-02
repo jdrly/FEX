@@ -1084,6 +1084,16 @@
           "Turns a forward branch around register moves of scalar SSE floats into fcsel, where both values are known to be zero",
           "above the element. At most two selects follow each other."
         ]
+      },
+      "HotColdSlab": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Keeps the code of guest blocks together in the code buffer: in each 1 MB it goes up from the start, and a unit's stubs",
+          "and literals go down from the end. The data about a unit goes to memory that isn't executable.",
+          "Does nothing with EntryHeaderLookup off, with the disk cache or with code caching."
+        ]
       }
     }
   },

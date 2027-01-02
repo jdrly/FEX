@@ -1497,40 +1497,6 @@ static bool StartSuspendXOL(const ThreadCPUArea CPUArea, FEXCore::Core::Internal
     return CompleteSafePointSuspend(CPUArea, Thread, NativeContext, TargetPC, false, 0);
   }
 
-  // Determine the executable region enclosing TargetPC without crossing into literal data.
-  uint64_t RegionBegin = BlockInfo.CodeBegin;
-  uint64_t RegionEnd = BlockInfo.SubblocksEnd;
-  if (TargetPC >= BlockInfo.JumpThunksBegin && TargetPC < BlockInfo.CodeOnlyEnd) {
-    // Out-of-line stubs with interleaved literal data: PendingIndirectSites (LookupLabel, ArmLabel + dc32,
-    // ThunkLabel + 24B ExitFunctionLinkData) and PendingJumpThunks (4 insns + 24B ExitFunctionLinkData).
-    // Execution only moves forward inside a stub; stop at the stub's terminating branch so RelocateWindow never
-    // reads trailing literal words.
-    RegionBegin = TargetPC;
-    RegionEnd = TargetPC;
-    const uint64_t Limit = std::min<uint64_t>(TargetPC + 80ULL, BlockInfo.CodeOnlyEnd);
-    while (RegionEnd < Limit) {
-      const uint32_t Insn = *reinterpret_cast<const uint32_t*>(RegionEnd);
-      RegionEnd += 4;
-      if (detail::IsBLR(Insn)) {
-        break;
-      }
-      if (detail::IsBR(Insn)) {
-        const uint8_t Rn = static_cast<uint8_t>((Insn >> 5) & 0x1FU);
-        // LookupLabel ends at `br TMP2` (x11); ThunkLabel / PendingJumpThunk only stop at `br TMP1` (x10) when
-        // started directly on it (an earlier `b l_DoLink` branches past `br TMP1` to `l_DoLink..blr TMP1`).
-        if (Rn != 10 || RegionEnd == TargetPC + 4) {
-          break;
-        }
-      }
-      if (RegionEnd == TargetPC + 4 && detail::IsB(Insn)) {
-        break;
-      }
-    }
-  } else if (TargetPC >= BlockInfo.SubblocksEnd && TargetPC < BlockInfo.JumpThunksBegin) {
-    RegionBegin = BlockInfo.SubblocksEnd;
-    RegionEnd = BlockInfo.JumpThunksBegin;
-  }
-
   if (!Data->SuspendScratchBuf) {
     Data->SuspendScratchBuf = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAllocJIT(kScratchBufferSize));
     if (!Data->SuspendScratchBuf) {
@@ -1541,7 +1507,8 @@ static bool StartSuspendXOL(const ThreadCPUArea CPUArea, FEXCore::Core::Internal
 
   uint64_t WinBegin {};
   uint64_t WinEnd {};
-  if (!ComputeWindow(TargetPC, RegionBegin, RegionEnd, BlockInfo.SafePoints, WinBegin, WinEnd)) {
+  const auto Region = FindRegion(TargetPC, BlockInfo);
+  if (!ComputeWindow(TargetPC, Region.Begin, Region.End, BlockInfo.SafePoints, WinBegin, WinEnd)) {
     return FallbackToTarget();
   }
 

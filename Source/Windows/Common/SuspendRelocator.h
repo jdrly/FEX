@@ -13,6 +13,8 @@
  */
 #pragma once
 
+#include <FEXCore/Core/Context.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -208,6 +210,48 @@ inline bool ContainsSorted(std::span<const uint64_t> Sorted, uint64_t Addr) {
 }
 
 } // namespace detail
+
+struct Region {
+  uint64_t Begin {};
+  uint64_t End {};
+};
+
+// The executable region enclosing TargetPC, which is in Info's block, without crossing into literal data or, with
+// FEX_HOTCOLDSLAB, from the block's hot code to its cold code.
+inline Region FindRegion(uint64_t TargetPC, const FEXCore::Context::Context::SuspendBlockInfo& Info) {
+  if (TargetPC >= Info.OutOfLineBegin && TargetPC < Info.JumpThunksBegin) {
+    return {Info.OutOfLineBegin, Info.JumpThunksBegin};
+  }
+  if (TargetPC < Info.JumpThunksBegin || TargetPC >= Info.CodeOnlyEnd) {
+    return {Info.CodeBegin, Info.SubblocksEnd};
+  }
+
+  // Out-of-line stubs with interleaved literal data: PendingIndirectSites (LookupLabel, ArmLabel + dc32,
+  // ThunkLabel + 24B ExitFunctionLinkData) and PendingJumpThunks (4 insns + 24B ExitFunctionLinkData).
+  // Execution only moves forward inside a stub; stop at the stub's terminating branch so RelocateWindow never
+  // reads trailing literal words.
+  uint64_t End = TargetPC;
+  const uint64_t Limit = std::min<uint64_t>(TargetPC + 80ULL, Info.CodeOnlyEnd);
+  while (End < Limit) {
+    const uint32_t Insn = *reinterpret_cast<const uint32_t*>(End);
+    End += 4;
+    if (detail::IsBLR(Insn)) {
+      break;
+    }
+    if (detail::IsBR(Insn)) {
+      const uint8_t Rn = static_cast<uint8_t>((Insn >> 5) & 0x1FU);
+      // LookupLabel ends at `br TMP2` (x11); ThunkLabel / PendingJumpThunk only stop at `br TMP1` (x10) when
+      // started directly on it (an earlier `b l_DoLink` branches past `br TMP1` to `l_DoLink..blr TMP1`).
+      if (Rn != 10 || End == TargetPC + 4) {
+        break;
+      }
+    }
+    if (End == TargetPC + 4 && detail::IsB(Insn)) {
+      break;
+    }
+  }
+  return {TargetPC, End};
+}
 
 // Computes the non-safe-point window [WindowBegin, WindowEnd) enclosing OrigPC
 // inside [RegionBegin, RegionEnd). Guarantees OrigPC is inside the returned

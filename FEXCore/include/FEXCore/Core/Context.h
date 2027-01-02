@@ -248,6 +248,9 @@ public:
     uint64_t CodeBegin {};
     uint64_t CodeOnlyEnd {};
     uint64_t SubblocksEnd {};
+    // Where the code behind the subblocks starts: SubblocksEnd, or with FEX_HOTCOLDSLAB (jdrly/gw2-on-mac#745) in another
+    // place, where JumpThunksBegin and CodeOnlyEnd are then too
+    uint64_t OutOfLineBegin {};
     uint64_t JumpThunksBegin {};
     bool IsAtSafePoint {};
     // The start of the guest block at HostPC, if IsAtSafePoint

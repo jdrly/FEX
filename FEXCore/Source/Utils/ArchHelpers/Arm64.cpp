@@ -2162,9 +2162,11 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   const auto Frame = Thread->CurrentFrame;
   // With EntryHeaderLookup the JIT doesn't record the current block at its entry points: find it from the faulting PC
   Thread->CTX->SyncCurrentBlock(Thread, ProgramCounter);
-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
-  auto InlineTail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
+  const auto InlineTail = Thread->CPUBackend->GetBlockLayout(Frame->State.InlineJITBlockHeader).Tail;
+  if (!InlineTail) {
+    LogMan::Msg::EFmt("JIT SIGBUS outside of a block: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
+    return std::nullopt;
+  }
 
   // Check some instructions first that don't do any backpatching.
   if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL
@@ -2219,7 +2221,8 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   // Lock code mutex during any SIGBUS handling that potentially changes code.
   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
-  // The spin lock lives in the block tail, in the CodeBuffer with the code; declared first so it's released last.
+  // The spin lock lives in the block tail, which is in the CodeBuffer with the code unless that has a HotColdSlab;
+  // declared first so it's released last.
   FEXCore::Allocator::ScopedJITWrite JITWrite;
   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
 

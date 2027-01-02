@@ -1181,8 +1181,7 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
 }
 
 
-CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size) {
-  CodeBuffer::CodeBufferAllocation AllocatedInfo {};
+void Arm64JITCore::UpdateCodeBuffer() {
   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
                                                                                                "doesn't match up!\n");
   // Bring CodeBuffer up to date
@@ -1192,6 +1191,11 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
     FEXCORE_PROFILE_INSTANT_INCREMENT(ThreadState, AccumulatedCodeBufferMoveCount, 1);
   }
+}
+
+CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size) {
+  CodeBuffer::CodeBufferAllocation AllocatedInfo {};
+  UpdateCodeBuffer();
 
   // Attempt to allocate a buffer from the SharedCodeBuffers.
   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
@@ -1206,6 +1210,102 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
   }
 
   return AllocatedInfo;
+}
+
+HotColdSlab::Allocation Arm64JITCore::AllocateInSlab(uint32_t HotSize, uint32_t ColdSize, uint32_t MetadataSize) {
+  UpdateCodeBuffer();
+  while (true) {
+    if (const auto Allocated = CurrentCodeBuffer->Slab->Allocate(HotSize, ColdSize, MetadataSize)) {
+      return *Allocated;
+    }
+    CTX->ClearCodeCache(ThreadState);
+  }
+}
+
+// Moves the cold code Distance bytes away from the hot code it follows in the temporary buffer.
+void Arm64JITCore::MoveCrossReferences(int64_t Distance) {
+  uint8_t* const Begin = CodeData.BlockBegin;
+  const auto IsCold = [&](uint32_t Offset) {
+    return Begin + Offset >= ColdCode;
+  };
+
+  for (const auto Offset : CrossReferences) {
+    uint32_t Inst;
+    memcpy(&Inst, Begin + Offset, sizeof(Inst));
+
+    uint32_t Bits, Shift;
+    if ((Inst & 0x7C00'0000) == 0x1400'0000) {
+      // b, bl
+      Bits = 26;
+      Shift = 0;
+    } else if ((Inst & 0x9F00'0000) == 0x1000'0000 || (Inst & 0x7E00'0000) == 0x3400'0000 || (Inst & 0x3B00'0000) == 0x1800'0000) {
+      // adr, whose lowest two bits are in another place, cbz and cbnz, ldr of a literal
+      Bits = 19;
+      Shift = 5;
+    } else {
+      ERROR_AND_DIE_FMT("Instruction {:08x} can't refer from hot to cold code", Inst);
+    }
+
+    const uint32_t Mask = ((1U << Bits) - 1) << Shift;
+    const int64_t Imm = (static_cast<int64_t>(static_cast<uint64_t>((Inst & Mask) >> Shift) << (64 - Bits)) >> (64 - Bits)) +
+                        (IsCold(Offset) ? -Distance : Distance) / 4;
+    LOGMAN_THROW_A_FMT(Imm >= -(1LL << (Bits - 1)) && Imm < (1LL << (Bits - 1)), "Hot and cold code are too far apart");
+    Inst = (Inst & ~Mask) | ((static_cast<uint32_t>(Imm) << Shift) & Mask);
+    memcpy(Begin + Offset, &Inst, sizeof(Inst));
+  }
+
+  for (const auto Offset : CrossCallerOffsets) {
+    uint64_t CallerOffset;
+    memcpy(&CallerOffset, Begin + Offset, sizeof(CallerOffset));
+    CallerOffset -= Distance;
+    memcpy(Begin + Offset, &CallerOffset, sizeof(CallerOffset));
+  }
+}
+
+// FEX_BLOCKMAP_DIR's records of a unit in a HotColdSlab: one for its hot and one for its cold code, as a record is about
+// a single piece. The cold one starts with the guest instruction that the hot code ends with.
+static void AppendSplitBlock(const BlockMap::JITBlock& Block, std::span<const FEXCore::Core::DebugDataGuestOpcode> Opcodes,
+                             uint64_t HotSize, const uint8_t* ColdBegin) {
+  fextl::vector<uint8_t> Entries;
+  uint32_t Count {};
+  int64_t HostOffset {};
+  int64_t GuestOffset {};
+  const auto Add = [&](int64_t Host, int64_t Guest) {
+    const size_t Size = Entries.size();
+    Entries.resize(Size + FEXCore::Utils::vl64pair::EncodedSize(Host - HostOffset, Guest - GuestOffset));
+    FEXCore::Utils::vl64pair::Encode(&Entries[Size], Host - HostOffset, Guest - GuestOffset);
+    HostOffset = Host;
+    GuestOffset = Guest;
+    ++Count;
+  };
+
+  auto It = Opcodes.begin();
+  for (; It != Opcodes.end() && static_cast<uint64_t>(It->HostEntryOffset) < HotSize; ++It) {
+    Add(It->HostEntryOffset, It->GuestEntryOffset);
+  }
+  auto Hot = Block;
+  Hot.JumpThunksBegin = Block.SubblocksEnd;
+  Hot.ExecCodeEnd = Block.SubblocksEnd;
+  Hot.NumberOfRIPEntries = Count;
+  Hot.RIPEntries = Entries;
+  BlockMap::AppendBlock(Hot);
+
+  const int64_t LastGuestOffset = std::exchange(GuestOffset, 0);
+  HostOffset = HotSize;
+  Entries.clear();
+  Count = 0;
+  Add(HotSize, LastGuestOffset);
+  for (; It != Opcodes.end(); ++It) {
+    Add(It->HostEntryOffset, It->GuestEntryOffset);
+  }
+  auto Cold = Block;
+  Cold.BlockBegin = ColdBegin;
+  Cold.SubblocksEnd = 0;
+  Cold.JumpThunksBegin -= HotSize;
+  Cold.ExecCodeEnd -= HotSize;
+  Cold.NumberOfRIPEntries = Count;
+  Cold.RIPEntries = Entries;
+  BlockMap::AppendBlock(Cold);
 }
 
 CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
@@ -1254,6 +1354,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingExitLinkIndirectLabel = {};
   PendingGuestRIPLiterals.clear();
   X87PCWideBinops.clear();
+  ColdCode = nullptr;
+  CrossReferences.clear();
+  CrossCallerOffsets.clear();
   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
 
@@ -1556,6 +1659,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   const uint64_t SubblocksEndOffset = static_cast<uint64_t>(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
 
+  if (CurrentCodeBuffer->Slab) {
+    Align(16);
+    ColdCode = GetCursorAddress<uint8_t*>();
+  }
+
   // Out of the way of the blocks, as they are rarely taken.
   EmitX87PCWideBinops();
   EmitSuspendInterrupts();
@@ -1670,8 +1778,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     BindOrRestart(&l_HostCode);
     dc64(0); // HostCode
     BindOrRestart(&Site.GuestRIPLabel);
-    dc64(IndirectUnarmedGuestRIP);                // GuestRIP
-    dc64(Site.CallerAddress - ThunkAddress);      // CallerOffset
+    dc64(IndirectUnarmedGuestRIP);                      // GuestRIP
+    EmitCallerOffset(Site.CallerAddress, ThunkAddress); // CallerOffset
   }
   if (!PendingIndirectSites.empty()) {
     DebugData->GuestOpcodes.push_back({UnitLastGuestOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
@@ -1699,7 +1807,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     } else {
       PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(PendingJumpThunk.GuestRIP)); // GuestRIP
     }
-    dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
+    EmitCallerOffset(PendingJumpThunk.CallerAddress, ThunkAddress); // CallerOffset
   }
 
   const uint64_t ExecCodeEndOffset = static_cast<uint64_t>(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
@@ -1731,6 +1839,16 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   // CodeSize not including the header or tail data.
   const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
+
+  // With a HotColdSlab the offsets in the tail go on from the hot code to the cold code as they do here, and the tail
+  // goes to the slab's metadata, behind this.
+  HotColdSlab::Unit SlabUnit {};
+  if (ColdCode) {
+    Align(16);
+    SlabUnit.HotSize = ColdCode - CodeData.BlockBegin;
+    SlabUnit.ColdSize = GetCursorAddress<uint8_t*>() - ColdCode;
+    CursorIncrement(sizeof(SlabUnit));
+  }
 
   // Add the JitCodeTail (written later)
   Align(alignof(JITCodeTail));
@@ -1839,16 +1957,33 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   }
 
   // Migrate the compile output from temporary storage to the actual CodeBuffer.
+  uint8_t* ColdBegin {};
   {
     LOGMAN_THROW_A_FMT(CodeData.Size % 16 == 0, "Needs to be 16B aligned!");
 
-    auto AllocatedInfo = AllocateCodeBufferInSharedCache(CodeData.Size);
+    uint8_t* Destination {};
+    if (ColdCode) {
+      const uint32_t CodeSize = SlabUnit.HotSize + SlabUnit.ColdSize;
+      SlabUnit.MetadataSize = CodeData.Size - CodeSize;
+      const auto Allocated = AllocateInSlab(SlabUnit.HotSize, SlabUnit.ColdSize, SlabUnit.MetadataSize);
+      Destination = Allocated.Hot;
+      ColdBegin = Allocated.Cold;
+      MoveCrossReferences(ColdBegin - (Destination + SlabUnit.HotSize));
+
+      SlabUnit.ColdBegin = ColdBegin - CurrentCodeBuffer->GetBufferBase();
+      memcpy(TempCodeBuffer + CodeSize, &SlabUnit, sizeof(SlabUnit));
+      memcpy(Allocated.Metadata, TempCodeBuffer + CodeSize, SlabUnit.MetadataSize);
+      CodeHeader->OffsetToBlockTail = Allocated.Metadata + sizeof(SlabUnit) - CurrentCodeBuffer->Slab->GetMetadataBase();
+      // What is at BlockBegin
+      CodeData.Size = SlabUnit.HotSize;
+    } else {
+      Destination = AllocateCodeBufferInSharedCache(CodeData.Size).BufferAllocationOffset;
+    }
     // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
-    LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
-                                                                                                      "aligned?");
+    LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(Destination) % 16) == 0, "Allocated buffer wasn't 16B aligned?");
 
     // Adjust host addresses
-    const auto Delta = AllocatedInfo.BufferAllocationOffset - CodeData.BlockBegin;
+    const auto Delta = Destination - CodeData.BlockBegin;
     CodeData.BlockBegin += Delta;
     for (auto& EntryPoint : CodeData.EntryPoints) {
       EntryPoint.second += Delta;
@@ -1858,7 +1993,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
     // Copy over CodeBuffer contents
     FEXCore::Allocator::ScopedJITWrite JITWrite;
-    memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+    memcpy(Destination, TempCodeBuffer, CodeData.Size);
+    if (ColdCode) {
+      memcpy(ColdBegin, ColdCode, SlabUnit.ColdSize);
+    }
   }
 
   if (TrackBlockStarts) {
@@ -1868,7 +2006,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   if (BlockMap::Enabled()) {
     // The RIP entries are read from the temporary buffer, so before it is given up
-    BlockMap::AppendBlock({
+    const BlockMap::JITBlock Block {
       .LifetimeID = CurrentCodeBuffer->GetBlockMapLifetime(),
       .BlockBegin = CodeData.BlockBegin,
       .GuestRIP = Entry,
@@ -1878,12 +2016,22 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
       .Copied = false,
       .NumberOfRIPEntries = JITBlockTail.NumberOfRIPEntries,
       .RIPEntries = {JITRIPEntriesBegin, RIPEntriesSize},
-    });
+    };
+    if (ColdCode) {
+      AppendSplitBlock(Block, DebugData->GuestOpcodes, SlabUnit.HotSize, ColdBegin);
+    } else {
+      BlockMap::AppendBlock(Block);
+    }
   }
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
 
-  ClearICache(CodeBegin, CodeOnlySize);
+  const size_t ColdCodeSize = SlabUnit.ColdSize;
+  const size_t MainCodeSize = ColdCode ? CodeData.BlockBegin + CodeData.Size - CodeBegin : CodeOnlySize;
+  ClearICache(CodeBegin, MainCodeSize);
+  if (ColdCode) {
+    ClearICache(ColdBegin, ColdCodeSize);
+  }
   CurrentDebugData = nullptr;
 
 #ifdef VIXL_DISASSEMBLER
@@ -1895,19 +2043,24 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     LogMan::Msg::IFmt("Guest Code instructions: {}", HeaderOp->NumHostInstructions);
     LogMan::Msg::IFmt("Host Code instructions: {}", CodeOnlySize >> 2);
     LogMan::Msg::IFmt("Blow-up Amt: {}x", double(CodeOnlySize >> 2) / double(HeaderOp->NumHostInstructions));
-    LogMan::Msg::IFmt("Tail: {} bytes, RIP entries: {}, X87StackMap entries: {} in {} bytes", CodeData.Size - CodeOnlySize - sizeof(JITCodeHeader),
-                      DebugData->GuestOpcodes.size(), X87StackMapCount, X87StackMapData.size());
+    LogMan::Msg::IFmt("Tail: {} bytes, RIP entries: {}, X87StackMap entries: {} in {} bytes",
+                      JITBlockTail.Size - CodeOnlySize - sizeof(JITCodeHeader), DebugData->GuestOpcodes.size(), X87StackMapCount,
+                      X87StackMapData.size());
   }
 
   if (Disassemble() & FEXCore::Config::Disassemble::BLOCKS) {
-    const auto DisasmBegin = reinterpret_cast<const vixl::aarch64::Instruction*>(CodeBegin);
-    const auto DisasmEnd = reinterpret_cast<const vixl::aarch64::Instruction*>(CodeBegin + CodeOnlySize);
+    const auto DisassembleRange = [this](const uint8_t* Begin, size_t Size) {
+      const auto DisasmBegin = reinterpret_cast<const vixl::aarch64::Instruction*>(Begin);
+      const auto DisasmEnd = reinterpret_cast<const vixl::aarch64::Instruction*>(Begin + Size);
+      for (auto PCToDecode = DisasmBegin; PCToDecode < DisasmEnd; PCToDecode += 4) {
+        DisasmDecoder->Decode(PCToDecode);
+        auto Output = Disasm->GetOutput();
+        LogMan::Msg::IFmt("{}", Output);
+      }
+    };
     LogMan::Msg::IFmt("Disassemble Begin");
-    for (auto PCToDecode = DisasmBegin; PCToDecode < DisasmEnd; PCToDecode += 4) {
-      DisasmDecoder->Decode(PCToDecode);
-      auto Output = Disasm->GetOutput();
-      LogMan::Msg::IFmt("{}", Output);
-    }
+    DisassembleRange(CodeBegin, MainCodeSize);
+    DisassembleRange(ColdBegin, ColdCodeSize);
     LogMan::Msg::IFmt("Disassemble End");
   }
 #endif
@@ -1979,6 +2132,7 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
   // we stored it aligned, better still be?
   LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+  LOGMAN_THROW_A_FMT(!CurrentCodeBuffer->Slab, "Cached code is in one piece, see ContextImpl::InitCore");
 
   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
   {

@@ -340,7 +340,7 @@ namespace CPU {
     return nullptr;
   }
 
-  bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
+  CodeBuffer* CPUBackend::FindCodeBuffer(uintptr_t Address) const {
     const auto CheckCodeBuffer = [](const CodeBuffer& Buffer, uintptr_t Address) {
       const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
       const uintptr_t LastPageAddr = BufferPtr + Buffer.UsableSize();
@@ -348,14 +348,47 @@ namespace CPU {
     };
 
     if (CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
-      return true;
+      return CurrentCodeBuffer.get();
     }
     for (const auto& Buffer : SignalHandlerCodeBuffers) {
       if (CheckCodeBuffer(*Buffer, Address)) {
-        return true;
+        return Buffer.get();
       }
     }
-    return false;
+    return nullptr;
+  }
+
+  bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
+    return FindCodeBuffer(Address) != nullptr;
+  }
+
+  CPUBackend::BlockLayout CPUBackend::MakeBlockLayout(const CodeBuffer& Buffer, uint64_t BlockBegin) {
+    const auto Header = reinterpret_cast<const JITCodeHeader*>(BlockBegin);
+    BlockLayout Layout {.Begin = BlockBegin};
+    if (Buffer.Slab) {
+      const auto& Unit = Buffer.Slab->GetUnit(reinterpret_cast<const uint8_t*>(BlockBegin));
+      Layout.HotSize = Unit.HotSize;
+      Layout.ColdBegin = reinterpret_cast<uint64_t>(Buffer.GetBufferBase()) + Unit.ColdBegin;
+      Layout.ColdSize = Unit.ColdSize;
+      Layout.CodeSize = Unit.HotSize + Unit.ColdSize;
+      Layout.Tail = reinterpret_cast<JITCodeTail*>(Buffer.Slab->GetMetadataBase() + Header->OffsetToBlockTail);
+      Layout.TailEnd = reinterpret_cast<const uint8_t*>(&Unit) + Unit.MetadataSize;
+    } else {
+      Layout.Tail = reinterpret_cast<JITCodeTail*>(BlockBegin + Header->OffsetToBlockTail);
+      Layout.HotSize = Layout.Tail->Size;
+      Layout.CodeSize = Header->OffsetToBlockTail;
+      Layout.TailEnd = reinterpret_cast<const uint8_t*>(BlockBegin + Layout.Tail->Size);
+    }
+    return Layout;
+  }
+
+  CPUBackend::BlockLayout CPUBackend::GetBlockLayout(uint64_t BlockBegin) const {
+    if (!BlockBegin) {
+      return {};
+    }
+    // Either all code buffers have a slab or none has, and without one the block is all in one place
+    const auto Buffer = CurrentCodeBuffer->Slab ? FindCodeBuffer(BlockBegin) : CurrentCodeBuffer.get();
+    return Buffer ? MakeBlockLayout(*Buffer, BlockBegin) : BlockLayout {};
   }
 
   uint64_t CPUBackend::FindBlockHeader(uintptr_t HostPC) const {
@@ -364,13 +397,8 @@ namespace CPU {
     }
 
     const auto Check = [HostPC](CodeBuffer& Buffer) -> uint64_t {
-      const auto Begin = Buffer.FindBlock(HostPC);
-      if (!Begin) {
-        return 0;
-      }
-      const auto Header = reinterpret_cast<const JITCodeHeader*>(Begin);
-      const auto Tail = reinterpret_cast<const JITCodeTail*>(Begin + Header->OffsetToBlockTail);
-      return HostPC < reinterpret_cast<uintptr_t>(Begin) + Tail->Size ? reinterpret_cast<uint64_t>(Begin) : 0;
+      const auto Begin = reinterpret_cast<uint64_t>(Buffer.FindBlock(HostPC));
+      return Begin && MakeBlockLayout(Buffer, Begin).OffsetOf(HostPC) ? Begin : 0;
     };
 
     if (const auto Header = Check(*CurrentCodeBuffer)) {

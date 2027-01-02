@@ -241,7 +241,9 @@ namespace {
         const auto Bit = CurrentIR.GetOp<IROp_InlineConstant>(Branch->Cmp2)->Constant;
         IREmit->_TestNZ(OpSize::i64Bit, Value, IREmit->_InlineConstant(1ULL << Bit));
       } else {
-        IREmit->_TestNZ(Branch->CompareSize, Value, Value);
+        // Without a size, a jump compares 64 bits
+        const auto Size = Branch->CompareSize == OpSize::iInvalid ? OpSize::i64Bit : Branch->CompareSize;
+        IREmit->_TestNZ(Size, Value, Value);
       }
       Cond = Cond == CondClass::EQ || Cond == CondClass::TSTZ ? CondClass::EQ : CondClass::NEQ;
     }
