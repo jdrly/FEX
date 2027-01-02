@@ -6,6 +6,7 @@
 
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/CodeCache.h>
+#include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/ThreadPoolAllocator.h>
 #include <FEXCore/fextl/map.h>
 #include <FEXCore/fextl/set.h>
@@ -80,6 +81,8 @@ public:
     fextl::map<uint64_t, fextl::vector<uint64_t>> InlinedCalls;
     // The same calls, by return address, with the callee's entry
     fextl::map<uint64_t, uint64_t> InlinedCallSites;
+    // FEX_NATIVELEAFCALLS: the calls that run a native leaf, by their address
+    fextl::map<uint64_t, HLE::NativeLeaf> NativeLeafCalls;
   };
 
   Decoder(FEXCore::Core::InternalThreadState* Thread);
@@ -176,6 +179,11 @@ private:
   void BranchTargetInMultiblockRange();
   bool IsBranchMonoTailcall(uint64_t NumInstructions) const;
   bool InstCanContinue() const;
+  // Whether what the unit does may follow from guest memory outside of it, which only its CodePages watch
+  bool CanFollowTargets() const;
+  // FEX_NATIVELEAFCALLS: whether the instruction is a call that a native leaf stands in for, which then goes to
+  // NativeLeafCalls. Every page this follows from joins the unit's CodePages.
+  bool TrackNativeLeafCall();
 
   void AddBranchTarget(uint64_t Target);
 

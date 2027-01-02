@@ -1125,6 +1125,13 @@ void Arm64JITCore::EmitHelperReturnSuspendCheck() {
 #endif
 }
 
+void Arm64JITCore::PushUnknownCallReturn() {
+  // With inlining, a return that misses puts the entry it popped back, so nothing would ever pop this one
+  if (!CTX->AnyInliningEnabled()) {
+    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+  }
+}
+
 void Arm64JITCore::RecordSuspendSafePoint(int32_t GuestEntryOffset, bool PushGuestOpcode) {
   if (!CTX->IsSuspendWithoutPollActive()) {
     return;
@@ -1133,6 +1140,9 @@ void Arm64JITCore::RecordSuspendSafePoint(int32_t GuestEntryOffset, bool PushGue
   const uint32_t InstOffset = static_cast<uint32_t>(static_cast<uint64_t>(HostByteOffset) >> 2);
   if (SuspendSafePoints.empty() || SuspendSafePoints.back() != InstOffset) {
     SuspendSafePoints.push_back(InstOffset);
+    SuspendSafePointGuestOffsets.push_back(GuestEntryOffset);
+  } else {
+    SuspendSafePointGuestOffsets.back() = GuestEntryOffset;
   }
   if (PushGuestOpcode && CurrentDebugData) {
     auto& Opcodes = CurrentDebugData->GuestOpcodes;
@@ -1261,6 +1271,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PendingVectorSize = 0;
   PendingVectorOffset = 0;
   SuspendSafePoints.clear();
+  SuspendSafePointGuestOffsets.clear();
   CurrentDebugData = DebugData;
   CurrentBlockIsGuestBlock = false;
   CurrentBlockGuestEntryOffset = 0;
@@ -1614,7 +1625,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         (void)Bind(&l_MissReturn);
         b_OrRestart(Site.CallReturnTarget);
       } else {
-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+        PushUnknownCallReturn();
         br(TMP2);
       }
     } else {
@@ -1624,7 +1635,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     // Arm stub: store target RIP, push call-return stack entry if call, then call ExitFunctionArmer.
     // Pad before ArmLabel if needed so IndirectArmData (4 bytes) sits at 0 mod 8, IndirectJmpThunk (20 bytes)
     // starts at 4 mod 8, and ExitFunctionLinkData starts at 0 mod 8.
-    const size_t ArmStubSize = Site.IsCall ? (Site.CallReturnTarget ? 20 : 16) : 12;
+    const size_t ArmStubSize = !Site.IsCall ? 12 : Site.CallReturnTarget ? 20 : CTX->AnyInliningEnabled() ? 12 : 16;
     if (((GetCursorOffset() + ArmStubSize) & 7) != 0) {
       nop();
     }
@@ -1636,7 +1647,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         adr_OrRestart(TMP1, Site.CallReturnTarget);
         stp<ARMEmitter::IndexType::PRE>(Site.CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
       } else {
-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+        PushUnknownCallReturn();
       }
     }
     ldr(TMP1, &PendingExitArmLabel);
@@ -1804,6 +1815,11 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
     for (uint32_t InstOffset : SuspendSafePoints) {
       JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, InstOffset - PrevOffset);
       PrevOffset = InstOffset;
+    }
+    int64_t PrevGuestOffset = 0;
+    for (int64_t GuestOffset : SuspendSafePointGuestOffsets) {
+      JITRIPEntriesLocation += FEXCore::Utils::vl64::Encode(JITRIPEntriesLocation, GuestOffset - PrevGuestOffset);
+      PrevGuestOffset = GuestOffset;
     }
   }
 
@@ -1974,7 +1990,7 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
     memcpy(Dest, HostBytes.data(), HostBytes.size());
   }
   ClearICache(Dest, HostBytes.size());
-  if (EntryHeaderLookup) {
+  if (TrackBlockStarts) {
     CurrentCodeBuffer->RegisterBlock(Dest);
   }
   if (BlockMap::Enabled()) {

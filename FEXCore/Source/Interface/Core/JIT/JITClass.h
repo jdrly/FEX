@@ -191,6 +191,9 @@ private:
   // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): sorted 4-byte instruction offsets of safe guest basic-block
   // boundaries in the unit being emitted, serialized into JITCodeTail when active.
   fextl::vector<uint32_t> SuspendSafePoints;
+  // The guest offset of the block each one starts, to resume at. The RIP entries can't give it: where the block's first
+  // instruction emits nothing, as a test folded into its branch, the last entry at the same host offset is a later one.
+  fextl::vector<int32_t> SuspendSafePointGuestOffsets;
   FEXCore::Core::DebugData* CurrentDebugData {};
   bool CurrentBlockIsGuestBlock {};
   int32_t CurrentBlockGuestEntryOffset {};
@@ -813,6 +816,8 @@ private:
   // Branches to Target, which is backward, after the suspend check.
   void EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target);
   void EmitHelperReturnSuspendCheck();
+  // The call-return stack entry of a call whose return the unit has no entry point for. It matches no return address.
+  void PushUnknownCallReturn();
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool PollDoorbell);
 

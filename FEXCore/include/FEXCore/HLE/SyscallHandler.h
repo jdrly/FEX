@@ -5,6 +5,7 @@
 
 #include <FEXCore/Core/CodeCache.h>
 #include <FEXCore/IR/IR.h>
+#include <FEXCore/fextl/set.h>
 #include <FEXCore/fextl/string.h>
 
 namespace FEXCore::Context {
@@ -23,6 +24,13 @@ struct ExecutableRangeInfo {
   bool Writable;
   // Writes to the range don't fault, so code compiled from it checks each instruction before it runs it
   bool ValidateCode {};
+};
+
+// A body in the host's code that stands in for a function of the guest's, see docs/gw2/adr/0033
+struct NativeLeaf {
+  uint64_t Address;
+  // Whether it can return with NZCV.Z clear, which leaves the call to the function
+  bool CanRefuse;
 };
 
 class SyscallHandler;
@@ -44,6 +52,13 @@ public:
   // when that changes, see docs/gw2/adr/0031. Called in a compile, before it reads the data.
   virtual bool TrackReadOnlyData(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     return false;
+  }
+
+  // The body that stands in for the function at Address, which stays right until a unit with the pages this adds to
+  // CodePages is dropped. Called in a compile.
+  virtual std::optional<NativeLeaf>
+  FindNativeLeaf(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, fextl::set<uint64_t>& CodePages) {
+    return std::nullopt;
   }
 
   virtual void PreCompile() {}

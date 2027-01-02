@@ -630,7 +630,8 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
   const int64_t CodeOnlyEndInsts = ReadVL64(MaxInsts);
   const int64_t SubblocksEndInsts = ReadVL64(CodeOnlyEndInsts);
   const int64_t JumpThunksBeginInsts = ReadVL64(CodeOnlyEndInsts);
-  const int64_t SafePointCount = ReadVL64(End - Data);
+  // Each has an instruction offset and a guest offset of at least one byte
+  const int64_t SafePointCount = ReadVL64((End - Data) / 2);
   if (!Valid) {
     return false;
   }
@@ -653,6 +654,14 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
     Out.SafePoints.push_back(Addr);
     if (Addr == HostPC) {
       Out.IsAtSafePoint = true;
+    }
+  }
+
+  uint64_t GuestOffset = 0;
+  for (int64_t i = 0; Valid && i < SafePointCount; ++i) {
+    GuestOffset += Read([](const uint8_t* Bytes) { return FEXCore::Utils::vl64::Decode(Bytes); }, 9).Integer;
+    if (Valid && Out.SafePoints[i] == HostPC) {
+      Out.SafePointRIP = InlineTail->RIP + GuestOffset;
     }
   }
 

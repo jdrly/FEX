@@ -9,6 +9,7 @@
 #include "Interface/Core/CPUBackend.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/variable_length_integer.h"
 #include "../../../Source/Windows/Common/SuspendRelocator.h"
 
 #include <CodeEmitter/Emitter.h>
@@ -23,10 +24,12 @@
 
 #include <aarch64/disasm-aarch64.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <sys/mman.h>
 #include <vector>
 
 namespace {
@@ -455,6 +458,22 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
         REQUIRE(CTX->LookupSuspendBlockInfo(Thread, HostEntry + 4, MidInfo));
         CHECK(!MidInfo.IsAtSafePoint);
       }
+
+      // The copy a disk cache hit makes of the block has to be found as well
+      using Backend = FEXCore::CPU::CPUBackend;
+      const auto* const Begin = reinterpret_cast<const uint8_t*>(Info.BlockBegin);
+      Backend::JITCodeHeader Header;
+      memcpy(&Header, Begin, sizeof(Header));
+      Backend::JITCodeTail Tail;
+      memcpy(&Tail, Begin + Header.OffsetToBlockTail, sizeof(Tail));
+      const auto Loaded = Thread->CPUBackend->LoadCachedCode({Begin, Tail.Size});
+      const uint64_t LoadedBegin = reinterpret_cast<uint64_t>(Loaded.BlockBegin);
+      REQUIRE(LoadedBegin != Info.BlockBegin);
+      FEXCore::Context::Context::SuspendBlockInfo LoadedInfo;
+      REQUIRE(CTX->LookupSuspendBlockInfo(Thread, LoadedBegin + (HostEntry - Info.BlockBegin), LoadedInfo));
+      CHECK(LoadedInfo.BlockBegin == LoadedBegin);
+      CHECK(LoadedInfo.IsAtSafePoint);
+      CHECK(LoadedInfo.SafePointRIP == GuestRIP);
     }
 
     // Verify a predicted call-return branch shim (x87 reduced-precision copy ending in a direct call) is NOT
@@ -594,4 +613,200 @@ TEST_CASE("LookupSuspendBlockInfo - SafePoints round-trip on compiled blocks (En
     CTX.reset();
     FEXCore::Config::Shutdown();
   }
+}
+
+TEST_CASE("LookupSuspendBlockInfo - a safe point resumes at its block's start where a compare is fused into its branch") {
+  using namespace FEXCore;
+  // Each function returns 2 in eax if rdx is 0 and 1 if it isn't. The add makes the flags dead after the branch.
+  struct Snippet {
+    const char* Name;
+    std::vector<uint8_t> Code;
+    // Offsets into Code
+    uint64_t Entry;
+    uint64_t Block;
+    uint64_t Branch;
+    std::vector<uint64_t> BlockStarts;
+  };
+  const Snippet Snippets[] = {
+    {"test at the entry",
+     {0x48, 0x85, 0xD2,             // 00: test rdx, rdx
+      0x74, 0x09,                   // 03: je 0e
+      0xB8, 0x01, 0x00, 0x00, 0x00, // 05: mov eax, 1
+      0x83, 0xC1, 0x01, 0xC3,       // 0a: add ecx, 1; ret
+      0xB8, 0x02, 0x00, 0x00, 0x00, // 0e: mov eax, 2
+      0x83, 0xC1, 0x01, 0xC3},      // 13: add ecx, 1; ret
+     0x00, 0x00, 0x03, {0x00, 0x05, 0x0E}},
+    {"cmp at the entry",
+     {0x48, 0x83, 0xFA, 0x00,       // 00: cmp rdx, 0
+      0x74, 0x09,                   // 04: je 0f
+      0xB8, 0x01, 0x00, 0x00, 0x00, // 06: mov eax, 1
+      0x83, 0xC1, 0x01, 0xC3,       // 0b: add ecx, 1; ret
+      0xB8, 0x02, 0x00, 0x00, 0x00, // 0f: mov eax, 2
+      0x83, 0xC1, 0x01, 0xC3},      // 14: add ecx, 1; ret
+     0x00, 0x00, 0x04, {0x00, 0x06, 0x0F}},
+    {"test in a block inside the unit",
+     {0x85, 0xC9,                   // 00: test ecx, ecx
+      0x74, 0x03,                   // 02: je 07
+      0x83, 0xC1, 0x01,             // 04: add ecx, 1
+      0x48, 0x85, 0xD2,             // 07: test rdx, rdx
+      0x74, 0x09,                   // 0a: je 15
+      0xB8, 0x01, 0x00, 0x00, 0x00, // 0c: mov eax, 1
+      0x83, 0xC1, 0x01, 0xC3,       // 11: add ecx, 1; ret
+      0xB8, 0x02, 0x00, 0x00, 0x00, // 15: mov eax, 2
+      0x83, 0xC1, 0x01, 0xC3},      // 1a: add ecx, 1; ret
+     0x00, 0x07, 0x0A, {0x00, 0x04, 0x07, 0x0C, 0x15}},
+    // Its guest offsets are negative
+    {"test in an inlined callee below its caller",
+     {0x48, 0x85, 0xD2,             // 00: test rdx, rdx
+      0x74, 0x09,                   // 03: je 0e
+      0xB8, 0x01, 0x00, 0x00, 0x00, // 05: mov eax, 1
+      0x83, 0xC1, 0x01, 0xC3,       // 0a: add ecx, 1; ret
+      0xB8, 0x02, 0x00, 0x00, 0x00, // 0e: mov eax, 2
+      0x83, 0xC1, 0x01, 0xC3,       // 13: add ecx, 1; ret
+      0xE8, 0xE4, 0xFF, 0xFF, 0xFF, // 17: call 00
+      0xC3},                        // 1c: ret
+     0x17, 0x00, 0x03, {0x00, 0x05, 0x0E, 0x17, 0x1C}},
+  };
+
+  for (const auto& Snippet : Snippets) {
+    CAPTURE(Snippet.Name);
+    Config::Initialize();
+    Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
+    Config::Set(Config::CONFIG_MULTIBLOCK, "1");
+    Config::Set(Config::CONFIG_MAXINST, "500");
+    Config::Set(Config::CONFIG_DISABLE_VIXL_INDIRECT_RUNTIME_CALLS, "0");
+    Config::Set(Config::CONFIG_SUSPENDWITHOUTPOLL, "1");
+    Config::Set(Config::CONFIG_FOLDBRANCHPASTMARKERS, "1");
+    Config::Set(Config::CONFIG_INLINECALLS, "64");
+
+    HostFeatures Features {};
+    Features.DCacheLineLog2 = 6;
+    Features.SupportsAtomics = true;
+    auto CTX = Context::Context::CreateNewContext(Features);
+    DummySyscallHandler Syscall;
+    DummySignalDelegator Signal;
+    CTX->SetSyscallHandler(&Syscall);
+    CTX->SetSignalDelegator(&Signal);
+    CTX->SetSuspendWithoutPollActive(true);
+    REQUIRE(CTX->InitCore());
+    auto* const Thread = CTX->CreateThread(nullptr);
+    REQUIRE(Thread != nullptr);
+    auto& State = Thread->CurrentFrame->State;
+    Core::CPUState::gdt_segment Gdt[32] {};
+    Init64BitGDT(State, Gdt);
+    constexpr auto CallRetSize = Core::InternalThreadState::CALLRET_STACK_SIZE;
+    void* const CallRetStack = mmap(nullptr, CallRetSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    REQUIRE(CallRetStack != MAP_FAILED);
+    Thread->CallRetStackBase = CallRetStack;
+    alignas(16) static constexpr uint8_t CallbackReturn[] = {0x0F, 0x3E};
+    Thread->CurrentFrame->Pointers.ThunkCallbackRet = reinterpret_cast<uint64_t>(CallbackReturn);
+
+    const uint64_t Base = reinterpret_cast<uint64_t>(Snippet.Code.data());
+    const uintptr_t HostEntry =
+      static_cast<Context::ContextImpl*>(CTX.get())->CompileBlock(Thread->CurrentFrame, Base + Snippet.Entry, 0);
+    REQUIRE(HostEntry != 0);
+    Context::Context::SuspendBlockInfo Unit;
+    REQUIRE(CTX->LookupSuspendBlockInfo(Thread, HostEntry, Unit));
+
+    uint64_t Resume {};
+    for (const uint64_t SafePoint : Unit.SafePoints) {
+      Context::Context::SuspendBlockInfo Info;
+      REQUIRE(CTX->LookupSuspendBlockInfo(Thread, SafePoint, Info));
+      CHECK(Info.IsAtSafePoint);
+      CAPTURE(Info.SafePointRIP - Base);
+      CHECK(std::ranges::find(Snippet.BlockStarts, Info.SafePointRIP - Base) != Snippet.BlockStarts.end());
+      if (Info.SafePointRIP == Base + Snippet.Block) {
+        Resume = Info.SafePointRIP;
+        // A fault there is still the branch's, as the compare has no code
+        CHECK(CTX->RestoreRIPFromHostPC(Thread, SafePoint) == Base + Snippet.Branch);
+      }
+    }
+    REQUIRE(Resume != 0);
+
+    // The compare has to run again, whatever ZF the suspended thread had
+    alignas(16) std::array<uint64_t, 512> Stack {};
+    for (const uint64_t RDX : {0, 5}) {
+      for (const uint32_t ZF : {0, 1}) {
+        CAPTURE(RDX, ZF);
+        State.gregs[X86State::REG_RAX] = 0;
+        State.gregs[X86State::REG_RDX] = RDX;
+        State.gregs[X86State::REG_RSP] = reinterpret_cast<uint64_t>(&Stack[256]);
+        State.callret_sp = reinterpret_cast<uint64_t>(CallRetStack) + CallRetSize / 4;
+        CTX->SetFlagsFromCompactedEFLAGS(Thread, ZF << X86State::RFLAG_ZF_RAW_LOC);
+        CTX->HandleCallback(Thread, Resume);
+        CHECK(State.gregs[X86State::REG_RAX] == (RDX ? 1 : 2));
+      }
+    }
+
+    CTX->DestroyThread(Thread);
+    CTX.reset();
+    Config::Shutdown();
+    munmap(CallRetStack, CallRetSize);
+  }
+}
+
+TEST_CASE("LookupSuspendBlockInfo - a safe point count that can't fit in the tail reserves nothing") {
+  using namespace FEXCore;
+  using Backend = CPU::CPUBackend;
+  Config::Initialize();
+  Config::Set(Config::CONFIG_IS64BIT_MODE, "1");
+  Config::Set(Config::CONFIG_SUSPENDWITHOUTPOLL, "1");
+
+  HostFeatures Features {};
+  Features.DCacheLineLog2 = 6;
+  auto CTX = Context::Context::CreateNewContext(Features);
+  DummySyscallHandler Syscall;
+  DummySignalDelegator Signal;
+  CTX->SetSyscallHandler(&Syscall);
+  CTX->SetSignalDelegator(&Signal);
+  CTX->SetSuspendWithoutPollActive(true);
+  REQUIRE(CTX->InitCore());
+  auto* const Thread = CTX->CreateThread(nullptr);
+  REQUIRE(Thread != nullptr);
+
+  // A block of 16 instructions whose tail says Count safe points and has the bytes of 1024, one for each offset
+  constexpr uint64_t CodeSize = 64;
+  constexpr size_t Fitting = 1024;
+  const auto Lookup = [&](size_t Count, Context::Context::SuspendBlockInfo& Info) {
+    std::vector<uint8_t> Block(CodeSize + sizeof(Backend::JITCodeTail));
+    const auto Append = [&](int64_t Value) {
+      uint8_t Bytes[9];
+      const size_t Size = Utils::vl64::Encode(Bytes, Value);
+      Block.insert(Block.end(), Bytes, Bytes + Size);
+    };
+    for (int i = 0; i < 3; ++i) {
+      Append(CodeSize / 4);
+    }
+    Append(Count);
+    for (size_t i = 0; i < 2 * Fitting; ++i) {
+      Append(0);
+    }
+    Block.resize((Block.size() + 15) & ~size_t {15});
+
+    const Backend::JITCodeHeader Header {.OffsetToBlockTail = CodeSize};
+    memcpy(Block.data(), &Header, sizeof(Header));
+    Backend::JITCodeTail Tail {};
+    Tail.Size = Block.size();
+    Tail.RIP = 0x1000;
+    Tail.OffsetToRIPEntries = sizeof(Tail);
+    Tail.HasSuspendSafePoints = true;
+    memcpy(Block.data() + CodeSize, &Tail, sizeof(Tail));
+
+    const auto Loaded = Thread->CPUBackend->LoadCachedCode(Block);
+    return CTX->LookupSuspendBlockInfo(Thread, reinterpret_cast<uint64_t>(Loaded.BlockBegin), Info);
+  };
+
+  Context::Context::SuspendBlockInfo Fits;
+  CHECK(Lookup(Fitting, Fits));
+  CHECK(Fits.SafePoints.size() == Fitting);
+  CHECK(Fits.SafePointRIP == 0x1000);
+
+  // 16 more than fit, as the bound counts the count's own bytes and the padding
+  Context::Context::SuspendBlockInfo TooMany;
+  CHECK_FALSE(Lookup(Fitting + 16, TooMany));
+  CHECK(TooMany.SafePoints.capacity() == 0);
+
+  CTX->DestroyThread(Thread);
+  CTX.reset();
+  Config::Shutdown();
 }

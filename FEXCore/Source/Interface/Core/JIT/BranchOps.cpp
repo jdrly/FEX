@@ -175,7 +175,7 @@ DEF_OP(ExitFunction) {
           (void)adr(TMP1, &l_CallReturn);
           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
         } else {
-          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+          PushUnknownCallReturn();
         }
       } else if (Op->Hint == IR::BranchHint::CheckTF) {
         ARMEmitter::ForwardLabel TFUnset;
@@ -239,7 +239,7 @@ DEF_OP(ExitFunction) {
           Site.CallerAddress = GetCursorAddress<uint64_t>();
           bl_OrRestart(&Site.ThunkLabel);
         } else {
-          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+          PushUnknownCallReturn();
           Site.CallerAddress = GetCursorAddress<uint64_t>();
           b_OrRestart(&Site.ThunkLabel);
         }
@@ -287,7 +287,7 @@ DEF_OP(ExitFunction) {
         (void)adr(TMP1, &l_CallReturn);
         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
       } else {
-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+        PushUnknownCallReturn();
       }
       blr(TMP2);
       (void)Bind(&l_CallReturn);
@@ -425,6 +425,15 @@ DEF_OP(Thunk) {
   FillStaticRegs({
     .NZCV = false,
   });
+  EmitHelperReturnSuspendCheck();
+}
+
+DEF_OP(NativeLeafCall) {
+  const auto Op = IROp->C<IR::IROp_NativeLeafCall>();
+  // Not a bl: nothing keeps the code buffers within its reach of the body, and this code is written to a temporary buffer.
+  // A suspend relocates the blr like that of any helper which returns.
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Op->Address, CPU::Arm64Emitter::PadType::NOPAD);
+  blr(TMP1);
   EmitHelperReturnSuspendCheck();
 }
 
