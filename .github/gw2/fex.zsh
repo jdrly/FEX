@@ -128,7 +128,8 @@ build() {
   configure
   for t in $trees; do cmake --build "$BUILD/$t"; done
   rm -rf "$install" "$dist"
-  for t in $trees; do cmake --install "$BUILD/$t" --prefix "$install" >/dev/null; done
+  # DESTDIR, since FEX installs its data to /usr/local too, which on my Mac takes root
+  for t in $trees; do DESTDIR=$install cmake --install "$BUILD/$t" --prefix / >/dev/null; done
   mkdir -p "$dist"/{aarch64-windows,aarch64-unix,unstripped}
   for f in libwow64fex libarm64ecfex; do
     cp "$install/lib/wine/aarch64-windows/$f.dll" "$dist/unstripped/"
