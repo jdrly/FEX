@@ -1250,6 +1250,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
       // The write of a split atomic comes from FEX's emulation of it, not from the JIT
       const bool InAtomic = FrontendData && FrontendData->UnalignedAccess.IsProbing();
+      CTX->SyncCurrentBlock(Thread, NativeContext->Pc);
       const bool InlineSMC = (InAtomic || CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc)) && !CTX->IsCurrentBlockSingleInst(Thread) &&
                              CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
       if (InlineSMC && InAtomic) {

@@ -1511,6 +1511,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
                                                       FrontendData ? &FrontendData->LastWriteRetry : nullptr)) {
       // The write of a split atomic comes from FEX's emulation of it, not from the JIT
       const bool InAtomic = FrontendData && FrontendData->UnalignedAccess.IsProbing();
+      CTX->SyncCurrentBlock(Thread, Context->Pc);
       const bool InlineSMC = (InAtomic || CTX->IsAddressInCodeBuffer(Thread, Context->Pc)) && !CTX->IsCurrentBlockSingleInst(Thread) &&
                              CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
       if (InlineSMC && InAtomic) {
