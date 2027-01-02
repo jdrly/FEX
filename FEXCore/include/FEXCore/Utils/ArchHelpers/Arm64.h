@@ -67,12 +67,13 @@ constexpr uint32_t DROPPED_RETURN_TARGET_INST = 0xD4395FE0; // brk #0xCAFF
 /**
  * @brief Handles an illegal instruction exception in JIT code that comes from a return into a dropped block.
  *
- * Changes the thread's state and ProgramCounter to those of a thread at the entry point. The frontend then reconstructs
- * the guest state and resumes at the top of the dispatcher loop.
+ * Changes the thread's state to that of a thread at the entry point. The frontend then reconstructs the guest state from
+ * ProgramCounter and resumes at the top of the dispatcher loop. It can't do that from the entry point itself: where that
+ * has no code of its own, its address is that of the first guest instruction with code, which can be a later one.
  *
  * @return false if the exception is another one.
  */
-FEX_DEFAULT_VISIBILITY bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t& ProgramCounter);
+FEX_DEFAULT_VISIBILITY bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t ProgramCounter);
 
 /**
  * @brief The guest memory that HandleUnalignedAccess accesses itself for an instruction.

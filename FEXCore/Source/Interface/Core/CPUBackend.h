@@ -43,6 +43,12 @@ namespace CodeSerialize {
 
 struct GuestToHostMap;
 
+// Whether an instruction before each entry point catches returns into a dropped block, see SetReturnTargetDropped. In
+// the simulator it is there for FEXCore's tests.
+#if defined(_WIN32) || defined(VIXL_SIMULATOR)
+#define FEX_RETURN_TARGETS
+#endif
+
 namespace CPU {
   /**
    * @brief Makes returns to the entry point of a block that was dropped lead to the dispatcher, or into the block again.
@@ -91,7 +97,7 @@ namespace CPU {
     // The NOP before each entry point (see SetReturnTargetDropped) moves the first one from 4 to 8 bytes behind a 16-byte
     // boundary. On an M5 Max, x86_64 code that goes to several indirect call targets in turn then takes up to four times as
     // long, at 12 bytes as well. These words put the entry point back at 4.
-#ifdef _WIN32
+#ifdef FEX_RETURN_TARGETS
     static constexpr size_t NumPaddingWords = 3;
     static constexpr size_t FirstEntryPointOffset = sizeof(JITCodeHeader) + (NumPaddingWords + 1) * sizeof(uint32_t);
 #else

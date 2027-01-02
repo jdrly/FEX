@@ -2380,11 +2380,16 @@ bool HandleSuspendInterrupt(uint64_t& ProgramCounter) {
   return Insts[0] == SUSPEND_INST;
 }
 
-bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t& ProgramCounter) {
+bool HandleDroppedReturnTarget(FEXCore::Core::InternalThreadState* Thread, uint64_t ProgramCounter) {
   const auto* Insts = reinterpret_cast<const uint32_t*>(ProgramCounter);
   // The block can have been mapped again since the exception, and a NOP never raises one
   if (const auto Inst = __atomic_load_n(Insts, __ATOMIC_RELAXED); Inst != DROPPED_RETURN_TARGET_INST && Inst != RETURN_TARGET_INST) {
     return false;
+  }
+
+  if (Thread->CPUBackend->EntryHeaderLookup) {
+    // The entry point has no address of the header, as the frontend finds the block by ProgramCounter
+    return true;
   }
 
   // The entry point begins with the address of the block's header: an ADR, or an ADRP and possibly an ADD, see LongAddressGen

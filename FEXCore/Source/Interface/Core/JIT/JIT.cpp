@@ -546,7 +546,7 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
 }
 
 void SetReturnTargetDropped([[maybe_unused]] uint64_t HostCode, [[maybe_unused]] bool Dropped) {
-#ifdef _WIN32
+#ifdef FEX_RETURN_TARGETS
   using namespace FEXCore::ArchHelpers::Arm64;
   auto* Inst = reinterpret_cast<uint32_t*>(HostCode) - 1;
   LOGMAN_THROW_A_FMT(*Inst == RETURN_TARGET_INST || *Inst == DROPPED_RETURN_TARGET_INST, "Not an entry point: {:x}", HostCode);
@@ -1301,7 +1301,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   (void)Bind(&JITCodeHeaderLabel);
   JITCodeHeader* CodeHeader = GetCursorAddress<JITCodeHeader*>();
   CursorIncrement(sizeof(JITCodeHeader));
-  if (EntryHeaderLookup) {
+  if (EntryHeaderLookup && NumPaddingWords == 0) {
     // ExitFunctionLink reads the instruction 8 bytes before a branch site to tell a call from a jump. Without the
     // entry's adr and str, a block whose code starts with its exit branch would have that read land before the
     // block, outside the code buffer for its first block. A zero word keeps it inside the block.
@@ -1377,13 +1377,15 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
         PendingCallReturnTargetLabel = nullptr;
 
         BindOrRestart(&IsReturnTarget->second);
-#ifdef _WIN32
-        // Links and lookups skip this one, see SetReturnTargetDropped
-        dc32(FEXCore::ArchHelpers::Arm64::RETURN_TARGET_INST);
-#endif
-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+        // For the entry point and the instruction before it, see HandleDroppedReturnTarget
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
         RecordSuspendSafePoint(BlockIROp->GuestEntryOffset, false);
+#ifdef FEX_RETURN_TARGETS
+        // Links and lookups skip this one, see SetReturnTargetDropped
+        dc32(FEXCore::ArchHelpers::Arm64::RETURN_TARGET_INST);
+        RecordSuspendSafePoint(BlockIROp->GuestEntryOffset, false);
+#endif
+        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
 
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF, !ReturnSite);
       }

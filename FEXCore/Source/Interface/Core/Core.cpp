@@ -637,8 +637,10 @@ bool ContextImpl::LookupSuspendBlockInfo(FEXCore::Core::InternalThreadState* Thr
   }
 
   Out.BlockBegin = BlockBegin;
+  // Behind the words that never run, see EmitJITCode
+  constexpr size_t Padding = CPU::CPUBackend::NumPaddingWords;
   Out.CodeBegin = BlockBegin + sizeof(CPU::CPUBackend::JITCodeHeader) +
-                  ((Thread->CPUBackend && Thread->CPUBackend->EntryHeaderLookup) ? 4 : 0);
+                  sizeof(uint32_t) * (Padding ? Padding : Thread->CPUBackend->EntryHeaderLookup);
   Out.CodeOnlyEnd = BlockBegin + static_cast<uint64_t>(CodeOnlyEndInsts) * 4;
   Out.SubblocksEnd = BlockBegin + static_cast<uint64_t>(SubblocksEndInsts) * 4;
   Out.JumpThunksBegin = BlockBegin + static_cast<uint64_t>(JumpThunksBeginInsts) * 4;
