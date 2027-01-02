@@ -760,7 +760,7 @@ private:
                   ARMEmitter::Register Divisor);
 
   void EmitPendingInterruptFaultCheck();
-  void EmitSuspendInterruptCheck();
+  void EmitSuspendInterruptCheck(bool PollDoorbell = true);
   void EmitSuspendInterrupts();
   // Whether EmitSuspendInterruptCheck emits any code, and EmitBackEdge more than
   // a branch.
@@ -768,7 +768,7 @@ private:
   // Branches to Target, which is backward, after the suspend check.
   void EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target);
 
-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool PollDoorbell);
 
   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
 
