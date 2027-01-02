@@ -315,6 +315,15 @@ DEF_OP(CFGDispatchTarget) {
   BindOrRestart(&Done);
 }
 
+DEF_OP(SaveInlinedRetRIP) {
+  const auto Op = IROp->C<IR::IROp_SaveInlinedRetRIP>();
+  mov(ARMEmitter::Size::i64Bit, TMP4, GetReg(Op->Src));
+}
+
+DEF_OP(LoadInlinedRetRIP) {
+  mov(ARMEmitter::Size::i64Bit, GetReg(Node), TMP4);
+}
+
 DEF_OP(Jump) {
   const auto Op = IROp->C<IR::IROp_Jump>();
 

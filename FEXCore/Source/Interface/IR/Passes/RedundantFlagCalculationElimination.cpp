@@ -8,6 +8,7 @@ $end_info$
 #include "Interface/IR/IR.h"
 #include "Interface/IR/IREmitter.h"
 #include "Interface/IR/Passes.h"
+#include "Interface/IR/Passes/ScalarUpper.h"
 #include "Interface/IR/PassManager.h"
 #include "Interface/IR/RegisterAllocationData.h"
 
@@ -211,6 +212,7 @@ private:
   FEX_CONFIG_OPT(FoldBranchPastMarkers, FOLDBRANCHPASTMARKERS);
   FEX_CONFIG_OPT(BitTestFold, BITTESTFOLD);
   FEX_CONFIG_OPT(CopyProp, COPYPROP);
+  FEX_CONFIG_OPT(CodegenCuts, CODEGENCUTS);
 };
 
 unsigned DeadFlagCalculationEliminination::FlagsForCondClassType(CondClass Cond) {
@@ -761,6 +763,34 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
     Op->FromNZCV = false;
     Op->CompareSize = OpSize::iInvalid;
     Op->Cond = (Op->Cond == CondClass::EQ) ? CondClass::TSTZ : CondClass::TSTNZ;
+  } else if (BitFold && CodegenCuts() && (Op->Cond == CondClass::MI || Op->Cond == CondClass::PL)) {
+    // GW2 on Mac (jdrly/gw2-on-mac#739): NF is one bit of the first argument, its sign when a compare with zero or a test
+    // that keeps it set the flags, or the bit that RmifNZCV inserted.
+    uint64_t Bit;
+    if (Prev->Op == OP_TESTNZ || Prev->Op == OP_SUBNZCV) {
+      Bit = IR::OpSizeAsBits(Prev->Size) - 1;
+      const auto SecondArg = CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[1]);
+      const auto* Constant = SecondArg->Op == OP_INLINECONSTANT ? SecondArg->C<IR::IROp_InlineConstant>() : nullptr;
+      const bool IsSign = Prev->Op == OP_SUBNZCV ? Constant && Constant->Constant == 0 :
+                                                   Prev->Args[0] == Prev->Args[1] || (Constant && ((Constant->Constant >> Bit) & 1));
+      if (!IsSign) {
+        return;
+      }
+    } else if (Prev->Op == OP_RMIFNZCV && (Prev->C<IR::IROp_RmifNZCV>()->Mask & 0b1000)) {
+      Bit = (Prev->C<IR::IROp_RmifNZCV>()->Rotate + 3) & 63;
+    } else {
+      return;
+    }
+    if (!IsBitTestReg(CurrentIR.GetOp<IR::IROp_Header>(Prev->Args[0])->Op)) {
+      return;
+    }
+
+    IREmit->SetWriteCursorBefore(CodeNode);
+    IREmit->ReplaceNodeArgument(CodeNode, 0, CurrentIR.GetNode(Prev->Args[0]));
+    IREmit->ReplaceNodeArgument(CodeNode, 1, IREmit->_InlineConstant(Bit));
+    Op->FromNZCV = false;
+    Op->CompareSize = OpSize::iInvalid;
+    Op->Cond = (Op->Cond == CondClass::MI) ? CondClass::TSTNZ : CondClass::TSTZ;
   } else if (BitFold && (Op->Cond == CondClass::ULT || Op->Cond == CondClass::UGE) &&
              (Prev->Op == OP_CARRYINVERT || Prev->Op == OP_RMIFNZCV)) {
     // GW2 on Mac (jdrly/gw2-on-mac#454): fold CF-writing RmifNZCV (+ optional CarryInvert) + ULT/UGE into tbz/tbnz.
@@ -1212,9 +1242,11 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
   auto IsBackEdge = [&](OrderedNodeWrapper Target) {
     return TrackBackEdges && Emitted[CurrentIR.GetOp<IR::IROp_CodeBlock>(Target)->ID];
   };
+  const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
   for (auto [Block, _] : CurrentIR.GetBlocks()) {
     // Grab the jump
     auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+    BlockIROp->HostFlagsLive = (CFG.Get(BlockIROp)->Flags & LiveHostFlags) != 0;
     if (TrackBackEdges) {
       Emitted[BlockIROp->ID] = true;
     }
@@ -1226,7 +1258,6 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
       auto Op = ExitOp->CW<IR::IROp_CondJump>();
       uint32_t FlagsOut = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
 
-      const unsigned LiveHostFlags = FLAG_NZCV | (APFLG ? (FLAG_P | FLAG_A) : 0);
       if ((FlagsOut & LiveHostFlags) == 0 && Op->FromNZCV) {
         FoldBranch(IREmit, CurrentIR, Op, ExitNode, IsBackEdge(Op->TrueBlock) || IsBackEdge(Op->FalseBlock));
       }
@@ -1329,11 +1360,15 @@ static bool IsCopyPropBarrier(IROps Op) {
   }
 }
 
-static bool IsPartialInsertOp(IROps Op) {
+static bool IsPartialInsertOp(IROp_Header* IROp) {
   // Partial-width and scalar-insert ops preserve upper bits of their destination,
   // so deleting an earlier copy store into that destination just forces the insert
   // op (or RA when both inputs read the same source) to emit a copy of its own.
-  switch (Op) {
+  // One that ScalarUpper marked writes the whole register. With CodegenCuts that pass runs before this one.
+  if (const bool* Direct = ScalarUpperAnalysis::DirectWriteFlag(IROp); Direct && *Direct) {
+    return false;
+  }
+  switch (IROp->Op) {
   case OP_BFI:
   case OP_BFXIL:
   case OP_VINSELEMENT:
@@ -1498,7 +1533,7 @@ void DeadFlagCalculationEliminination::PropagateCopies(IREmitter* IREmit, IRList
         // Overwriting DstReg with a full-width non-inserting value kills a prior copy store
         // when no barrier or unmatched read intervened.
         if (Copies[DstReg].StoreNode && Copies[DstReg].Size == Hdr->Size && Copies[DstReg].StoreNode->GetUses() == 0 &&
-            !IsPartialInsertOp(ValHdr->Op)) {
+            !IsPartialInsertOp(ValHdr)) {
           Ref OldStore = Copies[DstReg].StoreNode;
           auto OldHdr = CurrentIR.GetOp<IR::IROp_Header>(OldStore);
           Ref OldVal = CurrentIR.GetNode(OldHdr->Args[0]);
@@ -1534,6 +1569,35 @@ void DeadFlagCalculationEliminination::PropagateCopies(IREmitter* IREmit, IRList
     for (const auto& RW : Rewrites) {
       if (!CopyEliminated[RW.CopyId] && RW.LoadNode->GetUses() > 0) {
         CurrentIR.GetOp<IR::IROp_Header>(RW.LoadNode)->CW<IR::IROp_LoadRegister>()->Reg = RW.OrigReg;
+      }
+    }
+
+    // GW2 on Mac (jdrly/gw2-on-mac#739): a vector register that is loaded again unchanged is the first load's value. An
+    // operation that reads both loads, such as a square, would make RA copy the register.
+    if (CodegenCuts()) {
+      std::array<Ref, 32> Loaded {};
+      for (auto LIt = CurrentIR.at(BlockIROp->Begin); LIt != End;) {
+        auto [LNode, LHdr] = LIt();
+        ++LIt;
+        if (LHdr->Op == OP_LOADREGISTER) {
+          const PhysicalRegister Reg = DecodeLoadReg(LHdr);
+          if (Reg.AsRegClass() != RegClass::FPRFixed) {
+            continue;
+          }
+          Ref& First = Loaded[Reg.Reg];
+          if (First && CurrentIR.GetOp<IR::IROp_Header>(First)->Size == LHdr->Size) {
+            IREmit->ReplaceAllUsesWithRange(LNode, First, LIt, End);
+          } else {
+            First = LNode;
+          }
+        } else if (LHdr->Op == OP_STOREREGISTER) {
+          const PhysicalRegister Reg = DecodeStoreReg(LNode);
+          if (Reg.AsRegClass() == RegClass::FPRFixed) {
+            Loaded[Reg.Reg] = nullptr;
+          }
+        } else if (IsCopyPropBarrier(LHdr->Op)) {
+          Loaded.fill(nullptr);
+        }
       }
     }
 

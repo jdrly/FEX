@@ -124,17 +124,18 @@ struct DispatchTableEntry {
 
 class OpDispatchBuilder final : public IREmitter {
 public:
-  Ref GetNewJumpBlock(uint64_t RIP) {
-    auto it = JumpTargets.find(RIP);
+  Ref GetNewJumpBlock(uint64_t RIP, uint64_t Site = 0) {
+    auto it = JumpTargets.find({Site, RIP});
     LOGMAN_THROW_A_FMT(it != JumpTargets.end(), "Couldn't find block generated for 0x{:x}", RIP);
     return it->second.BlockEntry;
   }
 
   // GW2 on Mac (jdrly/gw2-on-mac#408, #456): the unit's inlined calls, and the callee whose code the block being
-  // dispatched is, 0 for the unit's own code
+  // dispatched is, 0 for the unit's own code, with the call it is for if the callee is cloned (#739)
   void SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedBlockInformation* Info);
-  void SetInlineOrigin(uint64_t Origin) {
+  void SetInlineOrigin(uint64_t Origin, uint64_t Site = 0) {
     InlineOrigin = Origin;
+    CloneSite = Site;
   }
   bool IsInlineRetElided(uint64_t Callee) const {
     return InlineRetElideCallees.contains(Callee);
@@ -144,7 +145,7 @@ public:
   }
 
   void SetNewBlockIfChanged(uint64_t RIP) {
-    auto it = JumpTargets.find(RIP);
+    auto it = FindJumpTarget(RIP);
     if (it == JumpTargets.end()) {
       return;
     }
@@ -256,7 +257,7 @@ public:
     //  cmp qword [rdi-8], 0
     //  jne .label
     if (LastOp && !BlockSetRIP) {
-      auto it = JumpTargets.find(NextRIP);
+      auto it = FindJumpTarget(NextRIP);
       if (it == JumpTargets.end()) {
 
         const auto GPRSize = GetGPROpSize();
@@ -1580,7 +1581,13 @@ private:
   // FEX convention for CF at the end of blocks: INVERTED.
   const bool CFInvertedABI {true};
 
-  fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
+  // By the call a cloned callee's copy is for, 0 for any other block, and the block's address
+  using JumpTargetMap = fextl::map<std::pair<uint64_t, uint64_t>, JumpTargetInfo>;
+  JumpTargetMap JumpTargets;
+  // The target of a branch in the block being dispatched, which never leaves the copy it is in
+  JumpTargetMap::iterator FindJumpTarget(uint64_t RIP) {
+    return JumpTargets.find({CloneSite, RIP});
+  }
   bool HandledLock {false};
   // GW2 on Mac (jdrly/gw2-on-mac#391): with GuestAddressLiterals, the [rip + ...] address the instruction being
   // dispatched built, so that one that reads and writes it builds it once (DecodeAddress). Valid in the block it was
@@ -2946,6 +2953,7 @@ private:
   bool Multiblock {};
   const FEXCore::Frontend::Decoder::DecodedBlockInformation* InlineInfo {};
   uint64_t InlineOrigin {};
+  uint64_t CloneSite {};
   // FEX_INLINERETELIDE (jdrly/gw2-on-mac#456): ARM64EC single-site inlined leaves proven not to write memory, modify
   // rsp or suspend inside their body. The call still pushes the return address (preserving stack guard faults, #UD and
   // Windows x64 SEH unwinding), and each ret skips Pop, the compare and the miss exit.

@@ -372,9 +372,15 @@ DEF_OP(ProcessorID) {
     mrs(GetReg(Node), ARMEmitter::SystemRegister::TPIDRRO_EL0);
     return;
   }
+  if (CTX->HostFeatures.SupportsCPUIndexInTPIDR) {
+    const auto Dst = GetReg(Node);
+    mrs(Dst, ARMEmitter::SystemRegister::TPIDR_EL0);
+    and_(ARMEmitter::Size::i32Bit, Dst, Dst, 0xfff);
+    return;
+  }
 #ifdef _WIN32
   else {
-    // If on Windows and TPIDRRO isn't supported (like in wine), then this is a programming error.
+    // If on Windows and neither has the CPU index (like in wine), then this is a programming error.
     ERROR_AND_DIE_FMT("Unsupported");
   }
 #else

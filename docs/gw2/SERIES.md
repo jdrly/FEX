@@ -62,6 +62,10 @@ The rest of the move:
   L2-to-L1 store in the dispatcher), `75a4bb3c3d` (early exit on 0-use nodes in
   `IREmitter::ReplaceAllUsesWithRange`), and `2931ca68c5` (split blocks before IR fills the buffer,
   with per-half guard pages and an `EmittedEntry` guard for `FEX_INLINECALLS`).
+- `clock-cuts-clones-selects` (jdrly/gw2-on-mac#739) adds four options, all off by default: `FEX_RDTSCP`
+  (ADR 0034), `FEX_CODEGENCUTS` (ADR 0035), `FEX_INLINECALLS_CLONELEAF` (ADR 0036) and `FEX_IFCONVERSION`
+  (ADR 0037). With all four off the 126 listings keep their code. `FormatVersion` and the listings, 130
+  with the new ones, go to 87.
 
 ## Mach9 v0.9.0, 2026-12-27
 
@@ -857,6 +861,7 @@ ab0006536d56dec5b8b2ed31d78d2c831004af8a inline-calls
 9c8c41a7164e394edba68cf7f06f80c7698288c1 kept-blocks
 d0a033d2652545e1500fa4465722db891512446a split-atomic
 c64065a7cb67359d18bc862da40fd86c24ebd7e8 return-targets
+f99acfb72f1efacaab03f6073bca6aaa151b7e24 l1-2way-stability
 ```
 
 ```series-rules
@@ -864,6 +869,7 @@ c64065a7cb67359d18bc862da40fd86c24ebd7e8 return-targets
 .github/* ci
 tests/gw2/* tests
 FEXCore/unittests/APITests/TestContext.h tests
+FEXCore/unittests/APITests/HostCode.h tests
 FEXCore/unittests/APITests/APFLG.cpp apple-apflg
 FEXCore/unittests/APITests/NativeLeaf.cpp native-leaves
 Source/Windows/ARM64EC/NativeLeaves.* native-leaves
@@ -914,6 +920,7 @@ kept-blocks
 split-atomic
 return-targets
 l1-2way-stability
+clock-cuts-clones-selects
 engine-pins
 ```
 
@@ -960,6 +967,7 @@ kept-blocks Kept blocks: Never map a unit again that depends on more than its co
 split-atomic Split atomics: Find the running block before an emulated write
 return-targets Returns: Go on right after the call when the block was dropped
 l1-2way-stability LookupCache: 2-way L1 cache, zero-address rejection, and post-v0.9.2 stability fixes
+clock-cuts-clones-selects JIT: The CPU index on macOS, shorter code, copied leaves and float selects, behind four switches
 engine-pins Engine pins: Keep the Mach9 v0.9.2 listings and my probes at my disk cache version
 ```
 

@@ -1077,7 +1077,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       for (const auto& [ReturnRIP, Callee] : BlockInfo->InlinedCallSites) {
         uint64_t Instructions = 0;
         for (const auto& Block : BlockInfo->Blocks) {
-          Instructions += Block.InlineOrigin == Callee ? Block.NumInstructions : 0;
+          Instructions += Block.InlineOrigin == Callee && (!Block.CloneSite || Block.CloneSite == ReturnRIP) ? Block.NumInstructions : 0;
         }
         const char* Elide = Thread->OpDispatcher->IsInlineRetElided(Callee) ? " ret-elided" : "";
         LogMan::Msg::IFmt("Inlined call: return {:x} callee {:x} instructions {}{}", ReturnRIP, Callee, Instructions, Elide);
@@ -1135,8 +1135,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       }
 
       // Set the block entry point
+      Thread->OpDispatcher->SetInlineOrigin(Block.InlineOrigin, Block.CloneSite);
       Thread->OpDispatcher->SetNewBlockIfChanged(Block.Entry);
-      Thread->OpDispatcher->SetInlineOrigin(Block.InlineOrigin);
 
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();

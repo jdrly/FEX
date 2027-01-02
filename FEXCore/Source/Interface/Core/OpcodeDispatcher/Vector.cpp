@@ -1718,6 +1718,14 @@ Ref OpDispatchBuilder::Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle) 
     ///< Broadcast top two elements to each half of the register
     return _VZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
   default: {
+    if (CTX->Config.CodegenCuts()) {
+      // Every element stays but one
+      for (uint8_t Lane = 0; Lane < 4; ++Lane) {
+        if (((Shuffle ^ IdentityCopy) & ~(0b11 << (Lane * 2))) == 0) {
+          return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, Lane, (Shuffle >> (Lane * 2)) & 0b11, Src, Src);
+        }
+      }
+    }
     // PSHUFD needs to scale index by 16.
     auto LookupIndexes =
       LoadAndCacheIndexedNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD, Shuffle * 16);

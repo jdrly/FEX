@@ -40,6 +40,8 @@ public:
 
 private:
   SYSTEM_CPU_INFORMATION CpuInfo {};
+  // CPU_FEATURE_* has no bit for it
+  bool SupportsRDTSCP {};
 };
 
 FEX::CPUFeatures FetchCPUFeatures();

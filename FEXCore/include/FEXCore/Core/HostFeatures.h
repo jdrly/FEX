@@ -140,8 +140,10 @@ struct HostFeatures {
   // of in REG_PF/REG_AF. Independent of SupportsAFP: a core with FEAT_AFP uses both.
   uint32_t SupportsAPFLG : 1 {}; // [38]
   // Flag if this is InstCountCI
-  uint32_t IsInstCountCI : 1 {};  // [39]
-  uint32_t pad           : 24 {}; // [63:40]
+  uint32_t IsInstCountCI : 1 {}; // [39]
+  // macOS: TPIDR_EL0[11:0] is the CPU index. TPIDRRO_EL0 is the thread's pthread data there.
+  uint32_t SupportsCPUIndexInTPIDR : 1 {};  // [40]
+  uint32_t pad                     : 23 {}; // [63:41]
 
   // This affects codegen, but it isn't machine state
   ProcessFeaturesHash ProcessFeatures {};

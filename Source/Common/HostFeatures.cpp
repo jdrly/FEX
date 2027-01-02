@@ -329,6 +329,7 @@ void FEX::CPUFeatures::FillFeatureFlags() {
 
   // MMFR0
   ENABLE_FEATURE_IF(MMFR0, ECV);
+  ENABLE_FEATURE_IF(MMFR0, ECV_POFF);
 
   // MMFR1
   ENABLE_FEATURE_IF(MMFR1, AFP);
@@ -593,6 +594,7 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
                        uint64_t MIDR) {
   FEX_CONFIG_OPT(ForceSVEWidth, FORCESVEWIDTH);
   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
+  FEX_CONFIG_OPT(RDTSCP, RDTSCP);
 
   HostFeatures.SupportsCacheMaintenanceOps = SupportsCacheMaintenanceOps;
 
@@ -614,7 +616,9 @@ void FetchHostFeatures(FEX::CPUFeatures& Features, FEXCore::HostFeatures& HostFe
   HostFeatures.SupportsFRINTTS = Features.Supports(CPUFeatures::Feature::FRINTTS);
   HostFeatures.SupportsRPRES = Features.Supports(CPUFeatures::Feature::RPRES);
   HostFeatures.SupportsSVEBitPerm = Features.Supports(CPUFeatures::Feature::SVE_BitPerm);
-  HostFeatures.SupportsECV = Features.Supports(CPUFeatures::Feature::ECV);
+  // CNTVCTSS_EL0 comes with FEAT_ECV. Without RDTSCP, FEX asks for FEAT_ECV_POFF as it always has: the disk cache's key
+  // has this bit in it.
+  HostFeatures.SupportsECV = Features.Supports(RDTSCP() ? CPUFeatures::Feature::ECV : CPUFeatures::Feature::ECV_POFF);
   HostFeatures.SupportsWFXT = Features.Supports(CPUFeatures::Feature::WFxt);
   HostFeatures.SupportsI8MM = Features.Supports(CPUFeatures::Feature::I8MM);
   HostFeatures.SupportsDotProd = Features.Supports(CPUFeatures::Feature::DotProd);

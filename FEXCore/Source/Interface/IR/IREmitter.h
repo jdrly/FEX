@@ -465,6 +465,8 @@ public:
 
   void Remove(Ref Node);
   void RemovePostRA(Ref Node);
+  // Takes a block that nothing goes to any more out of the unit
+  void RemoveCodeBlock(Ref CodeNode);
 
   void CopyData(const IREmitter& rhs) {
     LOGMAN_THROW_A_FMT(rhs.DualListData.DataBackingSize() <= DualListData.DataBackingSize(), "Trying to take ownership of data that is too "

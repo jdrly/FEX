@@ -67,7 +67,7 @@ jobs:
             -DENABLE_X86_HOST_DEBUG=True -DENABLE_VIXL_SIMULATOR=True -DBUILD_TESTING=True -DBUILD_THUNKS=False \
             -DBUILD_FEXCONFIG=False
           cmake --build build --target FEXCore_Tests_NativeLeaf FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG \
-            FEXCore_Tests_FoldCFGDispatch FEXCore_Tests_DroppedBlocks
+            FEXCore_Tests_FoldCFGDispatch FEXCore_Tests_DroppedBlocks FEXCore_Tests_CodegenSwitches
           ccache --show-stats
       # on gw2-on-mac only: every pull request restores that one, and the paid runs' caches share the
       # repository's 10 GB
@@ -80,7 +80,7 @@ jobs:
       - name: Run them
         run: |
           ctest --test-dir build --no-tests=error --output-on-failure --timeout 60 -j"$(nproc)" \
-            -R '\.(NativeLeaf|SuspendWithoutPoll|APFLG|FoldCFGDispatch|DroppedBlocks)\.FEXCore_Tests$'
+            -R '\.(NativeLeaf|SuspendWithoutPoll|APFLG|FoldCFGDispatch|DroppedBlocks|CodegenSwitches)\.FEXCore_Tests$'
 
   # the ones gw2.yml's core job runs, built as it builds them
   tests-arm64:
@@ -114,7 +114,8 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=False -DENABLE_ASSERTIONS=True \
             -DENABLE_VIXL_DISASSEMBLER=True -DBUILD_TESTING=True -DBUILD_THUNKS=False -DBUILD_FEXCONFIG=False
           cmake --build build --target FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll \
-            FEXCore_Tests_APFLG FEXCore_Tests_FoldCFGDispatch FEXCore_Tests_BlockMap FEXCore_Tests_DroppedBlocks
+            FEXCore_Tests_APFLG FEXCore_Tests_FoldCFGDispatch FEXCore_Tests_BlockMap FEXCore_Tests_DroppedBlocks \
+            FEXCore_Tests_CodegenSwitches
           ccache --show-stats
       - name: Save ccache
         if: github.event_name == 'push'
@@ -125,4 +126,4 @@ jobs:
       - name: Run them
         run: |
           ctest --test-dir build --no-tests=error --output-on-failure --timeout 60 -j"$(nproc)" \
-            -R '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch|BlockMap|DroppedBlocks)\.FEXCore_Tests$'
+            -R '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch|BlockMap|DroppedBlocks|CodegenSwitches)\.FEXCore_Tests$'

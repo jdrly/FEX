@@ -28,8 +28,6 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <csetjmp>
-#include <csignal>
 #include <cstring>
 #include <elf.h>
 #include <fstream>
@@ -111,28 +109,6 @@ struct Assembled {
 const Assembled& Code() {
   static const Assembled Instance;
   return Instance;
-}
-
-// Runs Work and gives the address of the memory fault that ended it, if one did
-sigjmp_buf FaultJump;
-void* volatile FaultAddress;
-
-std::optional<uint64_t> CatchFault(const std::function<void()>& Work) {
-  struct sigaction Action {}, Old {};
-  Action.sa_sigaction = [](int, siginfo_t* Info, void*) {
-    FaultAddress = Info->si_addr;
-    siglongjmp(FaultJump, 1);
-  };
-  Action.sa_flags = SA_SIGINFO | SA_NODEFER;
-  sigaction(SIGSEGV, &Action, &Old);
-  std::optional<uint64_t> Result;
-  if (sigsetjmp(FaultJump, 1) == 0) {
-    Work();
-  } else {
-    Result = reinterpret_cast<uint64_t>(FaultAddress);
-  }
-  sigaction(SIGSEGV, &Old, nullptr);
-  return Result;
 }
 
 using V128 = std::array<uint64_t, 2>;

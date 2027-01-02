@@ -78,6 +78,9 @@ uint32_t GetPID();
 // Returns true if the system supports CPU Index in TPIDRRO
 bool SupportsTPIDRRO_CPU();
 
+// Returns true if the system supports CPU Index in TPIDR, which is where macOS has it
+bool SupportsTPIDR_CPU();
+
 // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): install the SIGUSR1 wrapper and register/unregister per-thread state.
 bool InstallSuspendHandler(FEXUnixLib_SuspendProcessConfig* Config);
 FEXUnixLib_SuspendThreadState* RegisterSuspendThread(const uint8_t* CpuArea);

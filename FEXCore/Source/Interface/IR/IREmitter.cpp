@@ -163,6 +163,14 @@ void IREmitter::Remove(Ref Node) {
   Node->Unlink(DualListData.ListBegin());
 }
 
+void IREmitter::RemoveCodeBlock(Ref CodeNode) {
+  auto IR = ViewIR();
+  for (auto [Node, _] : IR.GetCode(CodeNode)) {
+    RemoveArgUses(Node);
+  }
+  CodeNode->Unlink(DualListData.ListBegin());
+}
+
 IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertAfter) {
   auto OldCursor = GetWriteCursor();
 

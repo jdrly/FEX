@@ -451,6 +451,8 @@ public:
     FEX_CONFIG_OPT(TrustReadOnlyData, TRUSTREADONLYDATA);
     FEX_CONFIG_OPT(NativeLeafCalls, NATIVELEAFCALLS);
     FEX_CONFIG_OPT(SuspendWithoutPoll, SUSPENDWITHOUTPOLL);
+    FEX_CONFIG_OPT(CodegenCuts, CODEGENCUTS);
+    FEX_CONFIG_OPT(InlineCallsCloneLeaf, INLINECALLS_CLONELEAF);
   } Config;
 
   bool SuspendWithoutPollActive {};

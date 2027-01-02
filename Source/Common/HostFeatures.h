@@ -85,6 +85,7 @@ public:
     LS64_ACCDATA,
     // MMFR0
     ECV,
+    ECV_POFF,
     // MMFR2
     LSE2,
     // ZFR0
@@ -337,7 +338,8 @@ public:
 
   class MMFR0Reg final : public FeatureReg {
   public:
-    FIELD_FETCHER(ECV, ECV, 0b0010);
+    FIELD_FETCHER(ECV, ECV, 0b0001);
+    FIELD_FETCHER(ECV_POFF, ECV, 0b0010);
 
   private:
     enum Field {

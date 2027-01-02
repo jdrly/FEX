@@ -297,6 +297,53 @@ TEST_CASE("DroppedBlocks - a return into a dropped block goes on right after the
     }
   }
 }
+
+TEST_CASE("DroppedBlocks - a loop with two calls of a cloned leaf goes on in the new code") {
+  const auto SuspendWithoutPoll = GENERATE("0", "1");
+  const auto Fallthrough = GENERATE("0", "1");
+  CAPTURE(SuspendWithoutPoll, Fallthrough);
+  Guest G {{{CONFIG_SUSPENDWITHOUTPOLL, SuspendWithoutPoll},
+            {CONFIG_INLINECALLS, "2"}, // The leaf, and not the caller
+            {CONFIG_INLINECALLS_FALLTHROUGH, Fallthrough},
+            {CONFIG_INLINECALLS_CLONELEAF, "1"}}};
+
+  constexpr uint64_t ReturnSite = CALLER + 0x0A;
+  G.PutBranch(CALLER, 0xE8, LEAF);
+  G.PutBranch(CALLER + 0x05, 0xE8, CALLEE);
+  G.PutBranch(ReturnSite, 0xE8, LEAF);
+  G.Put(CALLER + 0x0F, {0xFF, 0xCA,            // 0f: dec edx
+                        0x75, 0xED,            // 11: jne 00
+                        0x89, 0xD8, 0xC3});    // 13: mov eax, ebx; ret
+  G.Put(LEAF, {0x8D, 0x5C, 0x1B, 0x01, 0xC3}); // lea ebx, [rbx + rbx + 1]; ret
+  G.Put(CALLEE, {0x0F, 0x05, 0xC3});           // syscall; ret
+  G.PutBranch(ENTRY, 0xE8, CALLER);
+  G.Put(ENTRY + 5, {0xC3}); // ret
+
+  static_cast<Context::ContextImpl*>(&G.Context())->CompileBlock(G.ThreadState()->CurrentFrame, G.Address(CALLER), 0);
+  CHECK(G.ThreadState()->FrontendDecoder->GetDecodedBlockInfo()->ClonedCallees.contains(G.Address(LEAF)));
+
+  // The thread gets into the caller by links alone, and the leaf changes while the second iteration is in the callee
+  G.State().gregs[X86State::REG_RBX] = 0;
+  CHECK(G.Run(ENTRY, 3) == 63);
+  G.ForgetLookups();
+  int Syscalls = 0;
+  G.OnSyscall = [&] {
+    if (++Syscalls == 2) {
+      G.Put(LEAF + 3, {3});
+      G.Drop(CALLER);
+    }
+  };
+  G.State().gregs[X86State::REG_RBX] = 0;
+  REQUIRE(G.RunUntilDroppedReturn(ENTRY, 3));
+  Context::Context::SuspendBlockInfo Info;
+  CHECK(G.Context().LookupSuspendBlockInfo(G.ThreadState(), G.HostPC(), Info) == (SuspendWithoutPoll[0] == '1'));
+  if (SuspendWithoutPoll[0] == '1') {
+    CHECK(Info.IsAtSafePoint);
+    CHECK(Info.SafePointRIP == G.Address(ReturnSite));
+  }
+  CHECK(G.GoOn() == ReturnSite);
+  CHECK(G.State().gregs[X86State::REG_RAX] == ((7 * 2 + 3) * 2 + 3) * 2 + 3);
+}
 #endif
 
 TEST_CASE("DroppedBlocks - a call that is linked while its target is written goes to the new code from then on") {

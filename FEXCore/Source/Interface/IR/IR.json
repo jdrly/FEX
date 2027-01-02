@@ -176,7 +176,8 @@
         "SwitchGen": false,
         "JITDispatchOverride": "NoOp"
       },
-      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, i32:$GuestEntryOffset{0}, i1:$SuspendCheck{false}, i1:$GuestBlock{false}": {
+      "CodeBlock SSA:$Begin, SSA:$Last, u32:$ID, i1:$EntryPoint{false}, i32:$GuestEntryOffset{0}, i1:$SuspendCheck{false}, i1:$GuestBlock{false}, i1:$HostFlagsLive{true}": {
+        "Desc": ["HostFlagsLive: whether a guest flag that NZCV holds is read at the block's start or later. The flag pass clears it where none is"],
         "SwitchGen": false,
         "RAOverride": "0",
         "JITDispatchOverride": "NoOp"
@@ -1664,6 +1665,16 @@
         "Desc": ["Dest = Slot == Thunk ? Target : Slot, without touching NZCV",
                  "FEX_FOLDCFGDISPATCH's exit target, chosen with a branch so the exit doesn't wait for the slot's load"
         ],
+        "DestSize": "FEXCore::IR::OpSize::i64Bit"
+      },
+      "SaveInlinedRetRIP GPR:$Src": {
+        "Desc": ["Keeps Src in TMP4 for a LoadInlinedRetRIP, which can be in a following block. Nothing in between may write TMP4",
+                 "FEX_INLINECALLS_CLONELEAF's return address, from one compare of an inlined callee's ret to the next"
+        ],
+        "HasSideEffects": true
+      },
+      "GPR = LoadInlinedRetRIP": {
+        "Desc": ["Dest = the Src of the last SaveInlinedRetRIP"],
         "DestSize": "FEXCore::IR::OpSize::i64Bit"
       },
       "GPR = MaskGenerateFromBitWidth GPR:$BitWidth": {

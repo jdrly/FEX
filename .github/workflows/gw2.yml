@@ -600,7 +600,7 @@ jobs:
             -DENABLE_VIXL_DISASSEMBLER=True -DBUILD_TESTING=True -DBUILD_THUNKS=False -DBUILD_FEXCONFIG=False
           cmake --build build --target TestHarnessRunner CodeSizeValidation asm_files instcountci_test_files \
             FEXCore_Tests_LookupCache FEXCore_Tests_SuspendWithoutPoll FEXCore_Tests_APFLG FEXCore_Tests_FoldCFGDispatch \
-            FEXCore_Tests_BlockMap FEXCore_Tests_DroppedBlocks
+            FEXCore_Tests_BlockMap FEXCore_Tests_DroppedBlocks FEXCore_Tests_CodegenSwitches
           ccache --show-stats
       - name: Save ccache
         if: ${{ !cancelled() }}
@@ -661,15 +661,15 @@ jobs:
           fi
           if runs cuts; then
             # #343's, #391's, #395's, #390's, #393's, #454's, #455's and #394's switches with the lookups,
-            # as a dev build of my app runs them. The name is from #164's two switches, dropped on
-            # 2026-11-27 (docs/gw2/adr/0013).
-            suite asm-cuts '/Test_64Bit_.*\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1 FEX_SCALARUPPER=1
+            # as a dev build of my app runs them, and #739's two for the code of a block. The name is from
+            # #164's two switches, dropped on 2026-11-27 (docs/gw2/adr/0013).
+            suite asm-cuts '/Test_64Bit_.*\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1 FEX_SCALARUPPER=1 FEX_CODEGENCUTS=1 FEX_IFCONVERSION=1
           fi
           if runs inline; then
             # the same with #408's FEX_INLINECALLS at 64 and no list: every direct call to a callee that
-            # qualifies compiles into its caller's unit. Its failures have to be asm-cuts', so it is kept
-            # out of the reference comparison as a .list too.
-            suite asm-inline '/Test_64Bit_.*\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1 FEX_SCALARUPPER=1 FEX_INLINECALLS=64
+            # qualifies compiles into its caller's unit, a small leaf once for each call (#739). Its failures
+            # have to be asm-cuts', so it is kept out of the reference comparison as a .list too.
+            suite asm-inline '/Test_64Bit_.*\.asm$' FEX_HOSTFEATURES=disablesve,disableafp FEX_RETURNLOOKUPOUTOFLINE=1 FEX_GUESTADDRESSLITERALS=1 FEX_FOLDBRANCHPASTMARKERS=1 FEX_ABIFLAGS=both FEX_MEMCPYTAIL=1 FEX_BITTESTFOLD=1 FEX_COPYPROP=1 FEX_INDIRECTCALLCACHE=1 FEX_SCALARUPPER=1 FEX_CODEGENCUTS=1 FEX_IFCONVERSION=1 FEX_INLINECALLS=64 FEX_INLINECALLS_CLONELEAF=1
             mv "$out/asm-inline.failed" "$out/asm-inline.list"
             if ! diff <(sed 's/^asm-inline /asm-cuts /' "$out/asm-inline.list" | LC_ALL=C sort) <(LC_ALL=C sort "$out/asm-cuts.failed") >"$out/asm-inline.diff"; then
               echo "::error::the asm tests fail differently with FEX_INLINECALLS=64 (< with it, > asm-cuts)"
@@ -682,9 +682,9 @@ jobs:
           fi
           # FEXCore API tests: lookup cache unmark-before-free (jdrly/gw2-on-mac#406),
           # FEX_SUSPENDWITHOUTPOLL relocator + safe-point metadata (jdrly/gw2-on-mac#410),
-          # Apple APFLG flag state + codegen (jdrly/gw2-on-mac#397), and what can still lead to a block after a
-          # write dropped it (jdrly/gw2-on-mac#731)
-          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch|BlockMap|DroppedBlocks)\.FEXCore_Tests$'
+          # Apple APFLG flag state + codegen (jdrly/gw2-on-mac#397), what can still lead to a block after a
+          # write dropped it (jdrly/gw2-on-mac#731), and guest code with #739's four switches off and on
+          suite apitests '\.(LookupCache|SuspendWithoutPoll|APFLG|FoldCFGDispatch|BlockMap|DroppedBlocks|CodegenSwitches)\.FEXCore_Tests$'
           # Verify FEX_HOSTFEATURES=enableapflg gracefully falls back on non-Apple Linux arm64
           suite asm-apflg-fallback 'Flags/(AF_negative_imm|APFLG_loop_passthrough|APFLG_repe_cmps)\.asm$' FEX_HOSTFEATURES=disablesve,disableafp,enableapflg
           LC_ALL=C sort "$out"/*.failed >"$out/failures"
