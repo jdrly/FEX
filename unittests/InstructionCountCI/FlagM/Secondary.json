@@ -11,7 +11,7 @@
       "RPRES",
       "AFP"
     ],
-    "BinaryCacheVersion": 86
+    "BinaryCacheVersion": 87
   },
   "Instructions": {
     "ucomiss xmm0, xmm1": {
