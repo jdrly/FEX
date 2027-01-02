@@ -1,7 +1,16 @@
 # An option that won in play becomes the default
 
-Decided 2026-11-19. Status: accepted, amended 2026-12-26: no option becomes a default because it won
-in one game.
+Decided 2026-11-19. Status: accepted, amended 2026-12-26 (no single-game default promotions) and
+2027-01-02 (exception for zero-codegen-churn upstream `athei/FEX` backports).
+
+## Amended 2027-01-02: upstream `athei/FEX` backports without codegen churn
+
+Zero-codegen-churn commits backported directly from upstream `athei/FEX` (commits that the next Mach9
+engine base will bring, leaving `FormatVersion` and all `InstructionCountCI` listings unchanged) may
+land without a new `FEX_*` option, following the `#381` (`upstream-shufps` in `docs/gw2/SERIES.md`)
+precedent so a fork-only switch does not conflict when the base advances. Every fork-authored feature
+and every JIT optimization that changes code generation still stays behind an off-by-default `FEX_*`
+option under ADR 0002 and the 2026-12-26 amendment below.
 
 ## Amended 2026-12-26: single-game promotions are frozen
 
@@ -38,7 +47,8 @@ need the block find it from the host PC.
 
 - `FEX_DISPATCHERL1LOOKUP=0` gives back the engine's dispatcher, and `FEX_ENTRYHEADERLOOKUP=0` the
   header store at every entry. With both at 0 and nothing else set, the fork behaves as the
-  engine's FEX again.
+  engine's FEX again apart from zero-codegen-churn `athei/FEX` backports carried under the
+  2027-01-02 amendment.
 - A default reaches every x86_64 process, not just the game. Steam, its web helper and the
   launcher run both lookups from 0.2.0-rc.1 on. They never ran them in play before, since dev
   builds set them for `Gw2-64.exe` only. If Steam hangs again as in #264, a start with both at 0

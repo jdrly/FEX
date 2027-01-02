@@ -50,7 +50,10 @@ nothing, so the rule doesn't stop work here. What it does mean:
   entry in `FEXCore/Source/Interface/Config/Config.json.in`, so a rule in my app can set it for
   one program. It stays off by default, and each app turns it on for its game's executable, unless it
   is verified in every active ARM64 game. `FEX_DISPATCHERL1LOOKUP` and `FEX_ENTRYHEADERLOOKUP` are the
-  two that are on (`docs/gw2/adr/0008-an-option-that-won-in-play-becomes-the-default.md`).
+  two that are on (`docs/gw2/adr/0008-an-option-that-won-in-play-becomes-the-default.md`). Exception:
+  upstream `athei/FEX` backports with zero code-generation churn (`FormatVersion` and
+  `InstructionCountCI` unchanged) that the next engine base will bring may land without a new `FEX_*`
+  switch (ADR 0008, amended 2027-01-02; matching `upstream-shufps` / #381 in `SERIES.md`).
 - I can set `FEX_INLINECALLS_FALLTHROUGH=1` with `FEX_INLINECALLS` or `FEX_INLINECALLS_SMALL`
   to lay out all blocks of a single-site inlined callee between its call and continuation, with
   inverted return checks when return elision does not apply. I leave it off by default.
