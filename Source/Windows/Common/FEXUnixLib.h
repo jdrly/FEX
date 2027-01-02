@@ -86,4 +86,8 @@ void UnregisterSuspendThread(FEXUnixLib_SuspendThreadState* State, bool IsSelf);
 // Apple hardware APFLG (jdrly/gw2-on-mac#397): checks whether the host is a macOS VM (kern.hv_vmm_present).
 bool CheckAPFLGHost(FEXUnixLib_CheckAPFLGHostArgs& Args);
 
+// FEX_BLOCKMAP_DIR: starts the block map (FEXCore/Utils/BlockMap.h) in a new file in Directory. Leaves it off, and no
+// file behind, when that fails.
+bool OpenBlockMap(const char* Directory);
+
 } // namespace FEX::Windows::UnixLib

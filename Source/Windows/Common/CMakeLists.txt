@@ -20,4 +20,5 @@ add_library(CommonWindows STATIC
   UnalignedAccess.cpp)
 
 target_link_libraries(CommonWindows FEXCore_Base)
+set_source_files_properties(FEXUnixLib.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/generated") # git_version.h
 target_include_directories(CommonWindows PRIVATE "${CMAKE_SOURCE_DIR}/Source/Windows/include/")

@@ -14,6 +14,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/HLE/SyscallHandler.h>
+#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/Event.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
@@ -59,7 +60,24 @@ void Dispatcher::EmitDispatcher() {
   const auto DisasmBegin = GetCursorAddress<const vixl::aarch64::Instruction*>();
 #endif
 
+  // Ends the last range of the block map and starts the next one at the cursor. It emits nothing.
+  uint64_t RangeBegin {};
+  uint32_t RangeID {};
+  std::string_view RangeLabel {};
+  const auto MarkRange = [&](std::string_view Label) {
+    if (!BlockMap::Enabled()) {
+      return;
+    }
+    const auto Cursor = GetCursorAddress<uint64_t>();
+    if (Cursor > RangeBegin && !RangeLabel.empty()) {
+      BlockMap::AppendRange(++RangeID, RangeBegin, Cursor, RangeLabel);
+    }
+    RangeBegin = Cursor;
+    RangeLabel = Label;
+  };
+
   DispatchPtr = GetCursorAddress<AsmDispatch>();
+  MarkRange("dispatcher_enter");
 
   // while (true) {
   //    Ptr = FindBlock(RIP)
@@ -95,6 +113,7 @@ void Dispatcher::EmitDispatcher() {
 
   ARMEmitter::ForwardLabel CompileSingleStep;
   AbsoluteLoopTopAddressFillSRA = GetCursorAddress<uint64_t>();
+  MarkRange("dispatcher_fill_sra");
 
   FillStaticRegs();
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
@@ -106,6 +125,7 @@ void Dispatcher::EmitDispatcher() {
   (void)b(&LoopTop);
 
   AbsoluteLoopTopAddressEnterECFillSRA = GetCursorAddress<uint64_t>();
+  MarkRange("ec_enter_fill_sra");
   ldr(STATE, EC_ENTRY_CPUAREA_REG, CPU_AREA_EMULATOR_DATA_OFFSET);
   FillStaticRegs();
 
@@ -117,6 +137,7 @@ void Dispatcher::EmitDispatcher() {
   (void)b(&LoopTop);
 
   AbsoluteLoopTopAddressEnterEC = GetCursorAddress<uint64_t>();
+  MarkRange("ec_enter");
   // Load ThreadState and write the target PC there
   ldr(STATE, EC_ENTRY_CPUAREA_REG, CPU_AREA_EMULATOR_DATA_OFFSET);
   str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
@@ -154,6 +175,7 @@ void Dispatcher::EmitDispatcher() {
 
   (void)Bind(&LoopTop);
   AbsoluteLoopTopAddress = GetCursorAddress<uint64_t>();
+  MarkRange("dispatcher_loop");
 
   // Load in our RIP
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
@@ -191,6 +213,7 @@ void Dispatcher::EmitDispatcher() {
     // Try the thread's L1 cache first. Newly compiled blocks are only added to L1, and FindBlock returns L1 hits
     // without filling L2, so without this every entry from outside the JIT (e.g. native code calling a guest
     // callback on ARM64EC) to such a block would go through CompileBlock.
+    MarkRange("l1_lookup");
     ARMEmitter::ForwardLabel l_L1Miss;
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
     // L1Mask is pre-shifted.
@@ -212,6 +235,7 @@ void Dispatcher::EmitDispatcher() {
     (void)Bind(&l_L1Miss);
   }
 
+  MarkRange("l2_lookup");
   if (DisableL2Cache()) {
     (void)b(&NoBlock);
   } else {
@@ -285,6 +309,7 @@ void Dispatcher::EmitDispatcher() {
 
   {
     ThreadStopHandlerAddressSpillSRA = GetCursorAddress<uint64_t>();
+    MarkRange("thread_stop");
     SpillStaticRegs(TMP1);
 
     ThreadStopHandlerAddress = GetCursorAddress<uint64_t>();
@@ -337,6 +362,7 @@ void Dispatcher::EmitDispatcher() {
 
   {
     ExitFunctionLinkerAddress = GetCursorAddress<uint64_t>();
+    MarkRange("exit_linker");
     EmitSignalGuardedRegion([&]() {
       SpillStaticRegs(TMP1);
 
@@ -373,6 +399,7 @@ void Dispatcher::EmitDispatcher() {
     // Receives IndirectArmData* in LR (right after the arm stub's blr), patches LookupLabel from
     // `b arm` to `nop` once, and jumps to the dispatcher.
     ExitFunctionArmerAddress = GetCursorAddress<uint64_t>();
+    MarkRange("exit_armer");
     EmitSignalGuardedRegion([&]() {
       SpillStaticRegs(TMP1);
 
@@ -401,6 +428,7 @@ void Dispatcher::EmitDispatcher() {
     // Keeps legacy ExitFunctionLink untouched when FEX_INDIRECTCALLCACHE=0 and uses a CMODX-safe
     // B <-> NOP far thunk.
     ExitFunctionLinkerIndirectAddress = GetCursorAddress<uint64_t>();
+    MarkRange("exit_linker_indirect");
     EmitSignalGuardedRegion([&]() {
       SpillStaticRegs(TMP1);
 
@@ -435,6 +463,7 @@ void Dispatcher::EmitDispatcher() {
   // Need to create the block
   {
     (void)Bind(&NoBlock);
+    MarkRange("compile_block");
 
     EmitSignalGuardedRegion([&]() {
       SpillStaticRegs(TMP1);
@@ -477,6 +506,7 @@ void Dispatcher::EmitDispatcher() {
 
   {
     (void)Bind(&CompileSingleStep);
+    MarkRange("compile_single_step");
 
     EmitSignalGuardedRegion([&]() {
       SpillStaticRegs(TMP1);
@@ -526,6 +556,7 @@ void Dispatcher::EmitDispatcher() {
 
     (void)Bind(&l_JumpToJIT);
     DispatcherJumpCheckBegin = GetCursorAddress<uint64_t>();
+    MarkRange("suspend_check");
     ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
     (void)cbnz(ARMEmitter::Size::i32Bit, TMP2, &l_JumpTrap);
     br(TMP1);
@@ -546,6 +577,7 @@ void Dispatcher::EmitDispatcher() {
 
   {
     SignalHandlerReturnAddress = GetCursorAddress<uint64_t>();
+    MarkRange("signal_return");
 
     // Now to get back to our old location we need to do a fault dance
     // We can't use SIGTRAP here since gdb catches it and never gives it to the application!
@@ -566,6 +598,7 @@ void Dispatcher::EmitDispatcher() {
     // Instead of double faulting, clean up state and jump to the frontend to handle this.
     // `FEXCore::Core::CpuStateFrame::SynchronousFaultData` needs to be setup at this point.
     GuestSignal_SynchronousFault = GetCursorAddress<uint64_t>();
+    MarkRange("synchronous_fault");
 
     SpillStaticRegs(TMP1);
 
@@ -582,6 +615,7 @@ void Dispatcher::EmitDispatcher() {
 
   {
     ThreadPauseHandlerAddressSpillSRA = GetCursorAddress<uint64_t>();
+    MarkRange("thread_pause");
     SpillStaticRegs(TMP1);
 
     ThreadPauseHandlerAddress = GetCursorAddress<uint64_t>();
@@ -620,6 +654,7 @@ void Dispatcher::EmitDispatcher() {
     // When the thunk itself returns, it'll do its regular return logic there
     // void ReentrantCallback(FEXCore::Core::InternalThreadState *Thread, uint64_t RIP);
     CallbackPtr = GetCursorAddress<JITCallback>();
+    MarkRange("jit_callback");
 
     // We expect the thunk to have previously pushed the registers it was using
     PushCalleeSavedRegisters();
@@ -697,6 +732,7 @@ void Dispatcher::EmitDispatcher() {
     // All dynamic and static registers are spilled coming in to this handler.
     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
     ThreadDispatchSyscallHandler = GetCursorAddress<uint64_t>();
+    MarkRange("syscall");
 
     // Store in the state that we are in a syscall
     // 16bit LoadConstant to be a single instruction
@@ -732,6 +768,7 @@ void Dispatcher::EmitDispatcher() {
     // All dynamic and static registers are spilled coming in to this handler.
     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
     ThreadDispatchCPUIDHandler = GetCursorAddress<uint64_t>();
+    MarkRange("cpuid");
 
     // CPUID behaves like an ISB.
     isb();
@@ -816,6 +853,7 @@ void Dispatcher::EmitDispatcher() {
     // All dynamic and static registers are spilled coming in to this handler.
     // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
     ThreadDispatchRemoveCodeEntry = GetCursorAddress<uint64_t>();
+    MarkRange("remove_code_entry");
 
     // Arguments are already in x0, x1. Just jump to the handler.
     ldr(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadRemoveCodeEntryFromJIT));
@@ -834,6 +872,7 @@ void Dispatcher::EmitDispatcher() {
     (void)b(&LoopTop);
   }
 
+  MarkRange("f64_helpers");
   EmitF64Sin();
   EmitF64Cos();
   EmitF64Tan();
@@ -848,6 +887,7 @@ void Dispatcher::EmitDispatcher() {
   EmitF64FPREM1();
 
   // Interpreter fallbacks
+  MarkRange("fallback_abi");
   {
     constexpr static std::array<FallbackABI, FABI_UNKNOWN> ABIS {{
       FABI_F80_I16_F32_PTR,
@@ -875,6 +915,7 @@ void Dispatcher::EmitDispatcher() {
     }
   }
 
+  MarkRange("dispatcher_literals");
   (void)Bind(&l_CTX);
   dc64(reinterpret_cast<uintptr_t>(CTX));
   (void)Bind(&l_Sleep);
@@ -893,6 +934,7 @@ void Dispatcher::EmitDispatcher() {
 
   Start = reinterpret_cast<uint64_t>(DispatchPtr);
   End = GetCursorAddress<uint64_t>();
+  MarkRange("");
   ClearICache(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
 
   if (CTX->Config.BlockJITNaming()) {

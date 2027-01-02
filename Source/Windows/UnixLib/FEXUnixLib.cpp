@@ -7,6 +7,9 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -15,6 +18,7 @@
 #endif
 #ifdef __APPLE__
 #include <mach/kern_return.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #endif
 #include <unistd.h>
@@ -555,6 +559,92 @@ static NTSTATUS FEXUnixLib_CheckAPFLGHostHandler(void* _Args) {
   return STATUS_SUCCESS;
 }
 
+static uint64_t GetBlockMapTicks() {
+#ifdef __APPLE__
+  return mach_continuous_time();
+#else
+  timespec Time {};
+  clock_gettime(CLOCK_MONOTONIC, &Time);
+  return static_cast<uint64_t>(Time.tv_sec) * 1'000'000'000 + static_cast<uint64_t>(Time.tv_nsec);
+#endif
+}
+
+static void* MapBlockMapFile(int FD, uint64_t Capacity, uint64_t MinAddress) {
+  // The file is sparse, and a store to a page the disk has no room for raises SIGBUS. So leave the map off when space is
+  // short, with as much again to spare for what else is written meanwhile.
+  struct statvfs FS {};
+  if (fstatvfs(FD, &FS) != 0 || static_cast<uint64_t>(FS.f_bavail) * FS.f_frsize < Capacity * 2) {
+    return nullptr;
+  }
+  if (ftruncate(FD, static_cast<off_t>(Capacity)) != 0) {
+    return nullptr;
+  }
+  // MinAddress is only a hint, see FEXUnixLib_MapFileHandler
+  void* Base = mmap(reinterpret_cast<void*>(MinAddress), Capacity, PROT_READ | PROT_WRITE, MAP_SHARED, FD, 0);
+  if (Base == MAP_FAILED) {
+    return nullptr;
+  }
+  if (reinterpret_cast<uint64_t>(Base) < MinAddress) {
+    munmap(Base, Capacity);
+    return nullptr;
+  }
+  return Base;
+}
+
+static NTSTATUS FEXUnixLib_OpenBlockMapHandler(void* _Args) {
+  auto Args = reinterpret_cast<FEXUnixLib_OpenBlockMapArgs*>(_Args);
+  Args->Base = nullptr;
+
+  // With a slash at its end, O_NOFOLLOW would follow a link
+  std::string Directory = Args->Directory;
+  while (!Directory.empty() && Directory.back() == '/') {
+    Directory.pop_back();
+  }
+  if (Directory.empty() || Directory.front() != '/') {
+    return STATUS_INTERNAL_ERROR;
+  }
+
+  const int DirFD = open(Directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (DirFD == -1) {
+    return STATUS_INTERNAL_ERROR;
+  }
+
+  struct stat Stat {};
+  if (fstat(DirFD, &Stat) == 0 && Stat.st_uid == geteuid() && !(Stat.st_mode & (S_IWGRP | S_IWOTH))) {
+    const std::string Name = "fex-blockmap-" + std::to_string(getpid()) + ".bin";
+    const int FD = openat(DirFD, Name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (FD != -1) {
+      Args->Base = MapBlockMapFile(FD, Args->Capacity, Args->MinAddress);
+      if (!Args->Base) {
+        unlinkat(DirFD, Name.c_str(), 0);
+      }
+      close(FD);
+    }
+  }
+  close(DirFD);
+  if (!Args->Base) {
+    return STATUS_INTERNAL_ERROR;
+  }
+
+  Args->PID = static_cast<uint32_t>(getpid());
+  Args->TimebaseNumer = 1;
+  Args->TimebaseDenom = 1;
+#ifdef __APPLE__
+  mach_timebase_info_data_t Timebase {};
+  if (mach_timebase_info(&Timebase) == KERN_SUCCESS) {
+    Args->TimebaseNumer = Timebase.numer;
+    Args->TimebaseDenom = Timebase.denom;
+  }
+#endif
+  Args->StartTicks = GetBlockMapTicks();
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS FEXUnixLib_GetBlockMapTicksHandler(void* _Args) {
+  reinterpret_cast<FEXUnixLib_GetBlockMapTicksArgs*>(_Args)->Ticks = GetBlockMapTicks();
+  return STATUS_SUCCESS;
+}
+
 extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_SetHardwareTSOControlHandler,
   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
@@ -571,6 +661,8 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_InstallSuspendHandler,
   FEXUnixLib_RegisterSuspendThreadHandler,
   FEXUnixLib_CheckAPFLGHostHandler,
+  FEXUnixLib_OpenBlockMapHandler,
+  FEXUnixLib_GetBlockMapTicksHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));

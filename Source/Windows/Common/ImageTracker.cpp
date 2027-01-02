@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
 #include <array>
 #include <mutex>
 #include <filesystem>
@@ -10,6 +11,7 @@
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SourcecodeResolver.h>
+#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/fextl/fmt.h>
@@ -113,6 +115,25 @@ static fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> LoadImageRelocat
   return Result;
 }
 
+static uint32_t AppendImageLoad(std::string_view ModuleName, uint64_t Address, const ArchImageNtHeaders* Nt) {
+  // The name alone, as a path can hold the user's. It is in the ANSI code page and the block map wants UTF-8.
+  fextl::string Name {ModuleName.substr(ModuleName.find_last_of('/') + 1).substr(0, 256)};
+  std::ranges::replace_if(Name, [](unsigned char c) { return c >= 0x80; }, '?');
+
+  const auto Lifetime = FEXCore::BlockMap::NextLifetime();
+  FEXCore::BlockMap::Append(
+    {
+      .Kind = FEXCore::BlockMap::FEX_BMAP_KIND_IMAGE_LOAD,
+      .LifetimeID = Lifetime,
+      .Addr0 = Address,
+      .Addr1 = Nt->OptionalHeader.SizeOfImage,
+      .Aux0 = Nt->FileHeader.TimeDateStamp,
+      .Aux1 = Nt->OptionalHeader.SizeOfImage,
+    },
+    {reinterpret_cast<const uint8_t*>(Name.data()), Name.size()});
+  return Lifetime;
+}
+
 ImageTracker::ImageTracker(FEXCore::Context::Context& CTX, bool IsGeneratingCache)
   : CTX {CTX}
   , ExtendedMetaData {FEX::VolatileMetadata::ParseExtendedVolatileMetadata(ExtendedVolatileMetadataConfig())}
@@ -147,6 +168,9 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
     }
 
     ImageInfo = &It->second;
+    if (FEXCore::BlockMap::Enabled()) {
+      ImageInfo->BlockMapLifetime = AppendImageLoad(ModuleName, Address, Nt);
+    }
   }
 
   auto ID = FEXCore::CodeMap::GetBaseFilename(ImageInfo->Info, false);
@@ -210,7 +234,18 @@ void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
   CTX.RemoveForceTSOInformation(Address, Size);
 
   std::unique_lock Lk {ImagesLock};
-  MappedImages.erase(Address);
+  const auto It = MappedImages.find(Address);
+  if (It == MappedImages.end()) {
+    return;
+  }
+  if (It->second.BlockMapLifetime) {
+    const auto& Section = It->second.SectionInfo;
+    FEXCore::BlockMap::Append({.Kind = FEXCore::BlockMap::FEX_BMAP_KIND_IMAGE_UNLOAD,
+                               .LifetimeID = It->second.BlockMapLifetime,
+                               .Addr0 = Address,
+                               .Addr1 = Section.EndVA - Section.BeginVA});
+  }
+  MappedImages.erase(It);
 }
 
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutableFileSection(uint64_t Address) {

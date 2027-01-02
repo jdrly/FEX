@@ -15,6 +15,7 @@
 #pragma once
 
 #include <FEXCore/Core/CoreState.h>
+#include <FEXCore/Utils/BlockMap.h> // Checks its own offsets, which jdrly/wine heatfex.h copies
 #include "Interface/Core/CPUBackend.h"
 #include "Windows/Common/GW2ContractStats.h"
 

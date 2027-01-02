@@ -4,6 +4,7 @@
 
 #include <FEXCore/fextl/memory.h>
 #include <FEXCore/Utils/AllocatorHooks.h>
+#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 
@@ -41,11 +42,22 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
 
   CodeBufferEnd = Ptr + UsableSize();
   CodeBufferOffset = Ptr;
+
+  if (BlockMap::Enabled()) {
+    BlockMapLifetime = BlockMap::NextLifetime();
+    BlockMap::Append(
+      {.Kind = BlockMap::FEX_BMAP_KIND_CODEBUF_ALLOC, .LifetimeID = BlockMapLifetime, .Addr0 = reinterpret_cast<uint64_t>(Ptr), .Addr1 = UsableSize()});
+  }
 }
 
 CodeBuffer::~CodeBuffer() {
   if (FreeCallback) {
     FreeCallback(reinterpret_cast<uint64_t>(Ptr), reinterpret_cast<uint64_t>(Ptr) + UsableSize());
+  }
+  if (BlockMapLifetime) {
+    // Before the free, after which another thread's new buffer can have this address
+    BlockMap::Append(
+      {.Kind = BlockMap::FEX_BMAP_KIND_CODEBUF_RETIRE, .LifetimeID = BlockMapLifetime, .Addr0 = reinterpret_cast<uint64_t>(Ptr), .Addr1 = UsableSize()});
   }
   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
 }
