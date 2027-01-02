@@ -1651,6 +1651,12 @@
           "ResultSize == FEXCore::IR::OpSize::i32Bit || ResultSize == FEXCore::IR::OpSize::i64Bit"
         ]
       },
+      "GPR = CFGDispatchTarget GPR:$Slot, GPR:$Thunk, GPR:$Target": {
+        "Desc": ["Dest = Slot == Thunk ? Target : Slot, without touching NZCV",
+                 "FEX_FOLDCFGDISPATCH's exit target, chosen with a branch so the exit doesn't wait for the slot's load"
+        ],
+        "DestSize": "FEXCore::IR::OpSize::i64Bit"
+      },
       "GPR = MaskGenerateFromBitWidth GPR:$BitWidth": {
         "Desc": ["Generates a bit mask from with a value from [0, 63]",
                  "0 is special cased to full-mask",

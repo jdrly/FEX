@@ -144,6 +144,11 @@ public:
   };
   std::optional<DecodedCode> GetDecodedCode();
 
+  // FEX_FOLDCFGDISPATCH: what the slot at SlotAddress points to, if that is a 64-bit x86 image's Control Flow Guard
+  // dispatch slot and it holds a `jmp rax` of the same image that a change of its page drops the unit for. The thunk's
+  // pages join the unit's CodePages.
+  std::optional<uint64_t> TrackCFGDispatchThunk(uint64_t SlotAddress);
+
 private:
   // To pass any information from instruction prefixes
   // down into the actual instruction handling machinery.
@@ -213,6 +218,9 @@ private:
   const uint8_t* LoopInstStream {};
   // Whether this unit decoded a LOOP/JrCXZ into multiblock range under APFLG (jdrly/gw2-on-mac#397)
   bool HasMultiblockLoopOp {};
+
+  // Whether a unit may be stored, or loaded from a cache keyed on the code between its first and last instruction
+  bool UsesCodeCache() const;
 
   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
   void PruneInlinedBranchDataMasks();

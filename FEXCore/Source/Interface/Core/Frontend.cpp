@@ -2732,6 +2732,76 @@ std::optional<Decoder::DecodedCode> Decoder::GetDecodedCode() {
   return Code;
 }
 
+bool Decoder::UsesCodeCache() const {
+  return CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() || CTX->GetCodeCache().IsGeneratingCache ||
+         EnableCodeCaching() || EnableCodeCacheValidation();
+}
+
+std::optional<uint64_t> Decoder::TrackCFGDispatchThunk(uint64_t SlotAddress) {
+  const auto& State = Thread->CurrentFrame->State;
+  // A step or a breakpoint has to stop on the thunk, full checks validate only the unit's own instructions, and a
+  // cache's key doesn't cover the thunk
+  if (!BlockInfo.Is64BitMode || MaxInst == 1 || State.flags[X86State::RFLAG_TF_RAW_LOC] || State.Dr7 ||
+      CTX->Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || UsesCodeCache()) {
+    return std::nullopt;
+  }
+
+  const auto Image = CTX->SyscallHandler->LookupExecutableFileSection(Thread, SlotAddress);
+  if (!Image) {
+    return std::nullopt;
+  }
+  const uint64_t Base = Image->FileStartVA;
+  uint64_t Size = Image->EndVA - Base;
+
+  // The headers and the slot are the guest's to change or unmap at any time, so each read is bounded and fault-safe
+  const auto Read = [&]<typename T>(uint64_t Offset, T* Value) {
+    return Offset < Size && Size - Offset >= sizeof(T) &&
+           FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Value, reinterpret_cast<const void*>(Base + Offset), sizeof(T)) == sizeof(T);
+  };
+
+  uint16_t DosMagic, Machine, OptionalMagic;
+  uint32_t NtOffset, NtSignature, SizeOfImage, NumDirectories, LoadConfig, LoadConfigSize;
+  // IMAGE_DOS_HEADER, then IMAGE_NT_HEADERS64, whose OptionalHeader is at 0x18
+  if (!Read(0, &DosMagic) || DosMagic != 0x5A4D || !Read(0x3C, &NtOffset) || !Read(uint64_t {NtOffset}, &NtSignature) ||
+      NtSignature != 0x4550 || !Read(uint64_t {NtOffset} + 0x04, &Machine) || Machine != 0x8664 ||
+      !Read(uint64_t {NtOffset} + 0x18, &OptionalMagic) || OptionalMagic != 0x20B || !Read(uint64_t {NtOffset} + 0x50, &SizeOfImage)) {
+    return std::nullopt;
+  }
+  Size = std::min<uint64_t>(Size, SizeOfImage);
+
+  // IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG is DataDirectory[10], and the IMAGE_LOAD_CONFIG_DIRECTORY64 there starts with its size
+  if (!Read(uint64_t {NtOffset} + 0x84, &NumDirectories) || NumDirectories <= 10 || !Read(uint64_t {NtOffset} + 0xD8, &LoadConfig) ||
+      !LoadConfig || !Read(uint64_t {LoadConfig}, &LoadConfigSize)) {
+    return std::nullopt;
+  }
+  uint64_t GuardCFDispatchFunctionPointer, CHPEMetadataPointer {}, Thunk;
+  if (LoadConfigSize < 0x80 || !Read(uint64_t {LoadConfig} + 0x78, &GuardCFDispatchFunctionPointer) || GuardCFDispatchFunctionPointer != SlotAddress) {
+    return std::nullopt;
+  }
+  // An ARM64EC image, whose thunk may be native code
+  if (LoadConfigSize >= 0xD0 && (!Read(uint64_t {LoadConfig} + 0xC8, &CHPEMetadataPointer) || CHPEMetadataPointer)) {
+    return std::nullopt;
+  }
+
+  std::array<uint8_t, 2> Code;
+  if (!Read(SlotAddress - Base, &Thunk) || Thunk < Base || Thunk - Base >= Size) {
+    return std::nullopt;
+  }
+
+  // Only where a write needs a change of protection first, which drops the units with the page among their CodePages.
+  // The checks for a write during the compile only know the unit's own instructions. This comes before the read of the
+  // thunk, which would take a guard off its page and could be out of date once the page is tracked.
+  const auto Range = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Thunk);
+  if (Thunk < Range.Base || Thunk + Code.size() > Range.Base + Range.Size || Range.Writable || Range.ValidateCode ||
+      !Read(Thunk - Base, &Code) || Code != std::array<uint8_t, 2> {0xFF, 0xE0}) {
+    return std::nullopt;
+  }
+
+  BlockInfo.CodePages.insert(Thunk & FEXCore::Utils::FEX_PAGE_MASK);
+  BlockInfo.CodePages.insert((Thunk + Code.size() - 1) & FEXCore::Utils::FEX_PAGE_MASK);
+  return Thunk;
+}
+
 void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool KeepsCode) {
   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
   this->KeepsCode = KeepsCode;
@@ -2806,9 +2876,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
 
   // GW2 on Mac (jdrly/gw2-on-mac#408, #528, #533): not with the disk cache or code caching, which would have to store
   // a unit that starts below its entry, and only where multiblock decoding can reach the callee.
-  InlineEnabled = CTX->AnyInliningEnabled() && CTX->Config.Multiblock() && BlockInfo.Is64BitMode && this->MaxInst > 1 &&
-                  !CTX->DiskCache.IsReadingDiskCache() && !CTX->DiskCache.IsWritingDiskCache() && !CTX->GetCodeCache().IsGeneratingCache &&
-                  !EnableCodeCaching() && !EnableCodeCacheValidation();
+  InlineEnabled = CTX->AnyInliningEnabled() && CTX->Config.Multiblock() && BlockInfo.Is64BitMode && this->MaxInst > 1 && !UsesCodeCache();
   SmallInlineEnabled = InlineEnabled && CTX->Config.InlineCallsSmall() != 0;
 }
 
