@@ -2655,7 +2655,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       const uint32_t NextSmallRetries = SmallInlineRetries + (SmallInlineRetry ? 1 : 0);
       const bool KeepInline = InlineEnabled && NextInlineRetries < MaxInlineRetries;
       const bool KeepSmall = SmallInlineEnabled && NextSmallRetries < MaxSmallInlineRetries;
-      SetupDecodeInstructionsAtEntry(Thread, EntryPoint, MaxInst);
+      SetupDecodeInstructionsAtEntry(Thread, EntryPoint, MaxInst, KeepsCode);
       InlineRejected = std::move(Rejected);
       SmallInlineRejected = std::move(SmallRejected);
       InlineRetries = NextInlineRetries;
@@ -2711,7 +2711,7 @@ bool Decoder::InstMatchesDecoded(uint64_t Address, std::span<const uint8_t> Code
 }
 
 std::optional<Decoder::DecodedCode> Decoder::GetDecodedCode() {
-  if (BlockInfo.InValidatedRange ||
+  if (BlockInfo.InValidatedRange || BlockInfo.FollowsTargets ||
       std::ranges::any_of(BlockInfo.Blocks, [](const auto& Block) { return Block.BlockStatus != DecodedBlockStatus::SUCCESS; })) {
     return std::nullopt;
   }
@@ -2788,6 +2788,7 @@ bool Decoder::TrackNativeLeafCall() {
   for (size_t i = 0;; ++i) {
     if (const auto Leaf = CTX->SyscallHandler->FindNativeLeaf(Thread, Target, Pages)) {
       BlockInfo.CodePages.insert(Pages.begin(), Pages.end());
+      BlockInfo.FollowsTargets = true;
       BlockInfo.NativeLeafCalls.insert_or_assign(DecodeInst->PC, *Leaf);
       return true;
     }
@@ -2854,6 +2855,8 @@ std::optional<Decoder::CFGDispatchThunk> Decoder::TrackCFGDispatchThunk(uint64_t
   if (LoadConfigSize >= 0xD0 && (!Read(uint64_t {LoadConfig} + 0xC8, &CHPEMetadataPointer) || CHPEMetadataPointer)) {
     return std::nullopt;
   }
+  // Also if the checks below fail, as they can pass at the next compile
+  BlockInfo.FollowsTargets = true;
 
   // Before the read, as a value from before the page is tracked could be out of date. An unaligned slot can be on two pages.
   const bool SlotIsConstant =
@@ -2947,6 +2950,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.CodePages = {CurrentCodePage};
   BlockInfo.InWritableRange = false;
   BlockInfo.InValidatedRange = false;
+  BlockInfo.FollowsTargets = false;
   FetchedInsts.clear();
   // A compile copies the guest's bytes again
   InstBytesStart = nullptr;

@@ -74,6 +74,8 @@ public:
     // Some of the decoded code lies in a range whose code is validated, see ExecutableRangeInfo::ValidateCode. The
     // blocks with an instruction there have ForceFullSMCDetection.
     bool InValidatedRange {};
+    // What the unit was compiled to depends on guest memory outside of its instructions, see CanFollowTargets
+    bool FollowsTargets {};
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
@@ -139,8 +141,8 @@ public:
 
   // The guest memory of the instructions the decoder decoded, by address, and the bytes it read there one after the other.
   // Nothing if the decoded code isn't a function of them: an instruction couldn't be decoded or fetched, checks itself as
-  // it runs, or was read twice with a write in between. The two null bytes that end a block aren't in it: the block only
-  // ends there, and what follows is looked up when it runs.
+  // it runs, follows its target, or was read twice with a write in between. The two null bytes that end a block aren't in
+  // it: the block only ends there, and what follows is looked up when it runs.
   struct DecodedCode {
     fextl::vector<std::pair<uint64_t, uint64_t>> Ranges;
     fextl::vector<uint8_t> Bytes;

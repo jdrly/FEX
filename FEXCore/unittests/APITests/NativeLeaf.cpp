@@ -1613,12 +1613,18 @@ TEST_CASE("NativeLeafCalls - every other call is the ordinary one") {
 
 TEST_CASE("NativeLeafCalls - a change of any page a call follows drops the caller") {
   const auto Page = GENERATE(SLOTS, STUBS, DLL_SLOTS, DLL_ENTRIES, DLL_FUNCTIONS, DLL_FUNCTIONS + PAGE);
-  CAPTURE(Page);
+  // FEX keeps a block it compiles again, to map it once more while the code is the same
+  const bool DroppedBefore = GENERATE(false, true);
+  CAPTURE(Page, DroppedBefore);
   Guest G {On};
   G.PutCaller(TEXT, "floorf", Via::Forward);
   REQUIRE(G.HasLeaf(TEXT));
   CHECK(G.Watches(Page));
   CHECK(G.Run(TEXT).Ordinary == 0);
+  if (DroppedBefore) {
+    G.InvalidatePage(TEXT);
+    CHECK(G.Run(TEXT).Ordinary == 0);
+  }
 
   if (!Guest::IsCode(Page)) {
     CHECK(G.Protect(Page, PAGE_READWRITE, TEXT));
