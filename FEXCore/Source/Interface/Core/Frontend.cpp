@@ -1577,6 +1577,7 @@ Decoder::SmallPreScanResult Decoder::PreScanSmallCallee(uint64_t Target, uint64_
   const uint64_t RangeStart = std::min(EntryPoint, Target);
 
   fextl::map<uint64_t, ScannedInst> Scanned;
+  bool HasCall = false;
   fextl::vector<WorkItem> Work;
   Work.push_back({Target, true, false});
 
@@ -1685,6 +1686,7 @@ Decoder::SmallPreScanResult Decoder::PreScanSmallCallee(uint64_t Target, uint64_
           AtBlockStart = false;
           continue;
         }
+        HasCall = true;
         Work.push_back({End, false, true});
         break;
       }
@@ -1779,6 +1781,9 @@ Decoder::SmallPreScanResult Decoder::PreScanSmallCallee(uint64_t Target, uint64_
     }
   }
 
+  if (CTX->Config.InlineCallsCloneLeaf() && !HasCall && Scanned.size() <= MaxCloneInstructions) {
+    SmallCloneCandidates.insert(Target);
+  }
   return SmallPreScanResult::Accept;
 }
 
@@ -1787,9 +1792,12 @@ bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
     return false;
   }
   const bool Small = !CTX->InlineCallSite(ReturnRIP);
+  const auto Inlined = BlockInfo.InlinedCalls.find(Target);
+  const bool IsInlined = Inlined != BlockInfo.InlinedCalls.end();
   if (Small) {
     if (!Target || !SmallInlineEnabled || !SmallInlineBudget() || SmallInlineRejected.contains(Target) ||
-        IsSmallInlineNegCached(Target) || BlockInfo.InlinedCalls.contains(Target)) {
+        IsSmallInlineNegCached(Target) ||
+        (IsInlined && (!SmallCloneCandidates.contains(Target) || Inlined->second.size() >= MaxCloneSites))) {
       return false;
     }
   }
@@ -1798,7 +1806,7 @@ bool Decoder::TryInlineCall(uint64_t Target, uint64_t ReturnRIP) {
     return false;
   }
 #endif
-  if (Small) {
+  if (Small && !IsInlined) {
     const auto Scan = PreScanSmallCallee(Target, ReturnRIP);
     if (Scan != SmallPreScanResult::Accept) {
       if (Scan == SmallPreScanResult::RejectIntrinsic) {
@@ -1855,6 +1863,7 @@ void Decoder::CheckInlinedCallees() {
   };
 
   fextl::map<uint64_t, uint64_t> Instructions;
+  fextl::set<uint64_t> Callers;
   for (const auto& Block : BlockInfo.Blocks) {
     const uint64_t Origin = BlockOriginOf(Block.Entry);
     if (Origin) {
@@ -1915,6 +1924,7 @@ void Decoder::CheckInlinedCallees() {
       continue;
     }
     if (Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+      Callers.insert(Origin);
       if (auto Site = BlockInfo.InlinedCallSites.find(End); Site != BlockInfo.InlinedCallSites.end() && Last.OP == 0xE8) {
         // The callee's entry is its own block, and the ret has a return site to go back to
         const auto Callee = FindBlock(Site->second);
@@ -1967,9 +1977,16 @@ void Decoder::CheckInlinedCallees() {
     }
   }
 
-  // Skip Small inlining for multi-site targets in the same unit so tiny shared leaves never hit ReloadRIP().
+  // Skip Small inlining for multi-site targets in the same unit so tiny shared leaves never hit ReloadRIP(). A cloned
+  // callee's ret has a single return site.
   for (const auto& [Callee, Sites] : BlockInfo.InlinedCalls) {
-    if (Sites.size() > 1 && SmallInlineCandidates.contains(Callee)) {
+    if (Sites.size() == 1) {
+      continue;
+    }
+    if (CTX->Config.InlineCallsCloneLeaf() && Sites.size() <= MaxCloneSites && Instructions[Callee] <= MaxCloneInstructions &&
+        !Callers.contains(Callee)) {
+      BlockInfo.ClonedCallees.insert(Callee);
+    } else if (SmallInlineCandidates.contains(Callee)) {
       RejectSmallInline(Callee);
     }
   }
@@ -2011,7 +2028,8 @@ void Decoder::CheckInlinedCallees() {
 // the target of each back edge, from a depth-first walk of the unit's blocks, whose loop holds such a block. Every
 // cycle has a back edge, and its loop, the blocks that reach the edge's source without passing its target, holds the
 // whole cycle. The ret of a callee with several calls in the unit is taken to go back to each of their return sites,
-// which can only add a poll.
+// which can only add a poll. A cloned callee's goes back to the one its copy is for, so a call to it goes straight on to
+// its return site here.
 void Decoder::FindLoopsNeedingSuspendCheck() {
   auto& Blocks = BlockInfo.Blocks;
   const size_t Count = Blocks.size();
@@ -2048,7 +2066,7 @@ void Decoder::FindLoopsNeedingSuspendCheck() {
     } else if (Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
       if (auto Site = BlockInfo.InlinedCallSites.find(End); Site != BlockInfo.InlinedCallSites.end() && Last.OP == 0xE8) {
         NeedsLoopPoll[i] = true;
-        Add(Site->second);
+        Add(BlockInfo.ClonedCallees.contains(Site->second) ? End : Site->second);
       } else {
         Add(End);
       }
@@ -2056,7 +2074,8 @@ void Decoder::FindLoopsNeedingSuspendCheck() {
       switch (Last.OP) {
       case 0xC2:
       case 0xC3:
-        if (auto Sites = BlockInfo.InlinedCalls.find(Block.InlineOrigin); Block.InlineOrigin && Sites != BlockInfo.InlinedCalls.end()) {
+        if (auto Sites = BlockInfo.InlinedCalls.find(Block.InlineOrigin);
+            Block.InlineOrigin && Sites != BlockInfo.InlinedCalls.end() && !BlockInfo.ClonedCallees.contains(Block.InlineOrigin)) {
           for (auto Site : Sites->second) {
             Add(Site);
           }
@@ -2153,6 +2172,29 @@ void Decoder::FindLoopsNeedingSuspendCheck() {
       Work.insert(Work.end(), Preds[Node].begin(), Preds[Node].end());
     }
     Blocks[Header].SuspendCheck = NeedsPoll;
+  }
+}
+
+// The blocks the decoder made for a cloned callee become the copy for the first call to it. The copies for the others
+// follow all blocks of the unit, so the ones before them stay sorted.
+void Decoder::CloneCallees() {
+  const size_t Count = BlockInfo.Blocks.size();
+  for (const uint64_t Callee : BlockInfo.ClonedCallees) {
+    const auto& Sites = BlockInfo.InlinedCalls.at(Callee);
+    for (const uint64_t Site : Sites) {
+      for (size_t i = 0; i < Count; ++i) {
+        if (BlockInfo.Blocks[i].InlineOrigin != Callee) {
+          continue;
+        }
+        if (Site == Sites.front()) {
+          BlockInfo.Blocks[i].CloneSite = Site;
+        } else {
+          auto Copy = BlockInfo.Blocks[i];
+          Copy.CloneSite = Site;
+          BlockInfo.Blocks.push_back(std::move(Copy));
+        }
+      }
+    }
   }
 }
 
@@ -2677,6 +2719,8 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
   if (WantsDataMasks) {
     PruneInlinedBranchDataMasks();
   }
+
+  CloneCallees();
 }
 
 bool Decoder::WritableCodeUnchanged() const {
@@ -2911,12 +2955,14 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   BlockInfo.EntryPoints = {PC};
   BlockInfo.InlinedCalls.clear();
   BlockInfo.InlinedCallSites.clear();
+  BlockInfo.ClonedCallees.clear();
   BlockInfo.NativeLeafCalls.clear();
   BlockOrigin.clear();
   InvalidBlocks.clear();
   CurrentOrigin = 0;
   InlineRejected.clear();
   SmallInlineCandidates.clear();
+  SmallCloneCandidates.clear();
   SmallInlineRejected.clear();
   InlineRetry = false;
   SmallInlineRetry = false;

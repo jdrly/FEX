@@ -16,6 +16,10 @@ foreach(TEST ${TESTS})
     # They build Source/Windows/Common/InvalidationTracker.cpp for the host
     target_include_directories(FEXCore_Tests_${TEST_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/FakeNT")
   endif()
+  if (TEST_NAME STREQUAL "CodegenSwitches")
+    # For FetchHostFeatures
+    target_link_libraries(FEXCore_Tests_${TEST_NAME} PRIVATE Common)
+  endif()
   if (TEST_NAME STREQUAL "NativeLeaf")
     # The simulator runs the bodies of the ARM64EC build, so they are assembled for AArch64 whatever the host is
     set(LEAVES "${CMAKE_SOURCE_DIR}/Source/Windows/ARM64EC/NativeLeaves.S")

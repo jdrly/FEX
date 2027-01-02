@@ -5,6 +5,7 @@ tags: backend|arm64
 $end_info$
 */
 
+#include "Interface/Context/Context.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
 #include "Interface/Core/JIT/JITClass.h"
 
@@ -77,7 +78,7 @@ namespace FEXCore::CPU {
     }                                                                                                                               \
   }
 
-#define DEF_ZIPOP(FEXOp, ARMOp)                                                                                                     \
+#define DEF_ZIPOP(FEXOp, ARMOp, DupLane)                                                                                            \
   DEF_OP(FEXOp) {                                                                                                                   \
     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
     const auto OpSize = IROp->Size;                                                                                                 \
@@ -95,6 +96,8 @@ namespace FEXCore::CPU {
     } else {                                                                                                                        \
       if (OpSize == IR::OpSize::i64Bit) {                                                                                           \
         ARMOp(SubRegSize, Dst.D(), VectorLower.D(), VectorUpper.D());                                                               \
+      } else if (CTX->Config.CodegenCuts() && SubRegSize == ARMEmitter::SubRegSize::i64Bit && VectorLower == VectorUpper) {         \
+        dup(SubRegSize, Dst.Q(), VectorLower.Q(), DupLane);                                                                         \
       } else {                                                                                                                      \
         ARMOp(SubRegSize, Dst.Q(), VectorLower.Q(), VectorUpper.Q());                                                               \
       }                                                                                                                             \
@@ -238,12 +241,12 @@ DEF_BINOP(VUQSub, uqsub)
 DEF_BINOP(VSQAdd, sqadd)
 DEF_BINOP(VSQSub, sqsub)
 
-DEF_ZIPOP(VZip, zip1)
-DEF_ZIPOP(VZip2, zip2)
-DEF_ZIPOP(VUnZip, uzp1)
-DEF_ZIPOP(VUnZip2, uzp2)
-DEF_ZIPOP(VTrn, trn1)
-DEF_ZIPOP(VTrn2, trn2)
+DEF_ZIPOP(VZip, zip1, 0)
+DEF_ZIPOP(VZip2, zip2, 1)
+DEF_ZIPOP(VUnZip, uzp1, 0)
+DEF_ZIPOP(VUnZip2, uzp2, 1)
+DEF_ZIPOP(VTrn, trn1, 0)
+DEF_ZIPOP(VTrn2, trn2, 1)
 
 DEF_FUNOP(VFSqrt, fsqrt)
 DEF_FUNOP(VFAbs, fabs)

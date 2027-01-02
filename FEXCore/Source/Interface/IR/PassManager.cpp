@@ -70,15 +70,25 @@ void PassManager::Finalize() {
 void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
   FEX_CONFIG_OPT(DisablePasses, O0);
   FEX_CONFIG_OPT(ScalarUpper, SCALARUPPER);
+  FEX_CONFIG_OPT(IfConversion, IFCONVERSION);
 
   // We only specifically disable optimization passes if desired, as IR output should
   // still be well-formed regardless of the modifications made to it.
   if (!DisablePasses()) {
     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
-    InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HasSuspendInterruptCheck()));
     // With FEAT_AFP a scalar operation keeps the upper bits itself
-    if (ScalarUpper() && !ctx->HostFeatures.SupportsAFP) {
+    const bool RunScalarUpper = ScalarUpper() && !ctx->HostFeatures.SupportsAFP;
+    // CodegenCuts: the flag pass's copy propagation reads what ScalarUpper finds
+    if (RunScalarUpper && ctx->Config.CodegenCuts) {
       InsertPass(CreateScalarUpperPass());
+    }
+    InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HasSuspendInterruptCheck()));
+    if (RunScalarUpper && !ctx->Config.CodegenCuts) {
+      InsertPass(CreateScalarUpperPass());
+    }
+    // Its analysis is ScalarUpper's, which takes an ARM scalar operation to zero the upper bits
+    if (IfConversion() && !ctx->HostFeatures.SupportsAFP) {
+      InsertPass(CreateIfConversionPass());
     }
   }
 

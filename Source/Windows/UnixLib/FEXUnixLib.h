@@ -21,6 +21,7 @@ enum class FEXUnixLibFunctions : uint32_t {
   CheckAPFLGHost,
   OpenBlockMap,
   GetBlockMapTicks,
+  CheckSupportsTPIDR_CPU,
   MAX,
 };
 
@@ -189,3 +190,9 @@ struct FEXUnixLib_GetBlockMapTicksArgs {
   uint64_t Ticks;
 };
 static_assert(sizeof(FEXUnixLib_GetBlockMapTicksArgs) == 8);
+
+// FEX_RDTSCP: whether macOS keeps the CPU index in TPIDR_EL0[11:0]
+struct FEXUnixLib_CheckSupportsTPIDR_CPU {
+  uint32_t Result;
+};
+static_assert(sizeof(FEXUnixLib_CheckSupportsTPIDR_CPU) == 4);

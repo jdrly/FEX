@@ -166,6 +166,12 @@ static uint32_t GetCPUID_TPIDRRO() {
   return Result;
 }
 
+static uint32_t GetCPUID_TPIDR() {
+  uint64_t Result {};
+  __asm("mrs %[Res], TPIDR_EL0" : [Res] "=r"(Result));
+  return Result & 0xfff;
+}
+
 void CPUIDEmu::SetupHostHybridFlag() {
   FEX_CONFIG_OPT(HideHybrid, HIDEHYBRID);
   PerCPUData.resize(Cores);
@@ -688,8 +694,8 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
 #ifndef _WIN32
     constexpr uint32_t SUPPORTS_RDPID = 1;
 #else
-    // RDPID under WIN32 is only supported if CPUIndex is available in TPIDRRO.
-    const uint32_t SUPPORTS_RDPID = SupportsCPUIndexInTPIDRRO;
+    // RDPID under WIN32 is only supported if CPUIndex is available in TPIDRRO or TPIDR.
+    const uint32_t SUPPORTS_RDPID = SupportsCPUIndexInTPIDRRO || CTX->HostFeatures.SupportsCPUIndexInTPIDR;
 #endif
 
     // Disable Enhanced REP MOVS when TSO is enabled.
@@ -1107,8 +1113,8 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0001h(uint32_t Leaf) con
 #ifndef _WIN32
   constexpr uint32_t SUPPORTS_RDTSCP = 1;
 #else
-  // RDTSCP under WIN32 is only supported if CPUIndex is available in TPIDRRO.
-  const uint32_t SUPPORTS_RDTSCP = SupportsCPUIndexInTPIDRRO;
+  // RDTSCP under WIN32 is only supported if CPUIndex is available in TPIDRRO or TPIDR.
+  const uint32_t SUPPORTS_RDTSCP = SupportsCPUIndexInTPIDRRO || CTX->HostFeatures.SupportsCPUIndexInTPIDR;
 #endif
   FEXCore::CPUID::FunctionResults Res {};
 
@@ -1435,6 +1441,8 @@ CPUIDEmu::CPUIDEmu(const FEXCore::Context::ContextImpl* ctx)
 #ifdef ARCHITECTURE_arm64
   if (SupportsCPUIndexInTPIDRRO) {
     GetCPUID = GetCPUID_TPIDRRO;
+  } else if (CTX->HostFeatures.SupportsCPUIndexInTPIDR) {
+    GetCPUID = GetCPUID_TPIDR;
   }
 #endif
 }

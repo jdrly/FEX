@@ -94,6 +94,13 @@ void OpDispatchBuilder::LEAOp(OpcodeArgs) {
     DstSize = OpAddr == X86Tables::DecodeFlags::FLAG_OPERAND_SIZE_LAST ? OpSize::i16Bit : OpSize::i32Bit;
   }
 
+  if (CTX->Config.CodegenCuts() && Is64BitMode && DstSize == OpSize::i32Bit && !Op->Src[0].IsGPR()) {
+    // 32-bit adds get the low half of the address right, and zero the upper half of the result
+    const AddressMode A = DecodeAddress(Op, Op->Src[0], MemoryAccessType::DEFAULT, true /* IsLoad */);
+    StoreResultGPR_WithOpSize(Op, Op->Dest, LoadEffectiveAddress(this, A, OpSize::i32Bit, false), DstSize);
+    return;
+  }
+
   auto Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], SrcSize, Op->Flags, {.LoadData = false, .AllowUpperGarbage = SrcSize > DstSize});
   StoreResultGPR_WithOpSize(Op, Op->Dest, Src, DstSize);
 }
@@ -132,25 +139,29 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
 
   // GW2 on Mac (jdrly/gw2-on-mac#518, #533): relocate all blocks of any single-site inlined callee immediately before
   // its continuation so the call and final return fall through, independent of InlineRetElide or CalleeBlocks == 1.
+  // Each copy of a cloned callee has a single site of its own (#739).
   if (WantFallthrough) {
     const auto Base = DualListData.ListBegin();
     for (const auto& [Callee, Sites] : Info->InlinedCalls) {
-      if (Sites.size() != 1) {
+      const bool Cloned = Info->ClonedCallees.contains(Callee);
+      if (Sites.size() != 1 && !Cloned) {
         continue;
       }
-      const auto& Continuation = JumpTargets.at(Sites.front());
-      const auto& CalleeEntry = JumpTargets.at(Callee);
-      if (Continuation.IsEntryPoint || CalleeEntry.IsEntryPoint) {
+      if (std::ranges::any_of(Sites, [&](uint64_t Site) {
+            return JumpTargets.at({0, Site}).IsEntryPoint || JumpTargets.at({Cloned ? Site : 0, Callee}).IsEntryPoint;
+          })) {
         continue;
       }
-      for (const bool Below : {false, true}) {
-        for (const auto& Block : Info->Blocks) {
-          if (Block.InlineOrigin != Callee || (Block.Entry < Callee) != Below) {
-            continue;
+      for (const uint64_t Site : Sites) {
+        for (const bool Below : {false, true}) {
+          for (const auto& Block : Info->Blocks) {
+            if (Block.InlineOrigin != Callee || Block.CloneSite != (Cloned ? Site : 0) || (Block.Entry < Callee) != Below) {
+              continue;
+            }
+            auto Node = GetNewJumpBlock(Block.Entry, Block.CloneSite);
+            Node->Unlink(Base);
+            GetNewJumpBlock(Site)->prepend(Base, Node);
           }
-          auto Node = GetNewJumpBlock(Block.Entry);
-          Node->Unlink(Base);
-          Continuation.BlockEntry->prepend(Base, Node);
         }
       }
       InlineFallthroughCallees.insert(Callee);
@@ -501,7 +512,7 @@ void OpDispatchBuilder::SetInlineInfo(const FEXCore::Frontend::Decoder::DecodedB
   });
 
   for (const auto& [Callee, Sites] : Info->InlinedCalls) {
-    if (Sites.size() != 1) {
+    if (Sites.size() != 1 && !Info->ClonedCallees.contains(Callee)) {
       continue;
     }
 
@@ -649,7 +660,7 @@ bool OpDispatchBuilder::InlinedCall(const X86Tables::DecodedOp& Op, uint64_t Tar
   ABIFlagsDeadAtExit = CTX->ABIFlagsDead(Op->PC, FEXCore::Config::CONFIG_ABIFLAGS_CALL);
   FlushRegisterCache();
   InvalidateABIFlags();
-  _Jump(GetNewJumpBlock(Target), true);
+  _Jump(GetNewJumpBlock(Target, InlineInfo->ClonedCallees.contains(Target) ? ReturnRIP : 0), true);
   return true;
 }
 
@@ -660,10 +671,12 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
   if (!InlineOrigin || !InlineInfo) {
     return false;
   }
-  auto Sites = InlineInfo->InlinedCalls.find(InlineOrigin);
-  if (Sites == InlineInfo->InlinedCalls.end()) {
+  const auto Inlined = InlineInfo->InlinedCalls.find(InlineOrigin);
+  if (Inlined == InlineInfo->InlinedCalls.end()) {
     return false;
   }
+  // The return sites of a cloned callee's other calls are for their own copies
+  const std::span<const uint64_t> Sites = CloneSite ? std::span {&CloneSite, 1} : std::span {std::as_const(Inlined->second)};
   const auto GPRSize = GetGPROpSize();
   uint64_t Extra = 0;
   if (Op->OP == 0xC2) {
@@ -672,7 +685,7 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
   // GW2 on Mac (jdrly/gw2-on-mac#456): ARM64EC single-site safe leaf proven not to write memory, modify rsp or suspend
   // inside its body. Keep the call's Push; skip Pop, the return-address compare, and the miss exit; jump straight back
   // without a backward-jump poll (FindLoopsWithInlinedCalls already polls every loop header holding an inlined call).
-  if (Sites->second.size() == 1 && InlineRetElideCallees.contains(InlineOrigin)) {
+  if (Sites.size() == 1 && InlineRetElideCallees.contains(InlineOrigin)) {
     Ref SP = LoadGPRRegister(X86State::REG_RSP);
     SP = Add(GPRSize, SP, IR::OpSizeToSize(GPRSize) + Extra);
     StoreGPRRegister(X86State::REG_RSP, SP);
@@ -681,7 +694,7 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     ABIFlagsDeadAtExit = CTX->ABIFlagsDead(Op->PC, FEXCore::Config::CONFIG_ABIFLAGS_RET);
     FlushRegisterCache();
     InvalidateABIFlags();
-    _Jump(GetNewJumpBlock(Sites->second[0]), true);
+    _Jump(GetNewJumpBlock(Sites[0]), true);
     return true;
   }
 
@@ -711,10 +724,10 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     StoreGPRRegister(X86State::REG_RSP, SP);
     return RIP;
   };
-  if (Sites->second.size() == 1 && InlineFallthroughCallees.contains(InlineOrigin)) {
+  if (Sites.size() == 1 && InlineFallthroughCallees.contains(InlineOrigin)) {
     // GW2 on Mac (jdrly/gw2-on-mac#533): single-site fall-through leaf without return elision. Invert the check so
     // the predicted return match falls straight through to the continuation and the cold mismatch exits out-of-line.
-    const uint64_t Site = Sites->second[0];
+    const uint64_t Site = Sites[0];
     Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
     auto CondJump_ = CondJump(Diff, CondClass::NEQ);
     CondJump_.first->InlinedRet = true;
@@ -728,10 +741,17 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     return true;
   }
 
+  // FEX_INLINECALLS_CLONELEAF (jdrly/gw2-on-mac#739): with several sites TMP4 keeps the address for the blocks that
+  // follow. A block with x87 code can call a helper that overwrites it in front of its last op.
+  const bool KeepsRIP = CTX->Config.InlineCallsCloneLeaf() && Sites.size() > 1 && !CurrentHeader->HasX87;
+  if (KeepsRIP) {
+    _SaveInlinedRetRIP(NewRIP);
+  }
+
   bool First = true;
-  for (auto Site : Sites->second) {
+  for (auto Site : Sites) {
     if (!First) {
-      NewRIP = ReloadRIP();
+      NewRIP = KeepsRIP ? _LoadInlinedRetRIP() : ReloadRIP();
     }
     First = false;
     Ref Diff = Sub(OpSize::i64Bit, NewRIP, _EntrypointOffset(GPRSize, Site - Entry));
@@ -743,7 +763,7 @@ bool OpDispatchBuilder::InlinedRet(const X86Tables::DecodedOp& Op) {
     SetCurrentCodeBlock(Next);
     StartNewBlock();
   }
-  ExitFunction(ReloadRIP(), BranchHint::None);
+  ExitFunction(KeepsRIP ? _LoadInlinedRetRIP() : ReloadRIP(), BranchHint::None);
   return true;
 }
 
@@ -1266,7 +1286,7 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
 
     ABIFlagsDeadAtExit = CTX->ABIFlagsDead(Op->PC, FEXCore::Config::CONFIG_ABIFLAGS_CALL);
     ExitRelocatedPC(Op, TargetOffset, BranchHint::Call, ConstantPC, [&]() {
-      auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+      auto CallReturnJumpTarget = FindJumpTarget(NextRIP);
       if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
         return CallReturnJumpTarget->second.BlockEntry;
       }
@@ -1318,7 +1338,7 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
   const uint64_t NextRIP = Op->PC + Op->InstSize;
   ABIFlagsDeadAtExit = CTX->ABIFlagsDead(Op->PC, FEXCore::Config::CONFIG_ABIFLAGS_CALL);
   ExitFunction(JMPPCOffset, BranchHint::Call, ConstantPC, [&]() {
-    auto CallReturnJumpTarget = JumpTargets.find(NextRIP);
+    auto CallReturnJumpTarget = FindJumpTarget(NextRIP);
     if (CallReturnJumpTarget != JumpTargets.end() && CallReturnJumpTarget->second.IsEntryPoint) {
       return CallReturnJumpTarget->second.BlockEntry;
     }
@@ -1467,8 +1487,8 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
   }
 
   FlushRegisterCache();
-  auto TrueBlock = JumpTargets.find(Target);
-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
+  auto TrueBlock = FindJumpTarget(Target);
+  auto FalseBlock = FindJumpTarget(Op->PC + Op->InstSize);
 
   auto CurrentBlock = GetCurrentBlock();
 
@@ -1534,8 +1554,8 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
 
   Ref CondReg = LoadGPRRegister(X86State::REG_RCX, JcxGPRSize);
 
-  auto TrueBlock = JumpTargets.find(Target);
-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
+  auto TrueBlock = FindJumpTarget(Target);
+  auto FalseBlock = FindJumpTarget(Op->PC + Op->InstSize);
 
   auto CurrentBlock = GetCurrentBlock();
 
@@ -1606,8 +1626,8 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
   }
 
   CalculateDeferredFlags();
-  auto TrueBlock = JumpTargets.find(Target);
-  auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
+  auto TrueBlock = FindJumpTarget(Target);
+  auto FalseBlock = FindJumpTarget(Op->PC + Op->InstSize);
 
   if (TrueBlock != JumpTargets.end()) {
     // A backward branch checks for a suspend, which resumes at the RIP of the
@@ -1699,9 +1719,9 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
   CalculateDeferredFlags();
   // This is just an unconditional relative literal jump
   if (Multiblock) {
-    auto JumpBlock = JumpTargets.find(TargetRIP);
+    auto JumpBlock = FindJumpTarget(TargetRIP);
     if (JumpBlock != JumpTargets.end()) {
-      Jump(GetNewJumpBlock(TargetRIP));
+      Jump(JumpBlock->second.BlockEntry);
     } else {
       // If the block isn't a jump target then we need to create an exit block
       auto Jump_ = Jump();
@@ -5016,7 +5036,7 @@ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::
       }
       auto CodeNode = CreateCodeNode(Target.IsEntryPoint, static_cast<int32_t>(Target.Entry - Entry), Target.SuspendCheck, true);
 
-      JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
+      JumpTargets.try_emplace({Target.CloneSite, Target.Entry}, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
 
       if (PrevCodeBlock) {
         LinkCodeBlocks(PrevCodeBlock, CodeNode);
@@ -5062,10 +5082,11 @@ void OpDispatchBuilder::Finalize() {
     // We haven't emitted. Dump out to the dispatcher
     SetCurrentCodeBlock(Handler.second.BlockEntry);
     StartNewBlock();
+    const uint64_t RIP = Handler.first.second;
     if (Handler.second.IsEntryPoint) {
-      LeftOutEntryPoints.push_back(Handler.first);
+      LeftOutEntryPoints.push_back(RIP);
     }
-    ExitFunction(_InlineEntrypointOffset(GPRSize, Handler.first - Entry));
+    ExitFunction(_InlineEntrypointOffset(GPRSize, RIP - Entry));
   }
 }
 
@@ -6294,8 +6315,9 @@ void OpDispatchBuilder::RDTSCPOp(OpcodeArgs) {
   //  - Explicitly use an MFENCE before this instruction if you want this behaviour
   // This instruction is not an execution fence, so subsequent instructions can execute after this
   //  - Explicitly use an LFENCE after RDTSCP if you want to block this behaviour
-  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux && !CTX->HostFeatures.SupportsCPUIndexInTPIDRRO) {
-    // RDTSCP is unsupported on Win32 platforms if TPIDRRO isn't supported.
+  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux &&
+      !CTX->HostFeatures.SupportsCPUIndexInTPIDRRO && !CTX->HostFeatures.SupportsCPUIndexInTPIDR) {
+    // RDTSCP is unsupported on Win32 platforms if neither TPIDRRO nor TPIDR has the CPU index.
     UnimplementedOp(Op);
     return;
   }
@@ -6308,8 +6330,9 @@ void OpDispatchBuilder::RDTSCPOp(OpcodeArgs) {
 }
 
 void OpDispatchBuilder::RDPIDOp(OpcodeArgs) {
-  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux && !CTX->HostFeatures.SupportsCPUIndexInTPIDRRO) {
-    // RDTSCP is unsupported on Win32 platforms if TPIDRRO isn't supported.
+  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux &&
+      !CTX->HostFeatures.SupportsCPUIndexInTPIDRRO && !CTX->HostFeatures.SupportsCPUIndexInTPIDR) {
+    // RDTSCP is unsupported on Win32 platforms if neither TPIDRRO nor TPIDR has the CPU index.
     UnimplementedOp(Op);
     return;
   }

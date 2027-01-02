@@ -167,6 +167,8 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
   HostFeatures.ProcessFeatures.SupportsSVE256 = false;
 
   HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine || FEX::Windows::UnixLib::SupportsTPIDRRO_CPU();
+  FEX_CONFIG_OPT(RDTSCP, RDTSCP);
+  HostFeatures.SupportsCPUIndexInTPIDR = RDTSCP() && !HostFeatures.SupportsCPUIndexInTPIDRRO && FEX::Windows::UnixLib::SupportsTPIDR_CPU();
 
   HostFeatures.ProcessPID = ProcessPID;
 
@@ -346,6 +348,9 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
     CpuInfo.ProcessorFeatureBits |= CPU_FEATURE_AVX2;
   }
 
+  FEX_CONFIG_OPT(RDTSCP, RDTSCP);
+  SupportsRDTSCP = RDTSCP() && (CTX.RunCPUIDFunction(0x8000'0001, 0).edx & (1 << 27));
+
   const auto FamilyIdentifier = CPUIDResult01.eax;
   CpuInfo.ProcessorLevel = ((FamilyIdentifier >> 8) & 0xf) + ((FamilyIdentifier >> 20) & 0xff); // Family
   CpuInfo.ProcessorRevision = (FamilyIdentifier & 0xf0000) >> 4;                                // Extended Model
@@ -378,6 +383,7 @@ bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
   case PF_SSE4_2_INSTRUCTIONS_AVAILABLE: return !!(CpuInfo.ProcessorFeatureBits & CPU_FEATURE_SSE42);
   case PF_AVX_INSTRUCTIONS_AVAILABLE: return !!(CpuInfo.ProcessorFeatureBits & CPU_FEATURE_AVX);
   case PF_AVX2_INSTRUCTIONS_AVAILABLE: return !!(CpuInfo.ProcessorFeatureBits & CPU_FEATURE_AVX2);
+  case PF_RDTSCP_INSTRUCTION_AVAILABLE: return SupportsRDTSCP;
   default: return false;
   }
 }

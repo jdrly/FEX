@@ -597,6 +597,13 @@ fi
 check inlinecall-unreadable mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=off $inlineon \
   'FEX_INLINECALLSITES=Z:\nonexistent\inlinecall-sites.txt' FEX_SILENTLOG=0 WINEDEBUG=
 inline_said inlinecall-unreadable "*FEX: InlineCalls: can't read *, nothing inlines*"
+# jdrly/gw2-on-mac#739: FEX_INLINECALLS_CLONELEAF, under which each call of a small leaf gets its own
+# inlined copy. inlinecall.exe suspends a fourth loop too, which calls one leaf twice: no stop may be
+# at that leaf.
+cloneon=FEX_INLINECALLS_CLONELEAF=1
+check inlinecall-cloneleaf mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=cloned $fallthrough $cloneon $inlinelog
+inline_sites inlinecall-cloneleaf $inlineallsites
+inline_elided inlinecall-cloneleaf "$inlineelidesites"
 
 # jdrly/gw2-on-mac#393: FEX_MEMCPYTAIL, under which a non-overlapping rep movsb copies the 1 to 31
 # bytes left after its 32-byte loop with a 16/8/4/2/1 ladder in both directions while overlapping
@@ -631,6 +638,23 @@ copypropon=FEX_COPYPROP=1
 check copyprop both 60 copyprop.exe "$copyprop"
 check copyprop-on mine 60 copyprop.exe "$copyprop" $copypropon
 check copyprop-on-extendeddebuginfo mine 60 copyprop.exe "$copyprop" $copypropon FEX_EXTENDEDDEBUGINFO=1
+
+# jdrly/gw2-on-mac#739: FEX_CODEGENCUTS, under which a forward rep movsb goes byte by byte only where
+# dst is 1 to 31 bytes past src, and a shufps that replaces one element is an insert. The programs for
+# copies and shuffles run again, memcpytail.exe also without FEX_MEMCPYTAIL.
+cutson=FEX_CODEGENCUTS=1
+check memcpytail-cuts mine 60 memcpytail.exe "$memcpytail" $cutson
+check memcpytail-on-cuts mine 60 memcpytail.exe "$memcpytail" $memcpytailon $cutson
+check copyprop-on-cuts mine 60 copyprop.exe "$copyprop" $copypropon $cutson FEX_SCALARUPPER=1
+
+# jdrly/gw2-on-mac#739: FEX_RDTSCP, under which a program finds rdtscp and rdpid, with the CPU's index
+# from the register where macOS keeps it. rdtscp.exe (tests/gw2/rdtscp.c) compares the index with what
+# macOS says, on every CPU at once, and has two threads compare a time they read with the last one of
+# the other. Off under both FEXes, on under mine.
+rdtscp='gw2 test rdtscp: passed'
+rdtscpon=FEX_RDTSCP=1
+check rdtscp both 60 rdtscp.exe "$rdtscp" GW2_RDTSCP_EXPECT=off
+check rdtscp-on mine 60 rdtscp.exe "$rdtscp" GW2_RDTSCP_EXPECT=on $rdtscpon
 
 # jdrly/gw2-on-mac#394: FEX_INDIRECTCALLCACHE, under which an indirect call or non-indexed memory
 # indirect jump arms once on its first x86 target into a guarded direct call or jump, while ARM64EC
@@ -802,3 +826,12 @@ check nativeleaf-ship mine 120 nativeleaf.exe "$nativeleaf" GW2_NATIVELEAF_EXPEC
 check suspfree-ship mine 120 suspfree.exe "$suspfree" GW2_SUSPFREE_EXPECT=all $ship
 check apflg-ship mine 90 apflg.exe "$apflg" GW2_APFLG_LOOP_INFINITE=1 $ship
 apflg_active_check apflg-active-ship $ship
+
+# jdrly/gw2-on-mac#739: the ship set with the four switches that no app starts a game with yet
+next=($ship $rdtscpon $cutson $cloneon FEX_IFCONVERSION=1)
+check smoke-next mine 160 fexnopoll.exe "$smoke" $next FEX_INITIALCODEBUFFERMB=16
+if [[ $which == mine ]] && (( ${+ran[inlinecall]} )); then
+  check inlinecall-next mine 60 inlinecall.exe "$inlinecall" GW2_INLINECALL_EXPECT=any $next \
+    FEX_INLINECALLS=256 FEX_INLINECALLSITES=$sitelist
+fi
+apflg_active_check apflg-active-next $next

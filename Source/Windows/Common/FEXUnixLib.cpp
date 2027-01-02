@@ -252,6 +252,16 @@ bool SupportsTPIDRRO_CPU() {
   return false;
 }
 
+bool SupportsTPIDR_CPU() {
+  if (Available()) {
+    FEXUnixLib_CheckSupportsTPIDR_CPU Args {};
+    Call(FEXUnixLibFunctions::CheckSupportsTPIDR_CPU, &Args);
+    return Args.Result == 1;
+  }
+
+  return false;
+}
+
 bool InstallSuspendHandler(FEXUnixLib_SuspendProcessConfig* Config) {
   if (!Available()) {
     return false;

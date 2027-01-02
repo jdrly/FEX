@@ -3,6 +3,7 @@
 // HostFeatures cache hashing, IR validation, and code generation with all fork switches.
 #include <catch2/catch_test_macros.hpp>
 
+#include "HostCode.h"
 #include "TestContext.h"
 
 #include "Interface/Context/Context.h"
@@ -18,10 +19,7 @@
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
-#include <FEXCore/Utils/BlockMap.h>
 #include <FEXCore/Utils/LogManager.h>
-
-#include <aarch64/disasm-aarch64.h>
 
 #include <algorithm>
 #include <array>
@@ -31,75 +29,12 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <unistd.h>
 #include <string>
 #include <vector>
 
 namespace {
-// The offsets the JIT records for each block. A block's own tail has them only with FEX_SUSPENDWITHOUTPOLL.
-class BlockRecords {
-public:
-  BlockRecords() {
-    FEXCore::BlockMap::Enable({.Base = Words.get(),
-                               .Capacity = CAPACITY,
-                               .PID = 1,
-                               .TimebaseNumer = 1,
-                               .TimebaseDenom = 1,
-                               .StartTicks = 1,
-                               .Ticks = [] { return uint64_t {1}; },
-                               .BuildID = "test"});
-  }
-  ~BlockRecords() {
-    FEXCore::BlockMap::Seal();
-  }
-  BlockRecords(const BlockRecords&) = delete;
-  BlockRecords& operator=(const BlockRecords&) = delete;
-
-  // The end of the block's instructions: its jump thunks, which hold addresses, and its literals follow.
-  uintptr_t CodeEnd(uintptr_t BlockBegin) const {
-    const auto* File = reinterpret_cast<const uint8_t*>(Words.get());
-    const auto* Header = reinterpret_cast<const FEXCore::BlockMap::FexBmapFileHeader*>(File);
-    REQUIRE(Header->dropped.load() == 0);
-    uintptr_t End = 0;
-    for (uint64_t Offset = Header->header_size; Offset < Header->cursor;) {
-      const auto* Rec = reinterpret_cast<const FEXCore::BlockMap::FexBmapRecordHeader*>(File + Offset);
-      REQUIRE(Rec->commit == Offset + Rec->rec_len);
-      if (Rec->kind == FEXCore::BlockMap::FEX_BMAP_KIND_JIT_BLOCK && Rec->addr0 == BlockBegin) {
-        End = BlockBegin + Rec->aux1;
-      }
-      Offset += Rec->rec_len;
-    }
-    REQUIRE(End != 0);
-    return End;
-  }
-
-private:
-  static constexpr uint64_t CAPACITY = 1024 * 1024;
-  std::unique_ptr<uint64_t[]> Words {new uint64_t[CAPACITY / sizeof(uint64_t)] {}};
-};
-
-std::vector<std::string> DisassembleBlock(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadState* Thread,
-                                          const BlockRecords& Records, uintptr_t HostEntry) {
-  CTX->SyncCurrentBlock(Thread, HostEntry);
-  const uintptr_t BlockBegin = Thread->CurrentFrame->State.InlineJITBlockHeader;
-  REQUIRE(BlockBegin != 0);
-  const uintptr_t CodeEnd = Records.CodeEnd(BlockBegin);
-  REQUIRE(CodeEnd > HostEntry);
-  std::vector<std::string> Lines;
-
-  vixl::aarch64::Decoder Decoder;
-  vixl::aarch64::Disassembler Disasm;
-  Decoder.AppendVisitor(&Disasm);
-
-  for (uintptr_t PC = HostEntry; PC < CodeEnd; PC += 4) {
-    const auto* Inst = reinterpret_cast<const vixl::aarch64::Instruction*>(PC);
-    Disasm.MapCodeAddress(PC, Inst);
-    Decoder.Decode(Inst);
-    Lines.emplace_back(Disasm.GetOutput());
-  }
-  return Lines;
-}
-
 struct CompiledSnippet {
   std::vector<std::string> Disasm;
   size_t CodeWords {};
@@ -116,7 +51,7 @@ struct CompiledSnippet {
 CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t* Code, size_t Size, bool EnableDevSwitches,
                                   bool EnableSuspendWithoutPoll = false, const char* Fallthrough = nullptr, const char* TightCAS = nullptr,
                                   const char* Small = nullptr, const char* Sites = nullptr, const char* InlineCallsOverride = nullptr,
-                                  const char* InlineRetElideOverride = nullptr, bool Polls = false) {
+                                  const char* InlineRetElideOverride = nullptr, bool Polls = false, const char* CloneLeaf = nullptr) {
   FEXCore::Config::Initialize();
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
   FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, "1");
@@ -138,6 +73,9 @@ CompiledSnippet CompileGuestBytes(FEXCore::HostFeatures Features, const uint8_t*
   }
   if (Fallthrough) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS_FALLTHROUGH, Fallthrough);
+  }
+  if (CloneLeaf) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_INLINECALLS_CLONELEAF, CloneLeaf);
   }
   if (EnableDevSwitches) {
     FEXCore::Config::Set(FEXCore::Config::CONFIG_ENTRYHEADERLOOKUP, "1");
@@ -523,6 +461,43 @@ TEST_CASE("ARM64EC - a single-site inlined leaf falls through in both directions
     CHECK(Branches(SharedOn) == Branches(SharedOff));
     CHECK(SharedOn.SubblockWords == SharedOff.SubblockWords);
   }
+}
+
+TEST_CASE("ARM64EC - each call of a cloned leaf falls through its own copy and adds no poll") {
+  // call leaf; call leaf; ret; leaf: mov eax, [rcx]; ret
+  alignas(16) static constexpr uint8_t Line[] = {0xE8, 6, 0, 0, 0, 0xE8, 1, 0, 0, 0, 0xC3, 0x8B, 0x01, 0xC3};
+  // nop; top: call leaf; call leaf; dec edx; jnz top; ret; leaf: mov eax, [rcx]; ret
+  alignas(16) static constexpr uint8_t Loop[] = {
+    0x90, 0xE8, 10, 0, 0, 0, 0xE8, 5, 0, 0, 0, 0xFF, 0xCA, 0x75, 0xF2, 0xC3, 0x8B, 0x01, 0xC3,
+  };
+
+  const auto Features = MakeBaseFeatures(true, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
+  auto Compile = [&](const auto& Code, const char* CloneLeaf, bool SuspendWithoutPoll) {
+    return CompileGuestBytes(Features, Code, sizeof(Code), true, SuspendWithoutPoll, "1", nullptr, nullptr, nullptr, nullptr, nullptr,
+                             false, CloneLeaf);
+  };
+  auto Polling = [](const CompiledSnippet& Code) {
+    std::vector<uint64_t> Blocks;
+    for (const auto& [Offset, HasCheck] : Code.BlockSuspendChecks) {
+      if (HasCheck) {
+        Blocks.push_back(Offset);
+      }
+    }
+    return Blocks;
+  };
+
+  const auto Cloned = Compile(Line, "1", true);
+  CHECK(Cloned.InlineSites == std::vector<uint64_t> {5, 10});
+  CHECK(Cloned.RetElidedCallees == std::vector<uint64_t> {11});
+  CHECK(Cloned.FallthroughCallees == std::vector<uint64_t> {11});
+  REQUIRE(Cloned.SafePointOffsets.size() >= 4);
+  CHECK(std::ranges::equal(Cloned.SafePointOffsets | std::views::drop(Cloned.SafePointOffsets.size() - 4), std::array {11, 5, 11, 10}));
+
+  // A shared leaf could return to the first call from the second one
+  CHECK(Polling(Compile(Line, "0", false)).size() == 1);
+  CHECK(Polling(Compile(Line, "1", false)).empty());
+  CHECK(Polling(Compile(Loop, "1", false)) == std::vector<uint64_t> {1});
+  CHECK(Polling(Compile(Loop, "1", true)) == std::vector<uint64_t> {1});
 }
 
 TEST_CASE("ARM64EC - only tiny acyclic leaves inline outside the site list") {

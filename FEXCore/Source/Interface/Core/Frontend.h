@@ -60,6 +60,9 @@ public:
     // FEX_INLINECALLS (jdrly/gw2-on-mac#408): the entry of the inlined callee this block's code belongs to, 0 for the
     // unit's own code
     uint64_t InlineOrigin {};
+    // FEX_INLINECALLS_CLONELEAF (jdrly/gw2-on-mac#739): the return address of the call this copy of a cloned callee's
+    // block is for, 0 for every other block
+    uint64_t CloneSite {};
     // Polls the suspend doorbell at its start: the header of a loop that contains an inlined call, whose callee's entry
     // no longer polls
     bool SuspendCheck {};
@@ -76,6 +79,7 @@ public:
     bool InValidatedRange {};
     // What the unit was compiled to depends on guest memory outside of its instructions, see CanFollowTargets
     bool FollowsTargets {};
+    // By address, then the further copies of cloned callees
     fextl::vector<DecodedBlocks> Blocks;
     fextl::set<uint64_t> EntryPoints;
     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
@@ -83,6 +87,8 @@ public:
     fextl::map<uint64_t, fextl::vector<uint64_t>> InlinedCalls;
     // The same calls, by return address, with the callee's entry
     fextl::map<uint64_t, uint64_t> InlinedCallSites;
+    // FEX_INLINECALLS_CLONELEAF: the inlined callees whose blocks are in Blocks once for each call to them
+    fextl::set<uint64_t> ClonedCallees;
     // FEX_NATIVELEAFCALLS: the calls that run a native leaf, by their address
     fextl::map<uint64_t, HLE::NativeLeaf> NativeLeafCalls;
   };
@@ -205,6 +211,7 @@ private:
   void RejectSmallInline(uint64_t Origin, bool CacheIntrinsic = false);
   void CheckInlinedCallees();
   void FindLoopsNeedingSuspendCheck();
+  void CloneCallees();
   uint64_t BlockOriginOf(uint64_t BlockEntry) const {
     auto It = BlockOrigin.find(BlockEntry);
     return It == BlockOrigin.end() ? 0 : It->second;
@@ -221,6 +228,12 @@ private:
   // Callees found not to qualify. They stay rejected while the decoder retries the same entry
   fextl::set<uint64_t> InlineRejected;
   fextl::set<uint64_t> SmallInlineCandidates;
+  // FEX_INLINECALLS_CLONELEAF (jdrly/gw2-on-mac#739): a callee is cloned with at most this many instructions, none of
+  // which is a call, and at most this many calls to it in the unit
+  static constexpr size_t MaxCloneInstructions = 16;
+  static constexpr size_t MaxCloneSites = 6;
+  // The Small candidates whose scan found that they can be cloned
+  fextl::set<uint64_t> SmallCloneCandidates;
   fextl::set<uint64_t> SmallInlineRejected;
   // Persistent bounded 2-way negative cache of intrinsically rejected Small targets, cleared on code invalidation
   static constexpr size_t SmallInlineNegCacheSets = 2048;

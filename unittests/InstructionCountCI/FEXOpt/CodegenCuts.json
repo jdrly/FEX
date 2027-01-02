@@ -1,0 +1,507 @@
+{
+  "Features": {
+    "Env": {
+      "FEX_BITTESTFOLD": "1",
+      "FEX_CODEGENCUTS": "1",
+      "FEX_COPYPROP": "1",
+      "FEX_SCALARUPPER": "1"
+    },
+    "Bitness": 64,
+    "EnabledHostFeatures": [
+      "FLAGM",
+      "FLAGM2"
+    ],
+    "DisabledHostFeatures": [
+      "SVE128",
+      "SVE256",
+      "AFP",
+      "RPRES",
+      "MOPS",
+      "TPIDRRO"
+    ],
+    "BinaryCacheVersion": 86
+  },
+  "Comment": [
+    "jdrly/gw2-on-mac#739: FEX_CODEGENCUTS with the three switches whose passes it extends. rep movsb copies byte by byte only",
+    "when the destination is less than 32 bytes above the source, a one-lane shuffle is an ins, an unpack of a register's",
+    "qword with itself a dup, a 32-bit lea a 32-bit add, a sign test and branch a tbz or tbnz, and more values are known to",
+    "be zero above their scalar. CodegenCuts_Off.json has the same code without the option."
+  ],
+  "Instructions": {
+    "rep movsb forward": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 43,
+      "x86Insts": [
+        "cld",
+        "rep movsb"
+      ],
+      "ExpectedArm64ASM": [
+        "mov w20, #0x1",
+        "strb w20, [x28, #1018]",
+        "mov x0, x7",
+        "mov x1, x11",
+        "mov x2, x10",
+        "cbz x0, #+0x78",
+        "sub x3, x1, x2",
+        "cbz x3, #+0x10",
+        "tbnz x3, #63, #+0xc",
+        "sub x3, x3, #0x20 (32)",
+        "tbnz x3, #63, #+0x54",
+        "sub x0, x0, #0x20 (32)",
+        "tbnz x0, #63, #+0x44",
+        "sub x0, x0, #0x20 (32)",
+        "tbnz x0, #63, #+0x1c",
+        "ldp q0, q1, [x2], #32",
+        "stp q0, q1, [x1], #32",
+        "ldp q0, q1, [x2], #32",
+        "stp q0, q1, [x1], #32",
+        "sub x0, x0, #0x40 (64)",
+        "tbz x0, #63, #-0x14",
+        "add x0, x0, #0x40 (64)",
+        "cbz x0, #+0x34",
+        "sub x0, x0, #0x20 (32)",
+        "tbnz x0, #63, #+0x14",
+        "ldp q0, q1, [x2], #32",
+        "stp q0, q1, [x1], #32",
+        "sub x0, x0, #0x20 (32)",
+        "tbz x0, #63, #-0xc",
+        "add x0, x0, #0x20 (32)",
+        "cbz x0, #+0x14",
+        "ldrb w3, [x2], #1",
+        "strb w3, [x1], #1",
+        "sub x0, x0, #0x1 (1)",
+        "cbnz x0, #-0xc",
+        "mov x0, x11",
+        "mov x1, x10",
+        "mov x2, x7",
+        "add x21, x0, x2",
+        "add x20, x1, x2",
+        "mov w7, #0x0",
+        "mov x11, x21",
+        "mov x10, x20"
+      ]
+    },
+    "pshufd replaces lane 0": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "pshufd xmm0, xmm0, 0xE5"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v16.s[0], v16.s[1]"
+      ]
+    },
+    "pshufd replaces lane 2, other register": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "pshufd xmm1, xmm0, 0xF4"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v16.16b",
+        "mov v17.s[2], v16.s[3]"
+      ]
+    },
+    "shufps with itself replaces lane 3": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "shufps xmm0, xmm0, 0x24"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v16.s[3], v16.s[0]"
+      ]
+    },
+    "pshufd replaces two lanes": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "pshufd xmm0, xmm0, 0xD8"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr x0, [x28, #2552]",
+        "ldr q2, [x0, #3456]",
+        "tbl v16.16b, {v16.16b}, v2.16b"
+      ]
+    },
+    "punpcklqdq with itself": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "punpcklqdq xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v16.2d, v16.d[0]"
+      ]
+    },
+    "punpckhqdq with itself": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "punpckhqdq xmm0, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "dup v16.2d, v16.d[1]"
+      ]
+    },
+    "punpcklqdq with another": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "punpcklqdq xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "zip1 v16.2d, v16.2d, v17.2d"
+      ]
+    },
+    "lea32 base and displacement": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "lea eax, [rcx + 1]"
+      ],
+      "ExpectedArm64ASM": [
+        "add w4, w7, #0x1 (1)"
+      ]
+    },
+    "lea32 base, index and displacement": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "lea eax, [rcx + rdx*4 + 8]"
+      ],
+      "ExpectedArm64ASM": [
+        "add w20, w7, #0x8 (8)",
+        "add w4, w20, w5, lsl #2"
+      ]
+    },
+    "lea64 base, index and displacement": {
+      "x86InstructionCount": 1,
+      "ExpectedInstructionCount": 2,
+      "x86Insts": [
+        "lea rax, [rcx + rdx*4 + 8]"
+      ],
+      "ExpectedArm64ASM": [
+        "add x20, x7, #0x8 (8)",
+        "add x4, x20, x5, lsl #2"
+      ]
+    },
+    "test eax, eax; js": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test eax, eax",
+        "js .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tbnz w4, #31, #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test rax, rax; jns": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test rax, rax",
+        "jns .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tbz x4, #63, #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test al, al; js": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test al, al",
+        "js .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tbnz w4, #7, #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test eax, 0x80000001; js": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "test eax, 0x80000001",
+        "js .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tbnz w4, #31, #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cmp ecx, 0; js": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "cmp ecx, 0",
+        "js .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tbnz w7, #31, #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "sahf; js": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 9,
+      "x86Insts": [
+        "sahf",
+        "js .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "ubfx w20, w4, #8, #8",
+        "mov w21, #0x28",
+        "bic x20, x20, x21",
+        "orr x20, x20, #0x2",
+        "tbnz w20, #7, #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test eax, ecx; js": {
+      "x86InstructionCount": 9,
+      "ExpectedInstructionCount": 6,
+      "x86Insts": [
+        "test eax, ecx",
+        "js .taken",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "mov eax, [rdx]",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "tst w4, w7",
+        "b.mi #+0x48",
+        "ldr w4, [x5]",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "test eax, eax; js, SF live": {
+      "x86InstructionCount": 8,
+      "ExpectedInstructionCount": 7,
+      "x86Insts": [
+        "test eax, eax",
+        "js .taken",
+        "sets cl",
+        "xor eax, eax",
+        "ret",
+        ".taken:",
+        "xor eax, eax",
+        "ret"
+      ],
+      "ExpectedArm64ASM": [
+        "cmp w4, #0x0 (0)",
+        "b.mi #+0x4c",
+        "cset x20, mi",
+        "bfxil x7, x20, #0, #8",
+        "subs w26, w4, w4",
+        "mov w4, #0x0",
+        "ldr x20, [x8], #8"
+      ]
+    },
+    "cvtdq2pd of one integer, addsd": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movd xmm0, eax",
+        "cvtdq2pd xmm0, xmm0",
+        "addsd xmm0, xmm1"
+      ],
+      "ExpectedArm64ASM": [
+        "fmov s16, w4",
+        "sxtl v2.2d, v16.2s",
+        "scvtf v16.2d, v2.2d",
+        "fadd d16, d16, d17"
+      ]
+    },
+    "andnps with a scalar, addss": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movss xmm0, [rax]",
+        "movaps xmm1, xmm2",
+        "andnps xmm1, xmm0",
+        "addss xmm1, xmm3"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "bic v17.16b, v16.16b, v18.16b",
+        "fadd s17, s17, s19"
+      ]
+    },
+    "unpcklps of two scalars, addsd": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movss xmm0, [rax]",
+        "movss xmm1, [rcx]",
+        "unpcklps xmm0, xmm1",
+        "addsd xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "ldr s17, [x7]",
+        "zip1 v16.4s, v16.4s, v17.4s",
+        "fadd d16, d16, d18"
+      ]
+    },
+    "unpcklps of a scalar and a pair, addsd": {
+      "x86InstructionCount": 4,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movss xmm0, [rax]",
+        "movq xmm1, [rcx]",
+        "unpcklps xmm0, xmm1",
+        "addsd xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "ldr d17, [x7]",
+        "zip1 v16.4s, v16.4s, v17.4s",
+        "fadd d0, d16, d18",
+        "mov v16.d[0], v0.d[0]"
+      ]
+    },
+    "insertps into lane 1, addsd": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movss xmm0, [rax]",
+        "insertps xmm0, xmm1, 0x10",
+        "addsd xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "mov v16.s[1], v17.s[0]",
+        "fadd d16, d16, d18"
+      ]
+    },
+    "insertps into lane 2, addsd": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 4,
+      "x86Insts": [
+        "movss xmm0, [rax]",
+        "insertps xmm0, xmm1, 0x20",
+        "addsd xmm0, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "mov v16.s[2], v17.s[0]",
+        "fadd d0, d16, d18",
+        "mov v16.d[0], v0.d[0]"
+      ]
+    },
+    "packed square of a copy": {
+      "x86InstructionCount": 2,
+      "ExpectedInstructionCount": 1,
+      "x86Insts": [
+        "movaps xmm1, xmm0",
+        "mulps xmm1, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "fmul v17.4s, v16.4s, v16.4s"
+      ]
+    },
+    "copy read and then added to": {
+      "x86InstructionCount": 5,
+      "ExpectedInstructionCount": 5,
+      "x86Insts": [
+        "movss xmm0, [rax]",
+        "movss [rdx], xmm0",
+        "movaps xmm1, xmm0",
+        "addss xmm3, xmm1",
+        "addss xmm1, xmm2"
+      ],
+      "ExpectedArm64ASM": [
+        "ldr s16, [x4]",
+        "str s16, [x5]",
+        "fadd s0, s19, s16",
+        "mov v19.s[0], v0.s[0]",
+        "fadd s17, s16, s18"
+      ]
+    },
+    "copy read after its source is written": {
+      "x86InstructionCount": 3,
+      "ExpectedInstructionCount": 3,
+      "x86Insts": [
+        "movaps xmm1, xmm0",
+        "mulps xmm0, xmm2",
+        "mulps xmm1, xmm0"
+      ],
+      "ExpectedArm64ASM": [
+        "mov v17.16b, v16.16b",
+        "fmul v16.4s, v16.4s, v18.4s",
+        "fmul v17.4s, v17.4s, v16.4s"
+      ]
+    }
+  }
+}

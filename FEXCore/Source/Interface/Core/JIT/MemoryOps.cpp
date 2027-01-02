@@ -2396,11 +2396,21 @@ DEF_OP(MemCpy) {
       ARMEmitter::BackwardLabel AgainInternal256 {};
 
       sub(ARMEmitter::Size::i64Bit, TMP4, TMP2, TMP3);
-      (void)tbz(TMP4, 63, &AbsPos);
-      neg(ARMEmitter::Size::i64Bit, TMP4, TMP4);
-      (void)Bind(&AbsPos);
-      sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 32);
-      (void)tbnz(TMP4, 63, &AgainInternal);
+      if (CTX->Config.CodegenCuts() && !IsBackwards) {
+        // A forward copy reads what it wrote only with the destination above the source. With both the same it must still
+        // write, as a destination that can't be written has to fault.
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &AbsPos);
+        (void)tbnz(TMP4, 63, &AbsPos);
+        sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 32);
+        (void)tbnz(TMP4, 63, &AgainInternal);
+        (void)Bind(&AbsPos);
+      } else {
+        (void)tbz(TMP4, 63, &AbsPos);
+        neg(ARMEmitter::Size::i64Bit, TMP4, TMP4);
+        (void)Bind(&AbsPos);
+        sub(ARMEmitter::Size::i64Bit, TMP4, TMP4, 32);
+        (void)tbnz(TMP4, 63, &AgainInternal);
+      }
 
       if (IsBackwards) {
         sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32 - Size);
@@ -2438,7 +2448,8 @@ DEF_OP(MemCpy) {
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &DoneInternal);
 
       if (CTX->Config.MemCpyTail() && Size == 1) {
-        // |dst - src| >= 32 and 1 <= TMP1 <= 31 bytes remain, so the source and destination tails are disjoint.
+        // |dst - src| >= 32 and 1 <= TMP1 <= 31 bytes remain, so the source and destination tails are disjoint. With
+        // CodegenCuts dst <= src will do, as each step reads its bytes before a step writes them.
         // Copy them with a 16/8/4/2/1 ladder in place of the byte-by-byte loop (jdrly/gw2-on-mac#393).
         if (IsBackwards) {
           add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 32);

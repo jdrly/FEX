@@ -645,6 +645,24 @@ static NTSTATUS FEXUnixLib_GetBlockMapTicksHandler(void* _Args) {
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS FEXUnixLib_CheckSupportsTPIDR_CPUHandler(void* _Args) {
+  auto Args = reinterpret_cast<FEXUnixLib_CheckSupportsTPIDR_CPU*>(_Args);
+  Args->Result = 0;
+#ifdef __APPLE__
+  // No public interface says where the index is, so a register that doesn't hold one leaves it unsupported
+  uint64_t TPIDR {};
+  uint64_t TPIDRRO {};
+  __asm("mrs %[Res], TPIDR_EL0" : [Res] "=r"(TPIDR));
+  __asm("mrs %[Res], TPIDRRO_EL0" : [Res] "=r"(TPIDRRO));
+  int CPUs = 0;
+  size_t Size = sizeof(CPUs);
+  if (sysctlbyname("hw.logicalcpu", &CPUs, &Size, nullptr, 0) == 0 && Size == sizeof(CPUs) && CPUs > 0) {
+    Args->Result = TPIDR != TPIDRRO && (TPIDR & 0xfff) < static_cast<uint64_t>(CPUs);
+  }
+#endif
+  return STATUS_SUCCESS;
+}
+
 extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_SetHardwareTSOControlHandler,
   FEXUnixLib_SetKernelUnalignedAtomicControlHandler,
@@ -663,6 +681,7 @@ extern "C" const unixlib_entry_t __wine_unix_call_funcs[] = {
   FEXUnixLib_CheckAPFLGHostHandler,
   FEXUnixLib_OpenBlockMapHandler,
   FEXUnixLib_GetBlockMapTicksHandler,
+  FEXUnixLib_CheckSupportsTPIDR_CPUHandler,
 };
 
 static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ToUnderlying(FEXUnixLibFunctions::MAX));

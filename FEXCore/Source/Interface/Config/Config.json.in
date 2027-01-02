@@ -1046,6 +1046,44 @@
           "Windows ARM64EC on Wine: omit the suspend doorbell poll from every JIT block entry and backward jump.",
           "FEXUnixLib catches SIGUSR1 and steps a thread interrupted mid-block out of line to the next safe guest boundary."
         ]
+      },
+      "RDTSCP": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "On macOS: support RDTSCP and RDPID with the CPU index that the kernel keeps in the low 12 bits of TPIDR_EL0.",
+          "RDTSCP reads CNTVCTSS_EL0 on every host with FEAT_ECV, in place of an ISB and CNTVCT_EL0."
+        ]
+      },
+      "CodegenCuts": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Shorter code for a forward rep movs whose destination is less than 32 bytes below its source or the same, for shuffles",
+          "that replace or duplicate one lane, and for a 32-bit LEA.",
+          "It also extends ScalarUpper, CopyProp and BitTestFold, each only where that option is on."
+        ]
+      },
+      "InlineCalls_CloneLeaf": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "With InlineCalls or InlineCalls_Small: give each of the 2 to 6 calls of a leaf of at most 16 instructions its own",
+          "inlined copy, whose return goes straight to that call's return address. An inlined callee with several calls that",
+          "isn't copied loads its return address once."
+        ]
+      },
+      "IfConversion": {
+        "Type": "bool",
+        "Default": "false",
+        "AffectsCodeGen": "true",
+        "Desc": [
+          "Turns a forward branch around register moves of scalar SSE floats into fcsel, where both values are known to be zero",
+          "above the element. At most two selects follow each other."
+        ]
       }
     }
   },
