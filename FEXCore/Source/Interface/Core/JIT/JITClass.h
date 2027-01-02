@@ -207,6 +207,9 @@ private:
     uint64_t GuestEntryOffset {};
   };
   fextl::vector<PendingReturnLookup> PendingReturnLookups;
+  // GW2 on Mac (jdrly/gw2-on-mac#391): with GuestAddressLiterals, the guest addresses that InsertGuestRIPMove loads
+  // with ldr, one literal per address, placed after the unit's code (JIT.cpp).
+  fextl::map<uint64_t, ARMEmitter::ForwardLabel> PendingGuestRIPLiterals;
 
 #ifdef _WIN32
   // The suspend checks of the entry points. Their brks follow the code of the blocks, see EmitSuspendInterrupts.
