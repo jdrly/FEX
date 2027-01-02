@@ -69,12 +69,17 @@ void PassManager::Finalize() {
 
 void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
   FEX_CONFIG_OPT(DisablePasses, O0);
+  FEX_CONFIG_OPT(ScalarUpper, SCALARUPPER);
 
   // We only specifically disable optimization passes if desired, as IR output should
   // still be well-formed regardless of the modifications made to it.
   if (!DisablePasses()) {
     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit));
     InsertPass(CreateDeadFlagCalculationEliminination(ctx->HostFeatures.SupportsAPFLG, ctx->HasSuspendInterruptCheck()));
+    // With FEAT_AFP a scalar operation keeps the upper bits itself
+    if (ScalarUpper() && !ctx->HostFeatures.SupportsAFP) {
+      InsertPass(CreateScalarUpperPass());
+    }
   }
 
   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");

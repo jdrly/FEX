@@ -1225,29 +1225,34 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
   }
 }
 
-Ref OpDispatchBuilder::FoldCFGDispatch(OpcodeArgs, Ref Slot) {
+Ref OpDispatchBuilder::LoadExitTarget(OpcodeArgs) {
   const auto& Src = Op->Src[0];
   constexpr uint32_t OtherAddress =
     X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE | X86Tables::DecodeFlags::FLAG_FS_PREFIX | X86Tables::DecodeFlags::FLAG_GS_PREFIX;
   if (!CTX->Config.FoldCFGDispatch() || !Src.IsRIPRelative() || OpSizeFromSrc(Op) != OpSize::i64Bit || (Op->Flags & OtherAddress)) {
-    return Slot;
+    return LoadSourceGPR(Op, Src, Op->Flags);
   }
 
   const uint64_t SlotAddress = Op->PC + Op->InstSize + static_cast<int32_t>(Src.Data.RIPLiteral.Value);
   const auto Thunk = Thread->FrontendDecoder->TrackCFGDispatchThunk(SlotAddress);
+  if (Thunk && Thunk->SlotIsConstant) {
+    return LoadGPRRegister(X86State::REG_RAX);
+  }
+
+  Ref Slot = LoadSourceGPR(Op, Src, Op->Flags);
   if (!Thunk) {
     return Slot;
   }
 
   // Nothing invalidates a block when the guest writes to the slot, so the block compares what it loaded
-  return _CFGDispatchTarget(Slot, _EntrypointOffset(OpSize::i64Bit, *Thunk - Entry), LoadGPRRegister(X86State::REG_RAX));
+  return _CFGDispatchTarget(Slot, _EntrypointOffset(OpSize::i64Bit, Thunk->Address - Entry), LoadGPRRegister(X86State::REG_RAX));
 }
 
 void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
   BlockSetRIP = true;
 
   const auto Size = OpSizeFromSrc(Op);
-  Ref JMPPCOffset = FoldCFGDispatch(Op, LoadSourceGPR(Op, Op->Src[0], Op->Flags));
+  Ref JMPPCOffset = LoadExitTarget(Op);
 
   // Push the return address.
   auto ConstantPC = GetRelocatedPC(Op);
@@ -1665,7 +1670,7 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
   // This is just an unconditional jump
   // This uses ModRM to determine its location
   // No way to use this effectively in multiblock
-  auto RIPOffset = FoldCFGDispatch(Op, LoadSourceGPR(Op, Op->Src[0], Op->Flags));
+  auto RIPOffset = LoadExitTarget(Op);
 
   // Store the new RIP.
   // GW2 on Mac (jdrly/gw2-on-mac#394): non-indexed memory indirect jumps ([reg + offset], [rip + disp]) are

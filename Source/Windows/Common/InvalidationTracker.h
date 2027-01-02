@@ -72,7 +72,8 @@ public:
   // Also true where the range has RWX intervals, for UntrapForProtect.
   bool ProtectTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Prot);
   // Called after ProtectTakesCodeAway or AllocTakesCodeAway returned true, with the code invalidation mutex held. Makes
-  // the pages FEX trapped in the range writable again, so the syscall reports the guest's protection as the old one.
+  // the pages FEX trapped in the range writable again, so the syscall reports the guest's protection as the old one, and
+  // drops the code that relies on read-only data in it.
   void UntrapForProtect(uint64_t Address, uint64_t Size);
   // The same for an allocation syscall: a commit over existing memory sets the protection like a protect does
   bool AllocTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Type, ULONG Prot);
@@ -108,6 +109,11 @@ public:
 
   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
 
+  // Whether the page of Address is read-only data of an image, which it then stays until this drops the code compiled with
+  // the page among its code pages. Called in a compile, which holds the code invalidation mutex shared, before it reads
+  // the data.
+  bool TrackReadOnlyData(uint64_t Address);
+
   // What to do about the execute fault of a block that couldn't decode an instruction:
   enum class FetchFault {
     Raise,     // Raise it as it is
@@ -130,9 +136,11 @@ public:
   void HandleWriterFlush(uint64_t Address, uint64_t Size);
 
 private:
-  // NOTE: These assume IntervalsLock is held: for writing, by the first two and by CheckSharedWrite and
+  // NOTE: These assume IntervalsLock is held: for writing, by the first three and by CheckSharedWrite and
   // ForgetSharedWritePages.
   void AddExecutableInterval(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot);
+  // Returns whether code may rely on data in the range, which the caller then has to invalidate
+  bool ForgetReadOnlyData(FEXCore::IntervalList<uint64_t>::Interval Range);
   bool TrackExecutableMapping(uint64_t Address);
   // Asks Wine whether another mapping can write the region Info describes, which holds Address, unless that is known, see
   // SharedWriteIntervals. The second form queries the region first.
@@ -233,6 +241,8 @@ private:
   // code, as before views were checked. Written with IntervalsLock held exclusively, read without it in the fast path
   // of HandleWriterFlush.
   std::atomic<bool> WriterFlushes {false};
+  // The read-only pages of images whose data is built into code, see TrackReadOnlyData. Protected by IntervalsLock.
+  FEXCore::IntervalList<uint64_t> ReadOnlyDataIntervals;
   // Set when Wine doesn't know MemoryWineSharedWrite, which it then isn't asked again. Protected by IntervalsLock.
   bool SharedWriteUnsupported {};
 

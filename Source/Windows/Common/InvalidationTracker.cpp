@@ -83,6 +83,8 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     std::unique_lock Lock(IntervalsLock);
 
     FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+    // A protect of this process did this before its syscall, see UntrapForProtect. One of another process does it here.
+    const bool ForgotReadOnly = Prot != PAGE_READONLY && ForgetReadOnlyData(ProtInterval);
 
     if (ProtIsEffectivelyExecutable(Prot)) {
       AddExecutableInterval(ProtInterval, Prot);
@@ -121,7 +123,7 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
       return true;
     }
 
-    return false;
+    return ForgotReadOnly;
   }();
 
   if (NeedsInvalidate) {
@@ -175,6 +177,10 @@ bool InvalidationTracker::ProtectTakesCodeAway(uint64_t Address, uint64_t Size, 
   if (RWXIntervals.Intersect({AlignedBase, AlignedEnd})) {
     return true;
   }
+  // The code that relies on read-only data goes before the syscall, see UntrapForProtect
+  if (Prot != PAGE_READONLY && ReadOnlyDataIntervals.Intersect({AlignedBase, AlignedEnd})) {
+    return true;
+  }
   if (ProtIsEffectivelyExecutable(Prot)) {
     return false;
   }
@@ -204,7 +210,48 @@ void InvalidationTracker::UntrapForProtect(uint64_t Address, uint64_t Size) {
   const auto AlignedEnd = (Address + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
   if (AlignedEnd > AlignedBase) {
     ProtectRWXIntervalsInternal(AlignedBase, AlignedEnd - AlignedBase, true);
+
+    const bool ForgotReadOnly = [&] {
+      std::unique_lock Lock(IntervalsLock);
+      return ForgetReadOnlyData({AlignedBase, AlignedEnd});
+    }();
+    if (ForgotReadOnly) {
+      InvalidateIntervalInternalLocked(AlignedBase, AlignedEnd - AlignedBase);
+    }
   }
+}
+
+bool InvalidationTracker::TrackReadOnlyData(uint64_t Address) {
+  std::unique_lock Lock(IntervalsLock);
+  // With DEP off, PAGE_READONLY can be the trap of a page the guest can write to. A section that is going away keeps its
+  // protection up to its unmap syscall.
+  if (DEPDisabled || (Address >= UnmappingSection.first && Address < UnmappingSection.second)) {
+    return false;
+  }
+  if (ReadOnlyDataIntervals.Query(Address).Enclosed) {
+    return true;
+  }
+
+  // Only an image: its views are private to the process, and only an unmap frees one
+  MEMORY_BASIC_INFORMATION Info;
+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
+      Info.State != MEM_COMMIT || Info.Type != MEM_IMAGE || Info.Protect != PAGE_READONLY) {
+    return false;
+  }
+
+  const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  ReadOnlyDataIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+  return true;
+}
+
+bool InvalidationTracker::ForgetReadOnlyData(FEXCore::IntervalList<uint64_t>::Interval Range) {
+  if (!ReadOnlyDataIntervals.Intersect(Range)) {
+    return false;
+  }
+  // Every function with a virtual call can rely on the one page, so this can cost a visible stall
+  LogMan::Msg::IFmt("Read-only data that code relies on changes: {:X} - {:X}", Range.Offset, Range.End);
+  ReadOnlyDataIntervals.Remove(Range);
+  return true;
 }
 
 bool InvalidationTracker::AllocTakesCodeAway(uint64_t Address, uint64_t Size, ULONG Type, ULONG Prot) {
@@ -375,6 +422,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     TrappedIntervals.Remove({SectionBase, SectionBase + SectionSize});
     ForgetFetchFaultPages(SectionBase, SectionBase + SectionSize);
     ForgetSharedWritePages({SectionBase, SectionBase + SectionSize});
+    ReadOnlyDataIntervals.Remove({SectionBase, SectionBase + SectionSize});
     UnmappingSection = {SectionBase, SectionBase + SectionSize};
   }
 
@@ -471,6 +519,7 @@ void InvalidationTracker::HandleLostWork() {
     FetchFaultPages.clear();
     SharedWriteIntervals.Clear();
     SharedWriteCheckedIntervals.Clear();
+    ReadOnlyDataIntervals.Clear();
   }
 
   // IntervalsLock cannot be held during invalidation. No compile runs in between.

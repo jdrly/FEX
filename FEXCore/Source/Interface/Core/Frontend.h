@@ -146,8 +146,13 @@ public:
 
   // FEX_FOLDCFGDISPATCH: what the slot at SlotAddress points to, if that is a 64-bit x86 image's Control Flow Guard
   // dispatch slot and it holds a `jmp rax` of the same image that a change of its page drops the unit for. The thunk's
-  // pages join the unit's CodePages.
-  std::optional<uint64_t> TrackCFGDispatchThunk(uint64_t SlotAddress);
+  // pages join the unit's CodePages. With FEX_TRUSTREADONLYDATA the slot's page does too where it is read-only, and
+  // SlotIsConstant says that the unit goes before the slot can change.
+  struct CFGDispatchThunk {
+    uint64_t Address;
+    bool SlotIsConstant;
+  };
+  std::optional<CFGDispatchThunk> TrackCFGDispatchThunk(uint64_t SlotAddress);
 
 private:
   // To pass any information from instruction prefixes
