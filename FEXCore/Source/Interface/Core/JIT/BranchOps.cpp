@@ -369,7 +369,7 @@ DEF_OP(CondJump) {
     }
   };
 
-  if (TrueTargetLabel->Backward.Location && HasSuspendInterruptCheck()) {
+  if (TrueTargetLabel->Backward.Location && HasSuspendInterruptCheck() && !Op->InlinedRet) {
     // A backward branch closes a loop, so it checks for a suspend as the
     // unconditional ones in EmitJITCode do. Only the taken path checks: a REP
     // CMPS or SCAS that stops at a mismatch leaves through the other one, and
@@ -383,7 +383,7 @@ DEF_OP(CondJump) {
   }
 
   PendingTargetLabel = JumpTarget(Op->FalseBlock);
-  PendingTargetInlinedCall = false;
+  PendingTargetInlinedCall = Op->InlinedRet;
 }
 
 DEF_OP(Syscall) {
