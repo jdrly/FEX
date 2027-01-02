@@ -4,6 +4,8 @@
 // lose its mark.
 #include <catch2/catch_test_macros.hpp>
 
+#include "TestContext.h"
+
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
 
@@ -55,19 +57,6 @@ public:
 
   RangeAtUnmark Seen {RangeAtUnmark::NotSeen};
 };
-
-class FlatSyscallHandler final : public FEXCore::HLE::SyscallHandler {
-public:
-  void HandleSyscall(FEXCore::Core::CpuStateFrame*) override {}
-  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return {0, UINT64_MAX, false};
-  }
-  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return std::nullopt;
-  }
-};
-
-class DummySignalDelegator final : public FEXCore::SignalDelegator {};
 
 // The disk cache's writer needs a thread, which FEXCore leaves to the frontend.
 class HostThread final : public FEXCore::Threads::Thread {
@@ -138,13 +127,7 @@ public:
     Thread->ThreadStats = &Stats;
 
     auto& State = Thread->CurrentFrame->State;
-    State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT] = &Gdt[0];
-    State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_LDT] = &Gdt[0];
-    State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
-    auto* GDT = FEXCore::Core::CPUState::GetSegmentFromIndex(State, State.cs_idx);
-    FEXCore::Core::CPUState::SetGDTBase(GDT, 0);
-    FEXCore::Core::CPUState::SetGDTLimit(GDT, 0xF'FFFFU);
-    GDT->L = 1;
+    Init64BitGDT(State, Gdt);
   }
 
   // Ends the disk cache's writer, which finishes its queue first.
@@ -172,7 +155,7 @@ public:
   }
 
 private:
-  FlatSyscallHandler Syscall;
+  DummySyscallHandler Syscall;
   DummySignalDelegator Signal;
   FEXCore::SHMStats::ThreadStats Stats {};
   FEXCore::Core::CPUState::gdt_segment Gdt[32] {};

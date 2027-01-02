@@ -9,13 +9,12 @@
 ; jdrly/gw2-on-mac#394: test indirect calls and jumps for FEX_INDIRECTCALLCACHE:
 ; - call reg (monomorphic arm + link + hit, then polymorphic miss + hit)
 ; - call [reg + offset] (virtual call)
-; - call [rip + rel] (global function pointer)
 ; - jmp [reg + offset] (non-indexed memory tail jump)
-; - jmp [rip + rel] (RIP-relative tail jump)
 ; - jmp reg (register jump table, stays uncached)
 ; - jmp [base + idx*8] (indexed SIB jump table, stays uncached)
 ; - nested indirect calls (call-return stack balance on arm, hit and miss)
 ; - CF/ZF preservation across arm, hit and miss
+; tests/gw2/indirectcache.c covers call and jmp [rip + rel].
 
 mov rsp, 0xe0004000
 mov r15, 0xe0001000

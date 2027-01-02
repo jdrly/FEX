@@ -44,6 +44,9 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
 }
 
 CodeBuffer::~CodeBuffer() {
+  if (FreeCallback) {
+    FreeCallback(reinterpret_cast<uint64_t>(Ptr), reinterpret_cast<uint64_t>(Ptr) + UsableSize());
+  }
   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
 }
 

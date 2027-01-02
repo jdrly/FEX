@@ -403,6 +403,7 @@ DEF_OP(Thunk) {
   FillStaticRegs({
     .NZCV = false,
   });
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(ValidateCode) {
@@ -526,6 +527,7 @@ DEF_OP(XGetBV) {
   // Results are in x0, need to split into i32 parts
   mov(ARMEmitter::Size::i32Bit, GetReg(Op->OutEAX), TMP1);
   ubfx(ARMEmitter::Size::i64Bit, GetReg(Op->OutEDX), TMP1, 32, 32);
+  EmitHelperReturnSuspendCheck();
 }
 
 } // namespace FEXCore::CPU

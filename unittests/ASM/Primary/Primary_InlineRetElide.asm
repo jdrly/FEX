@@ -12,9 +12,13 @@
 }
 %endif
 
-; GW2 on Mac (jdrly/gw2-on-mac#456): verify FEX_INLINERETELIDE on pure leaves,
-; read-only leaves, ret imm16, flag preservation, and return-address overwrites
-; (direct [rsp], indirect pointer aliasing [rsp], and pop/push).
+; GW2 on Mac (jdrly/gw2-on-mac#456): calls of the shapes FEX_INLINERETELIDE tells apart return to
+; the right place: pure leaves, read-only leaves, ret imm16, and return-address overwrites (direct
+; [rsp], indirect pointer aliasing [rsp], and pop/push). The asm-inline pass compiles the callees
+; into their caller (FEX_INLINECALLS=64).
+; The elision itself acts on ARM64EC only, so it never runs here: CodeSizeValidation's "Inline ret"
+; probes and tests/gw2/inlinecall.c cover it. Nor is any flag checked across a call or a return,
+; which FEX_ABIFLAGS=both leaves undefined in asm-cuts and asm-inline.
 mov rsp, 0xe0000100
 mov rsi, 0xe0000200
 mov qword [rsi], 0x2000

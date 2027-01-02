@@ -16,6 +16,8 @@ enum class FEXUnixLibFunctions : uint32_t {
   JITWriteProtectSupported,
   JITWriteProtect,
   ProbeHardwareTSO,
+  InstallSuspendHandler,
+  RegisterSuspendThread,
   MAX,
 };
 
@@ -104,3 +106,52 @@ struct FEXUnixLib_ProbeHardwareTSOArgs {
   uint32_t pad;
 };
 static_assert(sizeof(FEXUnixLib_ProbeHardwareTSOArgs) == 16, "Must match between the PE and unix sides");
+
+// FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): shared POD state between the ARM64EC PE module and FEXUnixLib's
+// SIGUSR1 wrapper. Plain uint64_t fields accessed via __atomic_* so PE (llvm-mingw) and Unix (Apple clang) share
+// identical layout.
+struct FEXUnixLib_CodeRange {
+  uint64_t Begin;
+  uint64_t End;
+};
+static_assert(sizeof(FEXUnixLib_CodeRange) == 16);
+
+struct FEXUnixLib_SuspendProcessConfig {
+  static constexpr uint32_t MaxCodeRanges = 256;
+  FEXUnixLib_CodeRange CodeRanges[MaxCodeRanges];
+  uint64_t DispatcherJumpCheckBegin;
+  uint64_t DispatcherJumpCheckEnd;
+  uint64_t DispatcherRetCheckBegin;
+  uint64_t DispatcherRetCheckEnd;
+  uint64_t SuspendRedirectStub;
+};
+static_assert(sizeof(FEXUnixLib_SuspendProcessConfig) == 256 * 16 + 5 * 8);
+
+struct FEXUnixLib_SuspendThreadState {
+  // Pointer to this thread's CHPE_V2_CPU_AREA_INFO (InSimulation at +0x00, InSyscallCallback at +0x01,
+  // SuspendDoorbell pointer at +0x20). Cleared on ThreadTerm before releasing the module reference.
+  const uint8_t* CpuArea;
+  // Written by SIGUSR1 when redirecting a JIT PC to SuspendRedirectStub, read by ResetToConsistentStateImpl.
+  uint64_t InterruptedPC;
+  // Per-thread scratch ContinueCheck window: if SIGUSR1 lands inside (Begin, End), rewind PC to Begin.
+  uint64_t ScratchCheckBegin;
+  uint64_t ScratchCheckEnd;
+  // Atomic refcount shared between the PE module's FrontendThreadData and the Unix pthread_key destructor so
+  // ThreadTerm(Self == false) never frees state out from under a target thread's SIGUSR1 handler.
+  uint32_t RefCount;
+  uint32_t Pad;
+};
+static_assert(sizeof(FEXUnixLib_SuspendThreadState) == 40);
+
+struct FEXUnixLib_InstallSuspendHandlerArgs {
+  FEXUnixLib_SuspendProcessConfig* Config;
+};
+static_assert(sizeof(FEXUnixLib_InstallSuspendHandlerArgs) == 8);
+
+struct FEXUnixLib_RegisterSuspendThreadArgs {
+  const uint8_t* CpuArea;
+  FEXUnixLib_SuspendThreadState* State;
+  uint32_t Unregister;
+  uint32_t IsSelf;
+};
+static_assert(sizeof(FEXUnixLib_RegisterSuspendThreadArgs) == 24);

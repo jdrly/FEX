@@ -250,4 +250,43 @@ bool SupportsTPIDRRO_CPU() {
   return false;
 }
 
+bool InstallSuspendHandler(FEXUnixLib_SuspendProcessConfig* Config) {
+  if (!Available()) {
+    return false;
+  }
+
+  FEXUnixLib_InstallSuspendHandlerArgs Args {
+    .Config = Config,
+  };
+  return Call(FEXUnixLibFunctions::InstallSuspendHandler, &Args) == STATUS_SUCCESS;
+}
+
+FEXUnixLib_SuspendThreadState* RegisterSuspendThread(const uint8_t* CpuArea) {
+  if (!Available()) {
+    return nullptr;
+  }
+
+  FEXUnixLib_RegisterSuspendThreadArgs Args {
+    .CpuArea = CpuArea,
+    .State = nullptr,
+    .Unregister = 0,
+    .IsSelf = 1,
+  };
+  return Call(FEXUnixLibFunctions::RegisterSuspendThread, &Args) == STATUS_SUCCESS ? Args.State : nullptr;
+}
+
+void UnregisterSuspendThread(FEXUnixLib_SuspendThreadState* State, bool IsSelf) {
+  if (!Available() || !State) {
+    return;
+  }
+
+  FEXUnixLib_RegisterSuspendThreadArgs Args {
+    .CpuArea = nullptr,
+    .State = State,
+    .Unregister = 1,
+    .IsSelf = IsSelf ? 1U : 0U,
+  };
+  Call(FEXUnixLibFunctions::RegisterSuspendThread, &Args);
+}
+
 } // namespace FEX::Windows::UnixLib

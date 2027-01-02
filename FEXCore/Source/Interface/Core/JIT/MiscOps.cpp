@@ -344,6 +344,7 @@ DEF_OP(Print) {
 
   FillStaticRegs();
   PopDynamicRegs();
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(PrintMsg) {
@@ -363,6 +364,7 @@ DEF_OP(PrintMsg) {
 
   FillStaticRegs();
   PopDynamicRegs();
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(ProcessorID) {
@@ -479,6 +481,7 @@ DEF_OP(RDRAND) {
   // no number was produced.
   mov(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1);
   tst(ARMEmitter::Size::i64Bit, TMP2, 0xFF);
+  EmitHelperReturnSuspendCheck();
 }
 
 DEF_OP(Yield) {
@@ -522,6 +525,7 @@ DEF_OP(MonoBackpatcherWrite) {
 
   FillStaticRegs();
   PopDynamicRegs();
+  EmitHelperReturnSuspendCheck();
 }
 
 } // namespace FEXCore::CPU

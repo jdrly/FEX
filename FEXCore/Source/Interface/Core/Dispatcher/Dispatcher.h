@@ -104,6 +104,12 @@ private:
   uint64_t SignalHandlerReturnAddressRT {};
   uint64_t GuestSignal_SynchronousFault {};
 
+  uint64_t DispatcherJumpCheckBegin {};
+  uint64_t DispatcherJumpCheckEnd {};
+  uint64_t DispatcherRetCheckBegin {};
+  uint64_t DispatcherRetCheckEnd {};
+  uint64_t DispatcherJumpTrap {};
+
   uint64_t PauseReturnInstruction {};
   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
   /**  @} */

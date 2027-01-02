@@ -178,6 +178,14 @@ private:
   size_t PendingVectorSize {};
   uint64_t PendingVectorOffset {};
 
+  // FEX_SUSPENDWITHOUTPOLL (jdrly/gw2-on-mac#410): sorted 4-byte instruction offsets of safe guest basic-block
+  // boundaries in the unit being emitted, serialized into JITCodeTail when active.
+  fextl::vector<uint32_t> SuspendSafePoints;
+  FEXCore::Core::DebugData* CurrentDebugData {};
+  bool CurrentBlockIsGuestBlock {};
+  int32_t CurrentBlockGuestEntryOffset {};
+  void RecordSuspendSafePoint(int32_t GuestEntryOffset, bool PushGuestOpcode);
+
   FEXCore::Context::ContextImpl* CTX {};
   const FEXCore::IR::IRListView* IR {};
   uint64_t Entry {};
@@ -794,6 +802,7 @@ private:
   bool HasSuspendInterruptCheck() const;
   // Branches to Target, which is backward, after the suspend check.
   void EmitBackEdge(ARMEmitter::BiDirectionalLabel* Target);
+  void EmitHelperReturnSuspendCheck();
 
   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool PollDoorbell);
 
