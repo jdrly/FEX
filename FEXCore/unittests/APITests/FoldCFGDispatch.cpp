@@ -554,8 +554,7 @@ TEST_CASE("TrustReadOnlyData - another process's protect, lost work and an unmap
   }
   SECTION("lost work") {
     FakeNT::Memory.Protect[Page] = PAGE_READWRITE;
-    G.Tracker->HandleCrossProcessWorkLost();
-    G.Tracker->InvalidateAlignedInterval(0, 0, false);
+    G.Tracker->HandleLostWork();
     CHECK_FALSE(G.TrustsSlot(Site));
     G.Put(SLOT, G.Address(COUNT_THEN_JUMP));
   }
